@@ -108,8 +108,13 @@ def main() -> int:
         snap = _build_snapshot(size)
         _cur, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
-        # 预热一次（按快照建立索引缓存等一次性开销），再逐查询计时
-        search_nodes(snap, queries[0], min_score=min_score)
+        # 预热一次：首次调用含 BM25 索引缓存构建（一次性开销，单独计时/计内存）
+        tracemalloc.start()
+        t_first = time.perf_counter()
+        search_nodes(snap, queries[0], limit=20, min_score=min_score)
+        first_call_ms = round((time.perf_counter() - t_first) * 1000.0, 3)
+        index_cur, _index_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
         latencies: list[float] = []
         hit_total = 0
         for q in queries:
@@ -122,12 +127,14 @@ def main() -> int:
                 "nodes": size,
                 "queries": len(queries),
                 "min_score": min_score,
+                "first_call_ms": first_call_ms,
                 "p50_ms": _percentile(latencies, 50),
                 "p95_ms": _percentile(latencies, 95),
                 "max_ms": round(max(latencies), 3),
                 "mean_ms": round(sum(latencies) / len(latencies), 3),
                 "avg_hits": round(hit_total / len(queries), 2),
                 "snapshot_peak_mb": round(peak / (1024 * 1024), 2),
+                "index_cache_mb": round(index_cur / (1024 * 1024), 2),
             }
         )
     if args.json:
@@ -136,8 +143,9 @@ def main() -> int:
         for row in results:
             print(
                 f"nodes={row['nodes']:>5} queries={row['queries']} p50={row['p50_ms']}ms "
-                f"p95={row['p95_ms']}ms max={row['max_ms']}ms avg_hits={row['avg_hits']} "
-                f"peak={row['snapshot_peak_mb']}MB"
+                f"p95={row['p95_ms']}ms max={row['max_ms']}ms first_call={row['first_call_ms']}ms "
+                f"avg_hits={row['avg_hits']} snapshot_peak={row['snapshot_peak_mb']}MB "
+                f"index_cache={row['index_cache_mb']}MB"
             )
     return 0
 

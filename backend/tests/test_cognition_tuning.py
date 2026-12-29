@@ -44,13 +44,16 @@ def test_search_min_score_filters_low_signal_false_hits():
     false_query = "推荐一家附近好吃的火锅店"
     hit = cognition_search.search_nodes(snapshot, false_query)
     assert hit["matches"] == [] and hit["total"] == 0
-    # 关闭门槛可复现旧行为（调试/评测）
+    # 关闭门槛可复现弱命中（调试/评测）
     loose = cognition_search.search_nodes(snapshot, false_query, min_score=0)
     assert [m["id"] for m in loose["matches"]] == ["method-info000001"]
-    # 单词精确命中（内容权重 1 × 覆盖系数 1.5）恰好在门槛上，不被误杀
+    # A1 起改为 BM25：单个泛词仅命中正文（无标题/IDF 信号弱）在默认门槛下被过滤，
+    # 传 min_score=0 仍能取到原始低分命中（旧公式 1 × 1.5 恰好等于门槛 1.5）
     single = cognition_search.search_nodes(snapshot, "推荐")
-    assert [m["id"] for m in single["matches"]] == ["method-info000001"]
-    # 标题命中正常通过
+    assert single["matches"] == []
+    single_loose = cognition_search.search_nodes(snapshot, "推荐", min_score=0)
+    assert [m["id"] for m in single_loose["matches"]] == ["method-info000001"]
+    # 标题命中正常通过（IDF 取小语料平滑下限，标题权重 3 + 标题包含加成）
     coffee = cognition_search.search_nodes(snapshot, "咖啡")
     assert [m["id"] for m in coffee["matches"]] == ["method-coffee0001"]
 

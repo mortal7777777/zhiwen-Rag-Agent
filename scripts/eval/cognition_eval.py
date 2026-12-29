@@ -5,7 +5,7 @@
   关键词检索默认最低分门槛 = search.DEFAULT_MIN_SCORE；传 --min-score 0 关闭过滤）
     python scripts/eval/cognition_eval.py --questions scripts/eval/cognition_golden_questions.json
     python scripts/eval/cognition_eval.py --min-score 0 --top-k 5 --json
-    python scripts/eval/cognition_eval.py --thresholds 0.5,1,1.5,2,3
+    python scripts/eval/cognition_eval.py --thresholds 1,2,2.5,3,3.5,4,5
 
 questions.json 支持两种格式：
 - 对象数组 ``[{question, expected_ids, forbidden_ids, expect_empty, project_dir, paraphrase}, ...]``
@@ -55,7 +55,8 @@ from app.cognition.store import get_store  # noqa: E402
 from app.config import get_settings  # noqa: E402
 
 # 默认阈值扫描档位（阈值标定只用 min_score=0 的原始分数；A1 改打分公式后同步重标）
-DEFAULT_THRESHOLD_SCAN = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0)
+# A1 BM25 重标：默认门槛 3.0（冻结集 86 节点下负向误命中 6/58=10.3%，正向 hit@1 29/30、hit@5 30/30）
+DEFAULT_THRESHOLD_SCAN = (1.0, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0)
 
 
 def _builtin_questions(store) -> list[dict]:

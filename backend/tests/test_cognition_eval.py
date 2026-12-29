@@ -142,27 +142,30 @@ def test_evaluate_questions_paraphrase_counted_separately():
 
 
 def test_threshold_scan_uses_raw_min_score_zero_scores():
-    """低分命中（1.0 < 默认 1.5）在低阈值档必须出现——旧扫描用默认过滤后结果再筛会失真。"""
+    """低分命中在低阈值档必须出现——旧扫描用默认过滤后结果再筛会失真。
+
+    A1 BM25 下该查询（「推荐」命中正文、「火锅」不在库中）原始分约 0.70，
+    低于默认门槛 3.0；扫描必须在 min_score=0 的原始分上按档位筛选。
+    """
     mod = _load_eval_module()
     snap = _snapshot([_node("m-weak", "信息图模板", "支持推荐分享，每个方案附带示例图。")])
     store = _StoreStub()
     questions = [
-        # 命中词「推荐」在正文（权重 1），两词查询只命中一词 → 1 × (0.5 + 1/2) = 1.0
         {"question": "推荐 火锅", "expected_ids": ["m-weak"]},
         {"question": "推荐 火锅", "expect_empty": True},
     ]
     out = mod.evaluate_questions(
-        store, questions, snapshot=snap, min_score=1.5, threshold_scan=[0.5, 1.0, 1.5]
+        store, questions, snapshot=snap, min_score=3.0, threshold_scan=[0.5, 0.75, 1.0]
     )
-    # 默认门槛 1.5 下全部被过滤
+    # 默认门槛 3.0 下全部被过滤
     assert out["hit_at_5"] == 0.0 and out["false_hits"] == 0
     scan = {row["min_score"]: row for row in out["threshold_scan"]}
     assert scan[0.5]["positive_hit_at_5"] == 1
     assert scan[0.5]["negative_false_hits"] == 1
-    assert scan[1.0]["positive_hit_at_5"] == 1
-    assert scan[1.0]["negative_false_hits"] == 1
-    assert scan[1.5]["positive_hit_at_5"] == 0
-    assert scan[1.5]["negative_false_hits"] == 0
+    assert scan[0.75]["positive_hit_at_5"] == 0
+    assert scan[0.75]["negative_false_hits"] == 0
+    assert scan[1.0]["positive_hit_at_5"] == 0
+    assert scan[1.0]["negative_false_hits"] == 0
 
 
 def test_evaluate_questions_per_item_enabled_skill_keys_filters_digest():

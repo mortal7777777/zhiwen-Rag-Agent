@@ -374,9 +374,9 @@ def test_keyword_search_default_scope_isolation_and_pagination(tmp_path):
     ids = [m["id"] for m in res["matches"]]
     assert "fact-pref0001" in ids
     # 其他项目默认不可见
-    assert "fact-other003" not in [m["id"] for m in search_nodes(snap, "配置", scopes=default_scopes("project:demo-abc123"))["matches"]]
-    # 显式 scope 可见
-    other = search_nodes(snap, "配置", scopes={"project:other-fff999"})
+    assert "fact-other003" not in [m["id"] for m in search_nodes(snap, "密钥位置", scopes=default_scopes("project:demo-abc123"))["matches"]]
+    # 显式 scope 可见（A1 BM25 后单泛词正文命中分低于默认门槛，改用标题词验证 scope 过滤）
+    other = search_nodes(snap, "密钥位置", scopes={"project:other-fff999"})
     assert [m["id"] for m in other["matches"]] == ["fact-other003"]
     # 全库
     all_res = search_nodes(snap, "项目", scopes=None)
@@ -469,10 +469,10 @@ def test_memory_read_tool_id_path_query_and_caps(tmp_path, monkeypatch):
     assert page["ids"]
     rejected = tool.invoke({"path": "../secret.md"})
     assert "不可访问" in rejected["content"] or "仅支持" in rejected["content"] or rejected["ids"] == []
-    # query 默认 scope 不含其他项目；显式 scope 可见
-    q = tool.invoke({"query": "配置"})
+    # query 默认 scope 不含其他项目；显式 scope 可见（标题词查询，见上条 A1 说明）
+    q = tool.invoke({"query": "密钥位置"})
     assert q["ids"] == []
-    q2 = tool.invoke({"query": "配置", "scope": "project:other-fff999"})
+    q2 = tool.invoke({"query": "密钥位置", "scope": "project:other-fff999"})
     assert q2["ids"] == ["fact-other003"]
     q_all = tool.invoke({"query": "演示项目端口", "scope": "all"})
     assert "fact-demo0002" in q_all["ids"]
