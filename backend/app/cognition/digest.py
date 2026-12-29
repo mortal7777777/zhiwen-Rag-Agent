@@ -1190,11 +1190,79 @@ class SkillDigestService:
                 for i in items
                 if i.get("status") == "active" and not i.get("hash_matches")
             ),
+            "skill_disabled": sum(
+                1
+                for i in items
+                if i.get("status") == "active"
+                and _skill_key({"name": i.get("skill_name")}) in skills
+                and not i.get("skill_enabled")
+            ),
             "enabled_total": len(enabled_visible_keys),
             "enabled_covered": len(enabled_visible_keys & active_keys),
             "enabled_missing": len(enabled_visible_keys - active_keys),
+            "proposed_principles": self._proposed_digest_principles(db),
         }
         return {"items": items, "total": len(items), "job": _CURRENT_JOB, "health": health}
+
+    def _proposed_digest_principles(self, db=None) -> int:
+        """B4：待确认原则数（learning_actions: trigger='digest' AND status='proposed'）。"""
+        session = db
+        own = False
+        if session is None:
+            try:
+                from ..db import database as dbm
+
+                if not (dbm.db_ready and dbm.SessionLocal is not None):
+                    return 0
+                session = dbm.SessionLocal()
+                own = True
+            except Exception as exc:  # noqa: BLE001
+                logger.info("统计待确认原则失败：%s", exc)
+                return 0
+        try:
+            return lrepo.count_actions(session, trigger="digest", status="proposed")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("统计待确认原则失败：%s", exc)
+            return 0
+        finally:
+            if own:
+                try:
+                    session.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def lifecycle_summary(self, *, db=None) -> dict:
+        """B4：生命周期统计（健康计数 + outdated/disabled/missing 明细）。"""
+        listing = self.list_digests(db=db)
+        items = listing.get("items") or []
+        health = dict(listing.get("health") or {})
+        enabled = self._enabled_names(db)
+        skills = {_skill_key(s): s for s in self._all_visible()}
+        active_items = [i for i in items if i.get("status") == "active"]
+        outdated = sorted(
+            str(i.get("skill_name") or "")
+            for i in active_items
+            if _skill_key({"name": i.get("skill_name")}) in skills
+            and not i.get("hash_matches")
+        )
+        disabled = sorted(
+            str(i.get("skill_name") or "")
+            for i in active_items
+            if _skill_key({"name": i.get("skill_name")}) in skills
+            and str(i.get("skill_name") or "") not in enabled
+        )
+        active_keys = {norm_name(i.get("skill_name") or "") for i in active_items}
+        missing = sorted(
+            str(s.get("name") or "")
+            for key, s in skills.items()
+            if str(s.get("name") or "") in enabled and key not in active_keys
+        )
+        return {
+            **health,
+            "outdated_names": outdated,
+            "disabled_names": disabled,
+            "missing_names": missing,
+        }
 
     def _write_report(self, report: dict) -> None:
         try:

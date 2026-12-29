@@ -134,23 +134,34 @@ def cognition_overview(db: Session = Depends(get_db)) -> dict:
         logger.warning("认知索引预览统计失败：%s", exc)
     digest_total = int(overview.get("digests") or 0)
     # P2-17：digests 统一为对象形态 {total, listed, hash_matches, enabled_skills}
+    # B4：补 skill_disabled（停用技能仍 active 的 digest）与 proposed_principles 计数
     digest_info = {
         "total": digest_total,
         "listed": 0,
         "hash_matches": 0,
         "enabled_skills": 0,
+        "skill_disabled": 0,
+        "proposed_principles": 0,
     }
     try:
         listing = SkillDigestService(settings, store=store).list_digests(db=db)
         items = listing.get("items") or []
+        health = listing.get("health") or {}
         digest_info = {
             "total": digest_total or len(items),
             "listed": len(items),
             "hash_matches": sum(1 for i in items if i.get("hash_matches")),
             "enabled_skills": sum(1 for i in items if i.get("skill_enabled")),
+            "skill_disabled": int(health.get("skill_disabled") or 0),
+            "proposed_principles": int(health.get("proposed_principles") or 0),
         }
     except Exception:  # noqa: BLE001
-        pass
+        try:
+            digest_info["proposed_principles"] = lrepo.count_actions(
+                db, trigger="digest", status="proposed"
+            )
+        except Exception:  # noqa: BLE001
+            pass
     backups = {"dirs": 0, "latest": None}
     try:
         backup_root = store.meta_dir / "backups"

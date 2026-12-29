@@ -28,6 +28,8 @@ questions.json 支持两种格式：
 - 延迟：p50 / p95 / max / mean
 - 阈值扫描（``--thresholds``）：**先 search_nodes(..., min_score=0) 取原始分数再按阈值筛选**
   （不能在默认门槛过滤后的结果上再筛，否则低于默认门槛的档位失真）
+- 生命周期（B4）：lifecycle 输出 active/outdated/skill_disabled/archived/
+  proposed_principles/enabled_missing 计数
 
 不提供问题时使用内置探针（基于当前认知库节点标题 + 一条负向探针构造，仅作冒烟基线）。
 ``expected_ids`` 为空且无 ``forbidden_ids``/``expect_empty`` 时按负向题处理。
@@ -484,11 +486,38 @@ def main() -> int:
     head, tail = index_text.split(marker, 1) if marker in index_text else (index_text, "")
     principle_lines = sum(1 for ln in head.split("\n") if ln.startswith("- "))
     skill_lines = sum(1 for ln in tail.split("\n") if ln.startswith("- "))
+    lifecycle = {
+        "active": 0,
+        "outdated": 0,
+        "skill_disabled": 0,
+        "archived": 0,
+        "proposed_principles": 0,
+        "enabled_missing": 0,
+    }
+    try:
+        from app.cognition.digest import SkillDigestService
+        from app.db import database as _db_life
+
+        if not _db_life.db_ready:
+            _db_life.init_db()
+        if _db_life.db_ready and _db_life.SessionLocal is not None:
+            _life_session = _db_life.SessionLocal()
+            try:
+                life = SkillDigestService(settings, store=store).lifecycle_summary(
+                    db=_life_session
+                )
+            finally:
+                _life_session.close()
+            for key in lifecycle:
+                lifecycle[key] = int(life.get(key) or 0)
+    except Exception:
+        pass
     summary = {
         **evaluation,
         "dataset": dataset_meta,
         "nodes": len(snapshot.nodes),
         "errors": list(snapshot.errors),
+        "lifecycle": lifecycle,
         "index": {
             "root_chars": int(rendered.get("root_chars") or 0),
             "methods_chars": methods_chars,
@@ -522,7 +551,10 @@ def main() -> int:
             f"{summary['index']['methods_chars']}（wrapper {summary['index']['wrapper_chars']} + "
             f"index {summary['index']['methods_index_chars']}，{summary['index']['index_lines']} 行，"
             f"均 {summary['index']['avg_line_chars']} 字）/ 预算 {summary['index']['budget']}"
-            f"（截断={summary['index']['truncated']}）"
+            f"（截断={summary['index']['truncated']}）；生命周期 active={lifecycle['active']} "
+            f"outdated={lifecycle['outdated']} disabled={lifecycle['skill_disabled']} "
+            f"archived={lifecycle['archived']} proposed={lifecycle['proposed_principles']} "
+            f"missing={lifecycle['enabled_missing']}"
         )
         for row in summary.get("threshold_scan") or []:
             print(

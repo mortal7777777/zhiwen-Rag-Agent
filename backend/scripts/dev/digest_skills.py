@@ -10,7 +10,9 @@
 
 - 使用当前对话主模型（温度 0、关思考、60s），同一时刻只跑一个消化任务；
 - 所有写入记 learning_actions(trigger='digest')（可经 /api/learning/actions/{id}/revert 撤销）；
-- 进度/失败写 _meta/digest_report.json；中断后按哈希跳过已完成（续跑）。
+- 进度/失败写 _meta/digest_report.json；中断后按哈希跳过已完成（续跑）；
+- --dry-run 额外输出生命周期统计（active/outdated/skill_disabled/archived/
+  proposed_principles 及 outdated/disabled/missing 明细名单）。
 """
 
 from __future__ import annotations
@@ -81,6 +83,8 @@ def main() -> int:
             for k, v in report.items()
             if k not in ("items",)
         }
+        if args.dry_run:
+            summary["lifecycle"] = service.lifecycle_summary(db=db)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         print(f"技能条目 {len(report.get('items') or [])} 条；报告：{store.meta_dir / 'digest_report.json'}")
         return 0
