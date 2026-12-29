@@ -350,35 +350,9 @@ def _dedupe_evidence(items: list[str]) -> list[str]:
 
 
 def _extra_fields(node: dict) -> dict[str, Any]:
-    skip = {
-        "id",
-        "type",
-        "title",
-        "content",
-        "scope_note",
-        "context",
-        "when_to_use",
-        "not_applicable",
-        "source_refs",
-        "created",
-        "verified",
-        "review_after",
-        "stale_reason",
-        "links",
-        "evidence",
-        "verified_in",
-        "last_applied",
-        "applied_count",
-        "dormant",
-        "validation",
-        "principle_id",
-        "level",
-        "confidence",
-        "provenance",
-        "origin",
-        "status",
-        "scope",
-    }
+    # 核心字段由 _meta_lines()/canonical_node_file() 先写；这里必须全部排除，
+    # 否则 skill_digest 等带扩展字段的节点会在 frontmatter 里重复输出同名键
+    skip = set(_CORE_FIELDS) | {"id", "type", "title", "content"}
     out = {}
     for key, value in node.items():
         if key in skip or key.startswith("_"):

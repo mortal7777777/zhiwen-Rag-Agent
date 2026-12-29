@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -620,3 +621,180 @@ def test_migration_plan_and_apply_idempotent(tmp_path):
     # 导出/映射元数据
     assert (store.meta_dir / "legacy_memories.json").is_file()
     assert (store.meta_dir / "legacy_memories_export.json").is_file()
+
+
+# ---------------- B1 canonical 唯一键 / 重复键迁移幂等 ----------------
+
+_DIGEST_EXTENDED = {
+    "skill_name": "demo-skill",
+    "skill_source": "codex",
+    "skill_sources": ["codex", "hermes"],
+    "skill_slug": "demo-skill",
+    "skill_path": "codex/demo-skill/SKILL.md",
+    "skill_content_hash": "a" * 64,
+    "summary": "演示技能摘要",
+    "applicable_when": "需要演示时",
+    "not_applicable_when": "不适用时",
+    "preconditions": ["前置一"],
+    "steps_digest": ["步骤一", "步骤二"],
+    "cautions": ["注意一"],
+    "conflicts": ["冲突一"],
+    "digest_version": 2,
+    "generated_at": "2026-12-29",
+    "generated_by": "digest",
+}
+
+
+def _frontmatter_keys(text: str) -> list[str]:
+    lines = text.splitlines()
+    assert lines[0] == "---"
+    keys: list[str] = []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if line.strip():
+            keys.append(line.split(":", 1)[0])
+    return keys
+
+
+def _block_meta_keys(block: str) -> list[str]:
+    keys: list[str] = []
+    for line in block.splitlines()[1:]:
+        if not line.strip():
+            break
+        match = re.match(r"^- ([a-z][a-z0-9_]*): ", line)
+        if match:
+            keys.append(match.group(1))
+    assert keys, "块应至少包含一条元数据"
+    return keys
+
+
+def _sample_nodes() -> dict[str, dict]:
+    digest = {
+        "id": "digest-aaaa1111",
+        "type": "skill_digest",
+        "title": "演示技能",
+        "content": "摘要正文",
+        "scope": "global",
+        "status": "active",
+        "provenance": "external",
+        "origin": "codex",
+        "confidence": 0.8,
+        "context": "技能摘要",
+        **_DIGEST_EXTENDED,
+    }
+    method = {
+        "id": "method-bbbb2222",
+        "type": "method",
+        "title": "小步验证",
+        "content": "改完先跑最小测试。",
+        "scope": "global",
+        "status": "active",
+        "provenance": "external",
+        "origin": "codex",
+        "confidence": 0.9,
+        "context": "编码任务",
+        "verified_in": [{"scope": "global", "run_id": 1, "date": "2026-12-29", "record_id": None}],
+        "source_refs": ["digest-aaaa1111"],
+        "applicable_when": "改代码后",
+        "steps_digest": ["跑最小测试"],
+        "generated_at": "2026-12-29",
+    }
+    note = {
+        "id": "note-cccc3333",
+        "type": "note",
+        "title": "笔记一条",
+        "content": "记下要点。",
+        "scope": "global",
+        "status": "active",
+        "provenance": "self",
+        "origin": "manual",
+        "confidence": 0.7,
+        "context": "学习记录",
+        "summary": "要点",
+    }
+    fact = {
+        "id": "fact-dddd4444",
+        "type": "fact",
+        "title": "用户偏好 PyCharm",
+        "content": "用户主要使用 PyCharm 开发。",
+        "scope": "global",
+        "status": "active",
+        "provenance": "self",
+        "origin": "manual",
+        "confidence": 0.9,
+        "context": "个人开发环境",
+    }
+    return {"digest": digest, "method": method, "note": note, "fact": fact}
+
+
+def test_canonical_output_keys_unique_for_four_node_kinds():
+    nodes = _sample_nodes()
+    # 单节点文件：skill_digest / method / note
+    for kind in ("digest", "method", "note"):
+        text = schema.canonical_node_file(nodes[kind])
+        keys = _frontmatter_keys(text)
+        assert len(keys) == len(set(keys)), f"{kind} 有重复键：{keys}"
+        assert keys.count("id") == 1 and keys.count("type") == 1 and keys.count("title") == 1
+    digest_keys = _frontmatter_keys(schema.canonical_node_file(nodes["digest"]))
+    for key in _DIGEST_EXTENDED:
+        assert digest_keys.count(key) == 1, f"digest 扩展键 {key} 应恰好出现一次"
+    # 条目块：fact
+    block = schema.canonical_block(nodes["fact"])
+    block_keys = _block_meta_keys(block)
+    assert len(block_keys) == len(set(block_keys)), f"block 有重复键：{block_keys}"
+    # normalize_node 输出已完整覆盖核心字段，_extra_fields 不再吐键
+    for kind, raw in nodes.items():
+        assert schema._extra_fields(schema.normalize_node(raw)) == {}, kind
+
+
+def _duplicate_frontmatter_keys(text: str, keys: set[str]) -> str:
+    lines = text.splitlines()
+    end = lines.index("---", 1)
+    dup = [line for line in lines[1:end] if line.split(":", 1)[0] in keys]
+    return "\n".join(lines[:end] + dup + lines[end:]) + "\n"
+
+
+def test_duplicated_key_legacy_file_parse_then_canonical_is_idempotent_and_equivalent():
+    nodes = _sample_nodes()
+    original = schema.normalize_node(nodes["digest"])
+    canonical = schema.canonical_node_file(original)
+    # 模拟旧写入器产物：同一批扩展键在 frontmatter 末尾重复一遍
+    legacy_text = _duplicate_frontmatter_keys(canonical, set(_DIGEST_EXTENDED))
+    assert len(_frontmatter_keys(legacy_text)) > len(_frontmatter_keys(canonical))
+    parsed, err = schema.parse_node_file(legacy_text)
+    assert err is None and parsed is not None
+    assert parsed == original
+    rewritten = schema.canonical_node_file(parsed)
+    keys = _frontmatter_keys(rewritten)
+    assert len(keys) == len(set(keys))
+    # 重新解析 + 再次 canonical 字节幂等，语义字段逐个相等
+    reparsed, err2 = schema.parse_node_file(rewritten)
+    assert err2 is None and reparsed is not None
+    assert reparsed == parsed == original
+    assert schema.canonical_node_file(reparsed) == rewritten
+    # 冻结字节：与修复后的 canonical 完全一致
+    assert rewritten == canonical
+
+
+def test_duplicated_key_legacy_block_parse_canonical_idempotent():
+    original = schema.normalize_node(_sample_nodes()["fact"])
+    block = schema.canonical_block(original)
+    # 旧块同样可能带重复元数据行：把每条元数据行重复一遍
+    lines = block.splitlines()
+    head, meta_end = lines[0], next(
+        (i for i in range(1, len(lines)) if not lines[i].strip()), len(lines)
+    )
+    legacy_block = "\n".join(
+        [head] + lines[1:meta_end] + lines[1:meta_end] + lines[meta_end:]
+    )
+    parsed_nodes, errors = schema.parse_blocks(legacy_block)
+    assert errors == []
+    assert len(parsed_nodes) == 1
+    assert schema.normalize_node(parsed_nodes[0]) == original
+    rewritten = schema.canonical_block(parsed_nodes[0])
+    keys = _block_meta_keys(rewritten)
+    assert len(keys) == len(set(keys))
+    reparsed, errors2 = schema.parse_blocks(rewritten)
+    assert errors2 == [] and schema.normalize_node(reparsed[0]) == original
+    assert schema.canonical_block(reparsed[0]) == rewritten
