@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy import func, select, update
 
+from ..cognition.filters import enabled_skill_keys
 from ..cognition.render import brief_text, normalize_skill_name
 from ..cognition.search import default_scopes, search_nodes
 from ..cognition.store import get_store
@@ -356,6 +357,7 @@ def _candidate_lines(store, query: str, project_scope: str | None, limit: int = 
             query,
             scopes=default_scopes(project_scope),
             limit=limit,
+            enabled_skill_keys=enabled_skill_keys(),
         )
     except Exception:  # noqa: BLE001
         return "（无）"

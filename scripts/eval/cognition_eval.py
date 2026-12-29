@@ -18,6 +18,8 @@ questions.json 支持两种格式：
 - ``expect_empty``: true 表示负向题，返回任何命中都算 false_hit
 - ``project_dir``: 可选，模拟当前项目 scope
 - ``paraphrase``: true 表示同义改写正例（关键词 0 命中属预期，单独统计、不计入主正向指标）
+- ``enabled_skill_keys``: 可选，本题显式传入的启用技能集合（停用技能应不命中口径；
+  与顶层参数同义，单题覆盖）
 
 输出（--json 为稳定 JSON）：
 - 正向：hit@1 / hit@3 / hit@5 / hit@k / MRR（主正向不含 paraphrase，paraphrase 单独统计）
@@ -169,6 +171,16 @@ def evaluate_questions(
     if enabled_skill_keys is not None:
         search_kwargs["enabled_skill_keys"] = enabled_skill_keys
 
+    def _item_kwargs(item: dict) -> dict:
+        item_enabled = item.get("enabled_skill_keys")
+        if item_enabled is None:
+            return dict(search_kwargs)
+        if isinstance(item_enabled, str):
+            item_enabled = [item_enabled]
+        kwargs = dict(search_kwargs)
+        kwargs["enabled_skill_keys"] = set(item_enabled)
+        return kwargs
+
     details: list[dict] = []
     latencies: list[float] = []
     pos_total = 0
@@ -196,7 +208,7 @@ def evaluate_questions(
             limit=fetch_k,
             offset=0,
             min_score=threshold,
-            **search_kwargs,
+            **_item_kwargs(item),
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies.append(elapsed_ms)
@@ -319,6 +331,12 @@ def scan_thresholds(
             if item.get("project_dir")
             else None
         )
+        item_search_kwargs = dict(search_kwargs)
+        item_enabled = item.get("enabled_skill_keys")
+        if item_enabled is not None:
+            if isinstance(item_enabled, str):
+                item_enabled = [item_enabled]
+            item_search_kwargs["enabled_skill_keys"] = set(item_enabled)
         raw = search_nodes(
             snapshot,
             question,
@@ -326,7 +344,7 @@ def scan_thresholds(
             limit=fetch_k,
             offset=0,
             min_score=0,
-            **search_kwargs,
+            **item_search_kwargs,
         )
         rows.append((item, list(raw.get("matches") or [])))
     scan: list[dict] = []

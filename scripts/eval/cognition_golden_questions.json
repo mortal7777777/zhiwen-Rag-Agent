@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-29.1",
+  "version": "2026-12-29.2",
   "frozen_at": "2026-12-29",
-  "description": "认知库检索冻结评测集（A3）：30 条既有正向 + 22 条既有负向保持不变；新增 33 条负向（泛词/相邻领域/乱码/常识）与 9 条同义改写正例（paraphrase 单独统计）。改题需单独 PR 说明。",
+  "description": "认知库检索冻结评测集（A3/C）：30 条既有正向 + 22 条既有负向保持不变；新增 33 条负向（泛词/相邻领域/乱码/常识）、9 条同义改写正例（paraphrase 单独统计）与 3 条停用技能应不命中用例（enabled_skill_keys 显式过滤）。改题需单独 PR 说明。",
   "questions": [
     {
       "question": "怎么去掉文章里的 AI 腔和套话",
@@ -597,6 +597,33 @@
       ],
       "project_dir": null,
       "paraphrase": true
+    },
+    {
+      "question": "怎么去掉文章里的 AI 腔和套话",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "disabled_skill",
+      "enabled_skill_keys": [
+        "not-humanizer"
+      ]
+    },
+    {
+      "question": "怎么把会议录音整理成纪要和待办",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "disabled_skill",
+      "enabled_skill_keys": [
+        "not-meeting-notes"
+      ]
+    },
+    {
+      "question": "怎么写干净可维护的 Python 代码",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "disabled_skill",
+      "enabled_skill_keys": [
+        "not-python-patterns"
+      ]
     }
   ]
 }

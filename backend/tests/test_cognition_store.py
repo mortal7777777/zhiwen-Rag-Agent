@@ -300,12 +300,17 @@ def test_methods_index_external_principle_requires_mixed_or_confirm(tmp_path):
     text = render_methods_text(store.scan(force=True), enabled_skills=[])
     assert "自身原则" in text
     assert "外部原则" not in text
-    # 外部来源挂到自身来源（mixed）后可注入
+    # 外部来源挂到自身来源（mixed）：C 停用语义收紧后，mixed 不再无条件兜底放行
+    # （有意语义变更）：无来源/无 self 证据/无匹配 verified_in → 不可注入
     store.link_principle_sources("method-self0001", "method-ext00001", add=True)
     # method link 是自身 → 外部：外部 digest（skill_digest）才触发 mixed；node 来源挂入需要直接改 provenance
     store.replace_node("method-ext00001", {"provenance": "mixed"})
     snap2 = store.scan(force=True)
-    assert principle_injectable(snap2.nodes["method-ext00001"], snap2, enabled_skill_keys=set(), enabled_skills=[]) is True
+    assert principle_injectable(snap2.nodes["method-ext00001"], snap2, enabled_skill_keys=set(), enabled_skills=[]) is False
+    # 挂入非 digest 的 self 来源（method-self0001 provenance=self）后 mixed 可注入
+    store.link_principle_sources("method-ext00001", "method-self0001", add=True)
+    snap3 = store.scan(force=True)
+    assert principle_injectable(snap3.nodes["method-ext00001"], snap3, enabled_skill_keys=set(), enabled_skills=[]) is True
 
 
 def test_render_budget_degradation_reports_truncated(tmp_path):

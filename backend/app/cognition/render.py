@@ -9,8 +9,10 @@
   其他项目与 ``project:unspecified`` 不注入（P2-6：task 节点在 root 用独立分组
   渲染，不再被静默丢弃）；
 - 预算 ``cognition_index_max_chars``：先裁外部 names-only，再截断并页脚计数；
-- 原则注入门槛：active/stale 且（有 self 来源 或 至少一个外部 digest 对应
-  技能已启用）；草稿/未启用技能的 self 原则不注入。
+- 原则注入门槛：active/stale 且（self 有非 digest self 证据或已启用自创技能；
+  mixed 需 self 证据 / 已启用 active 外部 digest / 匹配 scope 的 verified_in；
+  external 需匹配 scope 的 verified_in 或至少一个已启用且 active 的外部 digest
+  来源；停用技能与 archived/stale digest 不作唯一支撑）。
 """
 
 from __future__ import annotations
@@ -283,48 +285,82 @@ def _skill_key(skill: dict) -> str:
     return normalize_skill_name(skill.get("name") or "")
 
 
-def _principle_sources_info(node: dict, snapshot, enabled_keys: set[str], skills_by_key: dict) -> tuple[list[str], bool, bool]:
-    """分析原则来源：返回 (tail 文本列表, 是否有 self 来源, 是否有已启用外部来源)。"""
+def _principle_sources_info(node: dict, snapshot, enabled_keys: set[str]) -> dict:
+    """分析原则来源证据（尾注文本 + self 证据 + 已启用 active 外部 digest 证据）。
+
+    - 来源技能已停用（key 不在 ``enabled_keys``）时尾注标注「已停用」；
+    - 外部 digest 来源只有「技能已启用且 digest status=active」才算有效支撑
+      （archived/stale/superseded 不作支撑）；
+    - self 证据 = 非 digest 的 self 节点（fact/preference/experience 等）或
+      已启用的自创技能（``skill:agent/*`` / self·mixed digest）。
+    """
     sources = list((node.get("links") or {}).get("sources") or [])
     tails: list[str] = []
-    has_self = False
-    has_external_enabled = False
     skill_names: list[str] = []
+    self_skill_keys: list[str] = []
+    has_non_digest_self = False
+    has_enabled_self_skill = False
+    has_enabled_active_external_digest = False
     for sid in sources:
         s = str(sid)
         if s.startswith("skill:"):
             name = s.split(":", 1)[1].lstrip("/")
-            tails.append(s)
-            skill_names.append(name)
-            if name.split("/")[0] == "agent" or _skill_key({"name": name.split("/")[-1]}) in enabled_keys:
-                has_self = has_self or (name.startswith("agent/"))
+            key = normalize_skill_name(name.split("/")[-1])
+            enabled = bool(key) and key in enabled_keys
+            if name.split("/")[0] == "agent" and key:
+                self_skill_keys.append(key)
+                if enabled:
+                    has_enabled_self_skill = True
+            tails.append(s if enabled else f"{s}（已停用）")
+            if enabled and name:
+                skill_names.append(name)
             continue
         src_node = snapshot.nodes.get(s) if snapshot is not None else None
         if src_node is not None:
             prov = str(src_node.get("provenance") or "self")
-            if prov == "self":
-                has_self = True
             if src_node.get("type") == "skill_digest":
                 key = _skill_key({"name": src_node.get("skill_name") or ""})
-                enabled = key in enabled_keys
+                enabled = bool(key) and key in enabled_keys
+                status = str(src_node.get("status") or "")
                 if prov == "external":
-                    has_external_enabled = has_external_enabled or enabled
+                    if enabled and status == "active":
+                        has_enabled_active_external_digest = True
+                    if not enabled:
+                        tails.append(f"{s}（已停用）")
+                    elif status != "active":
+                        tails.append(f"{s}（{status or '非活跃'}）")
+                    else:
+                        tails.append(s)
                 else:
-                    has_self = has_self or enabled
+                    if key:
+                        self_skill_keys.append(key)
+                    if enabled:
+                        has_enabled_self_skill = True
+                    tails.append(s if enabled else f"{s}（已停用）")
                 if enabled:
                     skill_names.append(str(src_node.get("skill_name") or ""))
+            else:
+                if prov == "self":
+                    has_non_digest_self = True
+                tails.append(s)
+            continue
+        if s.startswith("digest-"):
             tails.append(s)
-        elif s.startswith("digest-"):
-            tails.append(s)
-    if not sources:
-        has_self = str(node.get("provenance") or "self") == "self"
+        elif s.startswith(("exp-", "fact-", "pref-")):
+            has_non_digest_self = True
     for name in skill_names:
         if name:
             clean = name.split("/")[-1]
             mark = "skill:" + name
             if mark not in tails and f"skill:{clean}" not in tails:
                 tails.append(f"skill:{clean}")
-    return tails, has_self, has_external_enabled
+    return {
+        "tails": tails,
+        "self_skill_keys": self_skill_keys,
+        "has_non_digest_self": has_non_digest_self,
+        "has_enabled_self_skill": has_enabled_self_skill,
+        "has_enabled_active_external_digest": has_enabled_active_external_digest,
+    }
 
 
 def principle_injectable(
@@ -335,60 +371,60 @@ def principle_injectable(
     enabled_skills: Iterable[dict] | None = None,
     project_scope: str | None = None,
 ) -> bool:
-    """原则注入门槛（§7.2）：范围可见 + 有 self 来源或至少一个外部 digest 对应技能已启用。
+    """原则注入门槛（§7.2 / C 停用语义）。
 
     - 范围：global + task:* + 当前项目（project:unspecified 与其他项目不注入，D9）；
-    - 自创技能来源（``skill:agent/<name>`` 或 self digest）原则需对应技能已启用；
-    - 外部原则需当前 scope 匹配的 verified_in 或已启用的外部 digest 来源。
+    - self：仅依赖未启用自创技能且无非 digest self 证据时不可注入；
+    - mixed：存在非 digest self 证据（fact/preference/experience 等）或已启用的
+      自创技能或至少一个「技能已启用且 status=active」的外部 digest 来源 → 注入；
+      否则仅匹配 scope 的 verified_in 可注入；
+    - external：匹配 scope 的 verified_in 可注入（用户确认独立于技能开关）；
+      否则需至少一个技能已启用且 status=active 的外部 digest 来源。
     """
     if node.get("status") not in ("active", "stale"):
         return False
     if not _scope_visible(node.get("scope"), project_scope):
         return False
-    enabled_keys = set(enabled_skill_keys or {})
+    enabled_keys = {
+        normalize_skill_name(str(k))
+        for k in (enabled_skill_keys or set())
+        if normalize_skill_name(str(k))
+    }
     if enabled_skills is not None and not enabled_skill_keys:
         enabled_keys = {_skill_key(s) for s in enabled_skills}
     prov = str(node.get("provenance") or "self")
-    if prov in ("self", "mixed"):
+    sources = list((node.get("links") or {}).get("sources") or [])
+    if prov == "self":
         # 纯草稿/未启用自创技能来源的原则不可注入（P1-2）
-        sources = list((node.get("links") or {}).get("sources") or [])
-        self_skill_keys: list[str] = []
-        has_non_digest_self = False
-        for sid in sources:
-            s = str(sid)
-            if s.startswith("skill:agent/"):
-                key = normalize_skill_name(s.split("/", 1)[1])
-                if key:
-                    self_skill_keys.append(key)
-                continue
-            if s.startswith("skill:"):
-                continue
-            sn = snapshot.nodes.get(s) if snapshot is not None else None
-            if sn is None:
-                if s.startswith("exp-") or s.startswith("fact-") or s.startswith("pref-"):
-                    has_non_digest_self = True
-                continue
-            if sn.get("type") == "skill_digest" and sn.get("provenance") != "external":
-                key = _skill_key({"name": sn.get("skill_name") or ""})
-                if key:
-                    self_skill_keys.append(key)
-            elif sn.get("provenance") == "self":
-                has_non_digest_self = True
-        if prov == "self" and self_skill_keys and not has_non_digest_self:
-            if not any(k in enabled_keys for k in self_skill_keys):
-                return False
-        if prov == "self" and not self_skill_keys:
+        if not sources:
             return True
+        info = _principle_sources_info(node, snapshot, enabled_keys)
+        if info["self_skill_keys"] and not info["has_non_digest_self"]:
+            if not any(k in enabled_keys for k in info["self_skill_keys"]):
+                return False
         return True
-    if prov == "external":
-        # 仅当前 scope 匹配的 verified_in（用户确认写入）可注入；否则需已启用外部 digest 来源
+    if prov == "mixed":
+        # mixed 显式分支（不再兜底放行）：需 self 证据 / 已启用 active 外部 digest /
+        # 匹配 scope 的 verified_in
         if _matching_verified_scopes(node, project_scope):
             return True
-        _, _, has_ext = _principle_sources_info(node, snapshot, enabled_keys, {})
-        sources = list((node.get("links") or {}).get("sources") or [])
         if not sources:
             return False
-        return has_ext
+        info = _principle_sources_info(node, snapshot, enabled_keys)
+        return bool(
+            info["has_non_digest_self"]
+            or info["has_enabled_self_skill"]
+            or info["has_enabled_active_external_digest"]
+        )
+    if prov == "external":
+        # 仅当前 scope 匹配的 verified_in（用户确认写入）可注入（独立于技能开关）；
+        # 否则需已启用且 active 的外部 digest 来源
+        if _matching_verified_scopes(node, project_scope):
+            return True
+        if not sources:
+            return False
+        info = _principle_sources_info(node, snapshot, enabled_keys)
+        return bool(info["has_enabled_active_external_digest"])
     return False
 
 
@@ -405,7 +441,8 @@ def _principle_line(
     stale = _status_marker(node)
     verified = _verified_tag(node, project_scope)
     tag = label + (verified if verified else ("·未验证" if (prov == "external" or prov == "mixed") and unverified else ""))
-    tails, _has_self, _has_ext = _principle_sources_info(node, snapshot, enabled_keys, {})
+    info = _principle_sources_info(node, snapshot, enabled_keys)
+    tails = info["tails"]
     if names_only_external and prov == "external":
         return f"- [{tag}{stale}] {node.get('title')}（#{node.get('id')}）"
     src = ", ".join(tails[:6])

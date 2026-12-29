@@ -22,10 +22,11 @@ from typing import Any
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
+from ...cognition.filters import enabled_skill_keys
 from ...cognition.render import labels_for
 from ...cognition.search import default_scopes, search_nodes, semantic_fallback
 from ...cognition.store import CognitionError, _is_single_node_file, get_store
-from ...cognition.schema import parse_raw_blocks_with_offsets
+from ...cognition.schema import norm_name, parse_node_file, parse_raw_blocks_with_offsets
 from ...runtime_config import effective_or
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,21 @@ def _node_label(node: dict, project_scope: str | None = None) -> str:
     if node.get("status") == "stale":
         tag += "·待复核"
     return tag
+
+
+DISABLED_SKILL_NOTE = "注意：对应技能已停用，此摘要仅供参考。"
+
+
+def _disabled_skill_note(node: dict, enabled_keys: set[str] | None) -> str:
+    """显式读取停用技能的 digest 时返回标注（偏好未知 None 不判定）。"""
+    if enabled_keys is None or node.get("type") != "skill_digest":
+        return ""
+    key = norm_name(str(node.get("skill_name") or ""))
+    if key in enabled_keys:
+        return ""
+    name = str(node.get("skill_name") or "").strip()
+    suffix = f"（skill: {name}）" if name else ""
+    return f"{DISABLED_SKILL_NOTE}{suffix}"
 
 
 def _format_node(node: dict, *, include_body: bool = True, project_scope: str | None = None) -> str:
@@ -238,6 +254,7 @@ def make_memory_read_tool(settings, rag=None, project_dir: str | None = None, co
             project_scope = store.scope_for_project(project_dir) if project_dir else None
         except Exception:  # noqa: BLE001
             project_scope = None
+        enabled_keys = enabled_skill_keys()
 
         if node_id:
             node = snapshot.node(node_id)
@@ -247,6 +264,7 @@ def make_memory_read_tool(settings, rag=None, project_dir: str | None = None, co
                     "content": f"{_BOUNDARY}\n未找到节点 #{node_id}（可用 query 或 path 浏览索引）。",
                     "ids": [],
                 }
+            disabled_note = _disabled_skill_note(node, enabled_keys)
             body = _format_node(node, project_scope=project_scope)
             if section_text:
                 part = _extract_section(body, section_text) or _extract_section(str(node.get("content") or ""), section_text)
@@ -258,9 +276,13 @@ def make_memory_read_tool(settings, rag=None, project_dir: str | None = None, co
                 if truncated
                 else ""
             )
-            content = _hard_truncate(f"{_BOUNDARY}\n{chunk}{footer}")
+            prefix = _BOUNDARY + ("\n" + disabled_note if disabled_note else "")
+            content = _hard_truncate(f"{prefix}\n{chunk}{footer}")
+            summary = f"已读取节点 #{node_id}（{node.get('type')}，状态 {node.get('status')}）"
+            if disabled_note:
+                summary += "；对应技能已停用"
             return {
-                "summary": f"已读取节点 #{node_id}（{node.get('type')}，状态 {node.get('status')}）",
+                "summary": summary,
                 "content": content,
                 "ids": [node_id],
                 "total": 1,
@@ -289,6 +311,12 @@ def make_memory_read_tool(settings, rag=None, project_dir: str | None = None, co
                     "ids": [],
                 }
             text = raw
+            disabled_note = ""
+            norm_rel = rel_path.replace("\\", "/").lstrip("/")
+            if norm_rel.startswith("methods/digests/"):
+                parsed_node, parse_err = parse_node_file(raw)
+                if parse_err is None and parsed_node is not None:
+                    disabled_note = _disabled_skill_note(parsed_node, enabled_keys)
             ids: list[str] = []
             if not rel_path.endswith("INDEX.md") and not _is_single_node_file(rel_path):
                 ids = [nid for nid, *_ in parse_raw_blocks_with_offsets(raw)]
@@ -307,9 +335,13 @@ def make_memory_read_tool(settings, rag=None, project_dir: str | None = None, co
                 if truncated
                 else ""
             )
+            prefix = _BOUNDARY + ("\n" + disabled_note if disabled_note else "")
+            summary = f"已读取认知库页面 {rel_path}（{len(text)} 字符）"
+            if disabled_note:
+                summary += "；对应技能已停用"
             return {
-                "summary": f"已读取认知库页面 {rel_path}（{len(text)} 字符）",
-                "content": _hard_truncate(f"{_BOUNDARY}\n{chunk}{footer}"),
+                "summary": summary,
+                "content": _hard_truncate(f"{prefix}\n{chunk}{footer}"),
                 "ids": ids,
                 "truncated": truncated,
             }
@@ -332,11 +364,18 @@ def make_memory_read_tool(settings, rag=None, project_dir: str | None = None, co
             types=types,
             limit=lim,
             offset=off,
+            enabled_skill_keys=enabled_keys,
         )
         semantic: list[dict] = []
         if result.get("total", 0) == 0 and bool(effective_or(settings, "cognition_semantic_fallback", False)):
             semantic = semantic_fallback(
-                snapshot, text_query, rag, scopes=scopes, types=types, top_k=5
+                snapshot,
+                text_query,
+                rag,
+                scopes=scopes,
+                types=types,
+                top_k=5,
+                enabled_skill_keys=enabled_keys,
             )
         ids = [str(m.get("id")) for m in (result.get("matches") or [])]
         if semantic:

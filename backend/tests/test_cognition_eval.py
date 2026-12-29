@@ -165,6 +165,53 @@ def test_threshold_scan_uses_raw_min_score_zero_scores():
     assert scan[1.5]["negative_false_hits"] == 0
 
 
+def test_evaluate_questions_per_item_enabled_skill_keys_filters_digest():
+    mod = _load_eval_module()
+    digest = _node("digest-aa000001", "去 AI 味改写", "删套话补细节", type="skill_digest")
+    digest["skill_name"] = "humanizer"
+    snap = _snapshot([digest])
+    store = _StoreStub()
+    unfiltered = mod.evaluate_questions(
+        store,
+        [{"question": "删套话", "expect_empty": True}],
+        snapshot=snap,
+        min_score=0,
+    )
+    assert unfiltered["false_hits"] == 1
+    filtered = mod.evaluate_questions(
+        store,
+        [
+            {
+                "question": "删套话",
+                "expect_empty": True,
+                "enabled_skill_keys": ["other-skill"],
+            }
+        ],
+        snapshot=snap,
+        min_score=0,
+        threshold_scan=[0.0],
+    )
+    assert filtered["negative_questions"] == 1
+    assert filtered["negative_pass_rate"] == 1.0 and filtered["false_hits"] == 0
+    # 阈值扫描同样遵守单题 enabled_skill_keys
+    scan = filtered["threshold_scan"][0]
+    assert scan["negative_false_hits"] == 0
+    # 启用该技能则恢复命中
+    enabled = mod.evaluate_questions(
+        store,
+        [
+            {
+                "question": "删套话",
+                "expect_empty": True,
+                "enabled_skill_keys": ["humanizer"],
+            }
+        ],
+        snapshot=snap,
+        min_score=0,
+    )
+    assert enabled["false_hits"] == 1
+
+
 def test_frozen_golden_questions_shape_and_metadata():
     data = json.loads(
         (ROOT / "scripts" / "eval" / "cognition_golden_questions.json").read_text(

@@ -19,6 +19,8 @@ import threading
 import time
 from typing import Any, Iterable
 
+from .schema import norm_name
+
 logger = logging.getLogger(__name__)
 
 SEMANTIC_FALLBACK_TIMEOUT_S = 2.0
@@ -136,6 +138,23 @@ def _snippet(node: dict, query_tokens: list[str]) -> str:
     return text[:_HEADER_SNIPPET] + "…"
 
 
+def _normalized_enabled_keys(enabled_skill_keys) -> set[str] | None:
+    """None 表示不过滤；否则归一化为 norm_name 集合（空集合 = 没有启用技能）。"""
+    if enabled_skill_keys is None:
+        return None
+    return {
+        norm_name(str(key))
+        for key in enabled_skill_keys
+        if norm_name(str(key))
+    }
+
+
+def _skill_digest_allowed(node: dict, enabled_keys: set[str] | None) -> bool:
+    if enabled_keys is None or node.get("type") != "skill_digest":
+        return True
+    return norm_name(str(node.get("skill_name") or "")) in enabled_keys
+
+
 def search_nodes(
     snapshot,
     query: str,
@@ -146,11 +165,15 @@ def search_nodes(
     limit: int = 20,
     offset: int = 0,
     min_score: float | None = DEFAULT_MIN_SCORE,
+    enabled_skill_keys: Iterable[str] | None = None,
 ) -> dict:
     """关键词检索；返回 {matches,total,truncated,limit,offset,query}。
 
     低于 ``min_score``（默认 1.5）的弱命中直接丢弃，避免无关问句仅共享
     一个泛词二元组时也返回结果；传 0/None 可关闭过滤。
+    ``enabled_skill_keys`` 非 None 时过滤对应技能未启用的 ``skill_digest``
+    节点（按 ``norm_name(skill_name)`` 比对；非 digest 类型不受影响）；
+    分页与 total 在过滤后计算。
     """
     threshold = max(0.0, float(min_score)) if min_score is not None else 0.0
     query_tokens = tokenize(query)
@@ -159,6 +182,7 @@ def search_nodes(
     )
     type_set = set(types) if types else None
     status_set = set(statuses or ("active", "stale"))
+    enabled_keys = _normalized_enabled_keys(enabled_skill_keys)
     total = 0
     scored: list[tuple[float, str, dict]] = []
     nodes = (snapshot.nodes if snapshot is not None else {}) or {}
@@ -166,6 +190,8 @@ def search_nodes(
         if node.get("status") not in status_set:
             continue
         if type_set and node.get("type") not in type_set:
+            continue
+        if not _skill_digest_allowed(node, enabled_keys):
             continue
         if not _scope_allowed(str(node.get("scope") or "global"), scope_set):
             continue
@@ -235,18 +261,25 @@ def semantic_fallback(
     top_k: int = 5,
     min_score: float = 0.35,
     timeout_s: float = SEMANTIC_FALLBACK_TIMEOUT_S,
+    enabled_skill_keys: Iterable[str] | None = None,
 ) -> list[dict]:
-    """语义兜底（N6）：仅调用方在关键词 0 命中且开关开时调用；失败/超时静默返回 []。"""
+    """语义兜底（N6）：仅调用方在关键词 0 命中且开关开时调用；失败/超时静默返回 []。
+
+    ``enabled_skill_keys`` 与关键词检索同口径：过滤未启用技能的 digest。
+    """
     embeddings = getattr(rag, "embeddings", None) if rag is not None else None
     if embeddings is None or not str(query or "").strip():
         return []
     scope_set = set(scopes) if scopes else None
     type_set = set(types) if types else None
+    enabled_keys = _normalized_enabled_keys(enabled_skill_keys)
     candidates = []
     for node in (snapshot.nodes or {}).values():
         if node.get("status") not in ("active", "stale"):
             continue
         if type_set and node.get("type") not in type_set:
+            continue
+        if not _skill_digest_allowed(node, enabled_keys):
             continue
         if not _scope_allowed(str(node.get("scope") or "global"), scope_set):
             continue
