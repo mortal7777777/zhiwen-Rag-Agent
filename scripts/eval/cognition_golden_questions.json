@@ -1,327 +1,602 @@
-[
-  {
-    "question": "怎么去掉文章里的 AI 腔和套话",
-    "expected_ids": [
-      "digest-4d57c09b"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "刚接手一个陌生代码库，先怎么了解整体架构",
-    "expected_ids": [
-      "digest-1ddcda36"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么排查 GitHub PR 上失败的 CI 检查",
-    "expected_ids": [
-      "digest-5a3d9d32"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么从扫描版 PDF 里提取表格和文字",
-    "expected_ids": [
-      "digest-0941d52f"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "写论文要做系统性文献综述，如何筛选和核验引用",
-    "expected_ids": [
-      "digest-93e0a3c4",
-      "digest-9a0691fe"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "前端项目想用 p5.js 做生成艺术，如何保证可复现",
-    "expected_ids": [
-      "digest-09d0f4e5"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "用 Vue3 写组件有哪些组合式 API 最佳实践",
-    "expected_ids": [
-      "digest-62968f34"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "如何让 agent harness 的工具和观测更可靠",
-    "expected_ids": [
-      "digest-1e60a55a"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "前端 UI 怎么做出高级感、优化间距和交互细节",
-    "expected_ids": [
-      "digest-68a89033",
-      "digest-bb209493"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "邮件写得不够专业怎么润色",
-    "expected_ids": [
-      "digest-7c45c6e7"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么把会议录音整理成纪要和待办",
-    "expected_ids": [
-      "digest-d4a7055f"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "帮我评估这段文本属于什么级别的翻译任务",
-    "expected_ids": [
-      "digest-ef0e7942"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "要生成深色背景的技术架构图，有什么规范",
-    "expected_ids": [
-      "digest-f3ba6daf",
-      "digest-92116fc8"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "编写 Python 单元测试如何做 TDD",
-    "expected_ids": [
-      "digest-20e5a30e",
-      "digest-17801a00"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "我在用 Playwright 测本地 Web 应用，怎么组织测试",
-    "expected_ids": [
-      "digest-60c9ad4c",
-      "digest-0b239feb"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么用正则从半结构化文本解析发票",
-    "expected_ids": [
-      "digest-db244050"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "写一个 ComfyUI 扩散工作流",
-    "expected_ids": [
-      "digest-787e24cf"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么生成 Excel 表格处理脚本",
-    "expected_ids": [
-      "digest-6e497257"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么做 Docker Compose 隔离和最小权限",
-    "expected_ids": [
-      "digest-da5578dd"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "对抗 AppSec 威胁建模怎么做",
-    "expected_ids": [
-      "digest-e20133ef"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "长文怎么开篇才能让读者信服",
-    "expected_ids": [
-      "digest-da33313b"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么给文章配图，有哪些构图和风格原则",
-    "expected_ids": [
-      "digest-490f6137"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎样做学术论文的结构化评审打分",
-    "expected_ids": [
-      "digest-9f635446"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "PR 收到很多 review 评论，怎么逐条处理",
-    "expected_ids": [
-      "digest-b8eee58f"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "帮我设计 REST API 的状态码和资源命名",
-    "expected_ids": [
-      "digest-9b508383"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "如何编写 FastAPI 的分层路由与依赖注入",
-    "expected_ids": [
-      "digest-f9dd2ca6"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "Vite 构建环境变量怎么安全管理",
-    "expected_ids": [
-      "digest-9adf392f"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "怎么写干净可维护的 Python 代码",
-    "expected_ids": [
-      "digest-ea9c8f98"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "提交代码前想请人做独立代码审查，有哪些检查点",
-    "expected_ids": [
-      "digest-dedc9595"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "项目要上线，做一次安全审查清单",
-    "expected_ids": [
-      "digest-f87bea87"
-    ],
-    "project_dir": null
-  },
-  {
-    "question": "今天北京天气怎么样",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "推荐一家附近好吃的火锅店",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "量子香蕉乐队 2026 巡演门票价格",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "给我讲讲三国演义里关羽的故事",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "怎么养一只柴犬",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "股票基金怎么定投",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "2026 年世界杯决赛比分",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "如何做红烧肉",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "帮我写一封情书",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "火星殖民地的法律条文怎么写",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "请解释相对论的时间膨胀",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "如何治疗感冒发烧",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "吉他入门指法",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "足球比赛阵型",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "我的世界红石电路",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "量子力学薛定谔方程",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "怎么给 WordPress 网站换主题",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "PDF 文件太大怎么压缩",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "怎么重启 MySQL 服务",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "如何更换汽车轮胎",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "钢琴入门练习曲推荐",
-    "expect_empty": true,
-    "project_dir": null
-  },
-  {
-    "question": "龘靐齉爩 不存在的火星方言语法手册",
-    "expect_empty": true,
-    "project_dir": null
-  }
-]
+{
+  "version": "2026-12-29.1",
+  "frozen_at": "2026-12-29",
+  "description": "认知库检索冻结评测集（A3）：30 条既有正向 + 22 条既有负向保持不变；新增 33 条负向（泛词/相邻领域/乱码/常识）与 9 条同义改写正例（paraphrase 单独统计）。改题需单独 PR 说明。",
+  "questions": [
+    {
+      "question": "怎么去掉文章里的 AI 腔和套话",
+      "expected_ids": [
+        "digest-4d57c09b"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "刚接手一个陌生代码库，先怎么了解整体架构",
+      "expected_ids": [
+        "digest-1ddcda36"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么排查 GitHub PR 上失败的 CI 检查",
+      "expected_ids": [
+        "digest-5a3d9d32"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么从扫描版 PDF 里提取表格和文字",
+      "expected_ids": [
+        "digest-0941d52f"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "写论文要做系统性文献综述，如何筛选和核验引用",
+      "expected_ids": [
+        "digest-93e0a3c4",
+        "digest-9a0691fe"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "前端项目想用 p5.js 做生成艺术，如何保证可复现",
+      "expected_ids": [
+        "digest-09d0f4e5"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "用 Vue3 写组件有哪些组合式 API 最佳实践",
+      "expected_ids": [
+        "digest-62968f34"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "如何让 agent harness 的工具和观测更可靠",
+      "expected_ids": [
+        "digest-1e60a55a"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "前端 UI 怎么做出高级感、优化间距和交互细节",
+      "expected_ids": [
+        "digest-68a89033",
+        "digest-bb209493"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "邮件写得不够专业怎么润色",
+      "expected_ids": [
+        "digest-7c45c6e7"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么把会议录音整理成纪要和待办",
+      "expected_ids": [
+        "digest-d4a7055f"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "帮我评估这段文本属于什么级别的翻译任务",
+      "expected_ids": [
+        "digest-ef0e7942"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "要生成深色背景的技术架构图，有什么规范",
+      "expected_ids": [
+        "digest-f3ba6daf",
+        "digest-92116fc8"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "编写 Python 单元测试如何做 TDD",
+      "expected_ids": [
+        "digest-20e5a30e",
+        "digest-17801a00"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "我在用 Playwright 测本地 Web 应用，怎么组织测试",
+      "expected_ids": [
+        "digest-60c9ad4c",
+        "digest-0b239feb"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么用正则从半结构化文本解析发票",
+      "expected_ids": [
+        "digest-db244050"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "写一个 ComfyUI 扩散工作流",
+      "expected_ids": [
+        "digest-787e24cf"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么生成 Excel 表格处理脚本",
+      "expected_ids": [
+        "digest-6e497257"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么做 Docker Compose 隔离和最小权限",
+      "expected_ids": [
+        "digest-da5578dd"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "对抗 AppSec 威胁建模怎么做",
+      "expected_ids": [
+        "digest-e20133ef"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "长文怎么开篇才能让读者信服",
+      "expected_ids": [
+        "digest-da33313b"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么给文章配图，有哪些构图和风格原则",
+      "expected_ids": [
+        "digest-490f6137"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎样做学术论文的结构化评审打分",
+      "expected_ids": [
+        "digest-9f635446"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "PR 收到很多 review 评论，怎么逐条处理",
+      "expected_ids": [
+        "digest-b8eee58f"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "帮我设计 REST API 的状态码和资源命名",
+      "expected_ids": [
+        "digest-9b508383"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "如何编写 FastAPI 的分层路由与依赖注入",
+      "expected_ids": [
+        "digest-f9dd2ca6"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "Vite 构建环境变量怎么安全管理",
+      "expected_ids": [
+        "digest-9adf392f"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "怎么写干净可维护的 Python 代码",
+      "expected_ids": [
+        "digest-ea9c8f98"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "提交代码前想请人做独立代码审查，有哪些检查点",
+      "expected_ids": [
+        "digest-dedc9595"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "项目要上线，做一次安全审查清单",
+      "expected_ids": [
+        "digest-f87bea87"
+      ],
+      "project_dir": null
+    },
+    {
+      "question": "今天北京天气怎么样",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "推荐一家附近好吃的火锅店",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "量子香蕉乐队 2026 巡演门票价格",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "给我讲讲三国演义里关羽的故事",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "怎么养一只柴犬",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "股票基金怎么定投",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "2026 年世界杯决赛比分",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "如何做红烧肉",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "帮我写一封情书",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "火星殖民地的法律条文怎么写",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "请解释相对论的时间膨胀",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "如何治疗感冒发烧",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "吉他入门指法",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "足球比赛阵型",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "我的世界红石电路",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "量子力学薛定谔方程",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "怎么给 WordPress 网站换主题",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "PDF 文件太大怎么压缩",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "怎么重启 MySQL 服务",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "如何更换汽车轮胎",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "钢琴入门练习曲推荐",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "龘靐齉爩 不存在的火星方言语法手册",
+      "expect_empty": true,
+      "project_dir": null
+    },
+    {
+      "question": "帮我推荐一部最近好看的电影",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "电脑系统时间不准怎么校准",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "怎么清理磁盘空间不足的文件",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "手机充电很慢是什么原因",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "什么东西可以改善睡眠质量",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "如何提高工作效率",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "今天有什么热点新闻",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "明天会下雨吗",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "怎么做番茄炒蛋",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "帮我推荐一首适合跑步听的歌",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "电脑蓝屏怎么修复",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "怎么设置无线路由器密码",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "手机缓存垃圾怎么清理",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "忘记银行卡密码怎么办",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "怎么挑选一双合适的跑鞋",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "宠物猫掉毛严重怎么办",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "高考志愿怎么填报",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "汽车保养多久做一次",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "面试怎么谈薪资",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "熬夜之后怎么补觉",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "generic_word"
+    },
+    {
+      "question": "怎么用 Kubernetes 部署 PostgreSQL 集群",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "如何用 Rust 写一个操作系统内核",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "SolidJS 的响应式原理是什么",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "如何配置 Nginx 反向代理和 HTTPS 证书",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "MongoDB 数据建模有哪些最佳实践",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "Blender 三维建模入门教程",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "Unity 游戏引擎怎么入门",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "怎么用 Kafka 做消息队列削峰",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "adjacent_domain"
+    },
+    {
+      "question": "asdfghjkl qwertyuiop 123456",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "gibberish"
+    },
+    {
+      "question": "天书呰嗝 囍嚞 不存在语料",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "gibberish"
+    },
+    {
+      "question": "长城有多长",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "commonsense"
+    },
+    {
+      "question": "光速是多少",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "commonsense"
+    },
+    {
+      "question": "珠穆朗玛峰有多高",
+      "expect_empty": true,
+      "project_dir": null,
+      "category": "commonsense"
+    },
+    {
+      "question": "把机器腔调的文字改得自然接地气",
+      "expected_ids": [
+        "digest-4d57c09b"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "how to make writing sound less robotic and more human",
+      "expected_ids": [
+        "digest-4d57c09b"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "flashcard spaced repetition app for memorizing vocabulary",
+      "expected_ids": [
+        "digest-4c36e20f"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "spaced repetition study cards for language learning",
+      "expected_ids": [
+        "digest-4c36e20f"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "optimize resume for a job posting keywords",
+      "expected_ids": [
+        "digest-06ce30ce"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "keep my monthly budget under control with a spreadsheet",
+      "expected_ids": [
+        "digest-6e497257"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "organize my messy downloads folder into clean categories",
+      "expected_ids": [
+        "digest-f00482f9"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "turn meeting audio into action items with owners",
+      "expected_ids": [
+        "digest-d4a7055f"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    },
+    {
+      "question": "secure containers least privilege non root",
+      "expected_ids": [
+        "digest-da5578dd"
+      ],
+      "project_dir": null,
+      "paraphrase": true
+    }
+  ]
+}
