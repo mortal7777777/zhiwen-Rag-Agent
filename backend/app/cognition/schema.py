@@ -59,7 +59,8 @@ CONTENT_LIMITS = {
     "experience": 600,
     "method": 1500,
     "note": 2000,
-    "skill_digest": 4000,
+    # v2 digest 的 content 只存核心原则（≤200 字）；1500 仍兼容存量 v1（实测最长 1118）
+    "skill_digest": 1500,
 }
 TITLE_LIMIT = 80
 CONTEXT_LIMIT = 300
@@ -114,6 +115,7 @@ _CORE_FIELDS = (
     "cautions",
     "conflicts",
     "digest_version",
+    "schema_version",
     "generated_at",
     "generated_by",
 )
@@ -333,6 +335,13 @@ def normalize_node(node: dict) -> dict:
         out["digest_version"] = int(raw.get("digest_version") or 0)
     except (TypeError, ValueError):
         out["digest_version"] = 0
+    if node_type == "skill_digest":
+        # schema_version：digest 节点格式版本（缺省 1 = 旧 content 拼接格式；2 = 结构化字段为唯一来源）
+        try:
+            schema_version = int(raw.get("schema_version") or 1)
+        except (TypeError, ValueError):
+            schema_version = 1
+        out["schema_version"] = max(1, schema_version)
     out["content"] = str(raw.get("content") or "").strip()
     # 其它未知字段保留（不写入 canonical 输出，避免元数据漂移）
     return out

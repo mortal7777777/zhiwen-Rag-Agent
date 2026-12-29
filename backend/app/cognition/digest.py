@@ -67,16 +67,16 @@ class DigestBusyError(RuntimeError):
 
 class SkillDigestOut(BaseModel):
     title: str = Field(default="", description="≤60字，技能的抽象标题")
-    summary: str = Field(default="", description="≤120字一句话")
+    summary: str = Field(default="", description="≤80字一句话")
     scope: str = Field(default="global", description="global | task | project")
     scope_note: str = Field(default="", description="适用范围/不适用说明")
     principle: str = Field(default="", description="≤200字，1~3句核心原则/解决什么矛盾（不是复述步骤）")
-    applicable_when: str = Field(default="", description="≤160字，何时用/触发条件")
-    not_applicable_when: str = Field(default="", description="≤160字，反例/不适用")
-    preconditions: str = Field(default="", description="≤160字，前提/工具/环境")
-    steps_digest: list[str] = Field(default_factory=list, description="3~6条步骤概要，不逐字抄原文")
-    cautions: str = Field(default="", description="≤160字，注意事项/坑")
-    conflicts: str = Field(default="", description="≤160字，与已有原则/技能可能冲突或条件差异")
+    applicable_when: str = Field(default="", description="≤120字，何时用/触发条件")
+    not_applicable_when: str = Field(default="", description="≤120字，反例/不适用")
+    preconditions: str = Field(default="", description="≤120字，前提/工具/环境")
+    steps_digest: list[str] = Field(default_factory=list, description="≤5条步骤概要，不逐字抄原文")
+    cautions: str = Field(default="", description="≤120字，注意事项/坑")
+    conflicts: str = Field(default="", description="≤120字，与已有原则/技能可能冲突或条件差异")
     attach_to_principle_id: str | None = Field(default=None, description="已有原则 id 或 null")
     new_principle: bool = Field(default=False, description="是否建议新建原则")
     confidence: float = Field(default=0.7, description="0~1 置信度")
@@ -219,6 +219,7 @@ _DIGEST_SYSTEM_PROMPT = (
     "任务：把技能抽象为 1~3 句核心原则 + 适用范围/前提/步骤概要/注意事项，挂到已有原则或建议新建原则；"
     "不逐字抄原文、不复制代码/命令全文；外部技能是他人方法论（未经验证），不得当作已验证事实；"
     "已有原则能覆盖就 attach_to_principle_id，不要为每个技能新建原则（new_principle 仅当确实没有合适原则）。"
+    "篇幅收紧：summary ≤80 字、applicable_when/not_applicable_when ≤120 字、steps_digest ≤5 条。"
 )
 
 
@@ -636,34 +637,21 @@ class SkillDigestService:
     def _build_digest_node(self, skill: dict, output: dict, *, origin: str, slug: str, did: str, scope: str) -> dict:
         provenance = "self" if origin == "agent" else "external"
         title = _truncate(output.get("title") or skill.get("name"), 60) or str(skill.get("name"))
-        summary = _truncate(output.get("summary") or skill.get("description") or "", 120)
+        summary = _truncate(output.get("summary") or skill.get("description") or "", 80)
         principle_text = _truncate(output.get("principle") or summary, 200)
-        applicable = _truncate(output.get("applicable_when") or skill.get("when_to_use") or summary, 160)
-        not_applicable = _truncate(output.get("not_applicable_when") or skill.get("when_not_to_use") or "", 160)
-        preconditions = _truncate(output.get("preconditions") or "", 160)
-        cautions = _truncate(output.get("cautions") or "", 160)
-        conflicts = _truncate(output.get("conflicts") or "", 160)
+        applicable = _truncate(output.get("applicable_when") or skill.get("when_to_use") or summary, 120)
+        not_applicable = _truncate(output.get("not_applicable_when") or skill.get("when_not_to_use") or "", 120)
+        preconditions = _truncate(output.get("preconditions") or "", 120)
+        cautions = _truncate(output.get("cautions") or "", 120)
+        conflicts = _truncate(output.get("conflicts") or "", 120)
         steps = [
-            _truncate(s, 120)
+            _truncate(s, 100)
             for s in (output.get("steps_digest") or [])
             if str(s).strip()
-        ][:6]
-        body_lines = [
-            f"核心原则：{principle_text}",
-            f"何时用：{applicable or '未注明'}",
-        ]
-        if not_applicable:
-            body_lines.append(f"不适用：{not_applicable}")
-        if preconditions:
-            body_lines.append(f"前提：{preconditions}")
-        if steps:
-            body_lines.append("步骤概要：")
-            body_lines.extend(f"- {s}" for s in steps)
-        if cautions:
-            body_lines.append(f"注意：{cautions}")
-        if conflicts:
-            body_lines.append(f"冲突/差异：{conflicts}")
-        content = "\n".join(body_lines)[:4000]
+        ][:5]
+        # schema v2：结构化字段为唯一事实来源，content 只保留核心原则（≤200 字）；
+        # memory_read 的 _format_node 按结构化字段拼装完整正文（v1 旧文件仍按 content 展示）
+        content = principle_text
         sources = [str(s) for s in (skill.get("sources") or []) if str(s)]
         if str(skill.get("primary_source") or skill.get("source") or "") not in sources:
             sources.append(str(skill.get("primary_source") or skill.get("source") or ""))
@@ -704,6 +692,7 @@ class SkillDigestService:
                 "cautions": cautions,
                 "conflicts": conflicts,
                 "digest_version": 1,
+                "schema_version": 2,
                 "generated_at": today_str(),
                 "generated_by": str((self._model_id() or ""))[:80],
             }

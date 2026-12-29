@@ -477,6 +477,13 @@ def main() -> int:
         enabled_skill_names=enabled_names,
         enabled_skills=enabled_skills,
     )
+    methods_chars = int(rendered.get("methods_chars") or 0)
+    index_text = str(rendered.get("methods_index") or "")
+    index_lines = [ln for ln in index_text.split("\n") if ln.strip()]
+    marker = "## 启用技能（未归入原则的）"
+    head, tail = index_text.split(marker, 1) if marker in index_text else (index_text, "")
+    principle_lines = sum(1 for ln in head.split("\n") if ln.startswith("- "))
+    skill_lines = sum(1 for ln in tail.split("\n") if ln.startswith("- "))
     summary = {
         **evaluation,
         "dataset": dataset_meta,
@@ -484,7 +491,17 @@ def main() -> int:
         "errors": list(snapshot.errors),
         "index": {
             "root_chars": int(rendered.get("root_chars") or 0),
-            "methods_chars": int(rendered.get("methods_chars") or 0),
+            "methods_chars": methods_chars,
+            "methods_index_chars": len(index_text),
+            "wrapper_chars": max(0, methods_chars - len(index_text)),
+            "index_lines": len(index_lines),
+            "avg_line_chars": (
+                round(sum(len(ln) for ln in index_lines) / len(index_lines), 1)
+                if index_lines
+                else 0.0
+            ),
+            "principle_lines": principle_lines,
+            "skill_lines": skill_lines,
             "truncated": bool(rendered.get("truncated")),
             "budget": int(rendered.get("budget") or 0),
         },
@@ -502,7 +519,9 @@ def main() -> int:
             f"（{summary['false_hit_rate']}）；min_score={summary['min_score']}；"
             f"延迟 p50={lat['p50']}ms p95={lat['p95']}ms；"
             f"节点 {summary['nodes']}，索引 root {summary['index']['root_chars']} + methods "
-            f"{summary['index']['methods_chars']} / 预算 {summary['index']['budget']}"
+            f"{summary['index']['methods_chars']}（wrapper {summary['index']['wrapper_chars']} + "
+            f"index {summary['index']['methods_index_chars']}，{summary['index']['index_lines']} 行，"
+            f"均 {summary['index']['avg_line_chars']} 字）/ 预算 {summary['index']['budget']}"
             f"（截断={summary['index']['truncated']}）"
         )
         for row in summary.get("threshold_scan") or []:

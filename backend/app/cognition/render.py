@@ -47,7 +47,7 @@ def normalize_skill_name(name: str) -> str:
 
 
 def brief_text(text: str, limit: int = 96) -> str:
-    """一句话摘要（≤limit 字），确定性截断。"""
+    """一句话摘要（≤limit 字），确定性截断；超长时优先在最近的分句标点处收尾。"""
     one = " ".join(str(text or "").split())
     if not one:
         return ""
@@ -55,8 +55,17 @@ def brief_text(text: str, limit: int = 96) -> str:
     if match and match.start() <= limit:
         one = one[: match.start()].strip()
     if len(one) > limit:
-        one = one[: limit - 1].rstrip() + "…"
+        head = one[: limit - 1].rstrip()
+        cut = max(head.rfind(ch) for ch in "，、；：,;")
+        if cut >= max(8, limit // 3):
+            one = head[:cut].rstrip() + "…"
+        else:
+            one = head + "…"
     return one
+
+
+# B2（方案 A）：方法论索引里技能行 brief 上限 48（原 96），86 技能索引压到 ≤12.5K 预算内
+METHODS_BRIEF_LIMIT = 48
 
 
 def _scope_visible(scope: str | None, project_scope: str | None) -> bool:
@@ -537,7 +546,9 @@ def render_methods_text(
         source = str(skill.get("primary_source") or skill.get("source") or "")
         if source == "zhiwen":
             # 内置 brief 模板：不进原则网、不生成 digest；保留技能行
-            brief = brief_text(skill.get("when_to_use") or skill.get("description") or "", 96)
+            brief = brief_text(
+                skill.get("when_to_use") or skill.get("description") or "", METHODS_BRIEF_LIMIT
+            )
             skill_lines.append(
                 f"- {label} {name} — {brief}（skill_view(name=\"{name}\")）" if brief else f"- {label} {name}（skill_view(name=\"{name}\")）"
             )
@@ -547,13 +558,16 @@ def render_methods_text(
                 skill_lines.append(f"- {label} {name}（#{digest.get('id')}）")
                 continue
             brief = brief_text(
-                digest.get("summary") or digest.get("applicable_when") or digest.get("when_to_use") or "", 96
+                digest.get("summary") or digest.get("applicable_when") or digest.get("when_to_use") or "",
+                METHODS_BRIEF_LIMIT,
             )
             dtag = "" if str(digest.get("validation") or "").lower() == "verified" else "·未验证"
             line = f"- {label}{dtag} {name} — {brief}（#{digest.get('id')}；skill_view(name=\"{name}\")）"
             skill_lines.append(line)
         else:
-            brief = brief_text(skill.get("when_to_use") or skill.get("description") or "", 96)
+            brief = brief_text(
+                skill.get("when_to_use") or skill.get("description") or "", METHODS_BRIEF_LIMIT
+            )
             if names_only_external and source != "agent":
                 skill_lines.append(f"- {label} {name}（skill_view(name=\"{name}\")）")
             elif brief:

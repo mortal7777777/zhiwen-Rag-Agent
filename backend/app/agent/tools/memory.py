@@ -82,6 +82,7 @@ def _node_label(node: dict, project_scope: str | None = None) -> str:
 
 
 DISABLED_SKILL_NOTE = "注意：对应技能已停用，此摘要仅供参考。"
+DIGEST_V2_SCHEMA_VERSION = 2
 
 
 def _disabled_skill_note(node: dict, enabled_keys: set[str] | None) -> str:
@@ -94,6 +95,48 @@ def _disabled_skill_note(node: dict, enabled_keys: set[str] | None) -> str:
     name = str(node.get("skill_name") or "").strip()
     suffix = f"（skill: {name}）" if name else ""
     return f"{DISABLED_SKILL_NOTE}{suffix}"
+
+
+def _str_list_text(value) -> str:
+    if isinstance(value, (list, tuple)):
+        return "；".join(str(x).strip() for x in value if str(x).strip())
+    return str(value or "").strip()
+
+
+def _digest_v2_body(node: dict) -> str:
+    """v2 digest 正文：结构化字段为唯一来源，content 只存核心原则（≤200 字）。"""
+    lines: list[str] = []
+    principle = str(node.get("content") or "").strip()
+    if principle:
+        lines.append(f"核心原则：{principle}")
+    summary = str(node.get("summary") or "").strip()
+    if summary:
+        lines.append(f"摘要：{summary}")
+    preconditions = _str_list_text(node.get("preconditions"))
+    if preconditions:
+        lines.append(f"前提：{preconditions}")
+    steps = [str(s).strip() for s in (node.get("steps_digest") or []) if str(s).strip()]
+    if steps:
+        lines.append("步骤概要：")
+        lines.extend(f"- {s}" for s in steps)
+    cautions = _str_list_text(node.get("cautions"))
+    if cautions:
+        lines.append(f"注意：{cautions}")
+    conflicts = _str_list_text(node.get("conflicts"))
+    if conflicts:
+        lines.append(f"冲突/差异：{conflicts}")
+    return "\n".join(lines)
+
+
+def _node_body(node: dict) -> str:
+    if node.get("type") == "skill_digest":
+        try:
+            schema_version = int(node.get("schema_version") or 1)
+        except (TypeError, ValueError):
+            schema_version = 1
+        if schema_version >= DIGEST_V2_SCHEMA_VERSION:
+            return _digest_v2_body(node)
+    return str(node.get("content") or "")
 
 
 def _format_node(node: dict, *, include_body: bool = True, project_scope: str | None = None) -> str:
@@ -130,9 +173,11 @@ def _format_node(node: dict, *, include_body: bool = True, project_scope: str | 
         )
     if node.get("source_refs"):
         lines.append("来源引用：" + ", ".join(str(x) for x in node["source_refs"][:6]))
-    if include_body and node.get("content"):
-        lines.append("")
-        lines.append(str(node.get("content")))
+    if include_body:
+        body = _node_body(node)
+        if body:
+            lines.append("")
+            lines.append(body)
     return "\n".join(lines)
 
 
