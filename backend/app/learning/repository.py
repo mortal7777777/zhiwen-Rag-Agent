@@ -524,26 +524,73 @@ def action_to_dict(row: LearningAction) -> dict:
     }
 
 
-def list_actions(
-    db,
+def _filter_actions(
+    stmt,
     *,
     record_id: int | None = None,
     status: str | None = None,
     trigger: str | None = None,
+    action_type: str | None = None,
     conversation_id: int | None = None,
-    limit: int = 100,
-) -> list[LearningAction]:
-    stmt = select(LearningAction)
+):
     if record_id is not None:
         stmt = stmt.where(LearningAction.record_id == int(record_id))
     if status:
         stmt = stmt.where(LearningAction.status == str(status))
     if trigger:
         stmt = stmt.where(LearningAction.trigger == str(trigger))
+    if action_type:
+        stmt = stmt.where(LearningAction.action_type == str(action_type))
     if conversation_id is not None:
         stmt = stmt.where(LearningAction.conversation_id == int(conversation_id))
-    stmt = stmt.order_by(LearningAction.id.asc()).limit(max(1, min(500, int(limit or 100))))
+    return stmt
+
+
+def list_actions(
+    db,
+    *,
+    record_id: int | None = None,
+    status: str | None = None,
+    trigger: str | None = None,
+    action_type: str | None = None,
+    conversation_id: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[LearningAction]:
+    stmt = _filter_actions(
+        select(LearningAction),
+        record_id=record_id,
+        status=status,
+        trigger=trigger,
+        action_type=action_type,
+        conversation_id=conversation_id,
+    )
+    stmt = (
+        stmt.order_by(LearningAction.id.asc())
+        .limit(max(1, min(500, int(limit or 100))))
+        .offset(max(0, int(offset or 0)))
+    )
     return list(db.execute(stmt).scalars().all())
+
+
+def count_actions(
+    db,
+    *,
+    record_id: int | None = None,
+    status: str | None = None,
+    trigger: str | None = None,
+    action_type: str | None = None,
+    conversation_id: int | None = None,
+) -> int:
+    stmt = _filter_actions(
+        select(func.count(LearningAction.id)),
+        record_id=record_id,
+        status=status,
+        trigger=trigger,
+        action_type=action_type,
+        conversation_id=conversation_id,
+    )
+    return int(db.execute(stmt).scalar() or 0)
 
 
 # ---------------- conversation state ----------------

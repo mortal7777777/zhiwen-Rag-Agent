@@ -32,6 +32,18 @@ export const applyLearningAction = (id) =>
 export const revertLearningAction = (id) =>
   client.post(`/learning/actions/${id}/revert`).then((res) => res.data)
 
+/** 学习动作列表（status / trigger / action_type / limit / offset） */
+export const listLearningActions = (params = {}) =>
+  client.get('/learning/actions', { params }).then((res) => res.data)
+
+/** 批量应用 proposed 动作（逐条隔离错误） */
+export const bulkApplyLearningActions = (ids) =>
+  client.post('/learning/actions/bulk-apply', { ids }).then((res) => res.data)
+
+/** 批量拒绝 proposed 动作（置 cancelled；逐条隔离错误） */
+export const bulkRejectLearningActions = (ids) =>
+  client.post('/learning/actions/bulk-reject', { ids }).then((res) => res.data)
+
 /** 手动触发当前会话复盘（不受每日上限；空增量返回 noop） */
 export const triggerManualReview = (conversationId) =>
   client.post(`/learning/conversations/${conversationId}/review`).then((res) => res.data)

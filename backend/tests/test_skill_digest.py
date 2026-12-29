@@ -253,8 +253,32 @@ def test_digest_agent_skill_self_enabled_active_principle(env):
     svc2._enabled_names = lambda db=None: set()
     report2 = svc2.run(mode="one", name="draft-skill", db=env.db, model=model2)
     env.db.commit()
-    assert report2["new_principles_proposed"] == 1
+    # B3（有意语义变更）：与已有 active 原则内容重复 → 去重转挂接，不再新增 proposed 动作
+    assert report2["new_principles_proposed"] == 0
     assert report2["new_principles"] == 0
+    assert report2["attached"] == 1
+    assert report2["attach_converted"] == 1
+    did2 = digest_node_id("agent", "draft-skill")
+    node2 = env.store.node_by_id(did2)
+    assert node2["principle_id"] == principle["id"]
+    assert did2 in env.store.node_by_id(principle["id"])["links"]["sources"]
+    # 内容不同的未启用自创技能仍生成 proposed 原则
+    skill3 = _skill_file(env.tmp_path, "draft-skill-2", source="agent")
+    monkeypatch.setattr(digest_mod, "scan_skills", lambda force=False: [skill3])
+    model3 = _FakeDigestModel(
+        {
+            **output,
+            "title": "独立草稿原则",
+            "principle": "发布前必须核对回滚脚本与监控告警。",
+            "applicable_when": "上线",
+        }
+    )
+    svc3 = SkillDigestService(env.settings, store=env.store, model=model3)
+    svc3._enabled_names = lambda db=None: set()
+    report3 = svc3.run(mode="one", name="draft-skill-2", db=env.db, model=model3)
+    env.db.commit()
+    assert report3["new_principles_proposed"] == 1
+    assert report3["new_principles"] == 0
 
 
 def test_digest_all_skips_system_and_low_confidence(env):

@@ -38,6 +38,11 @@ class ApplyIn(BaseModel):
     scope: str | None = Field(default=None, max_length=120)
 
 
+class BulkActionsIn(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=200)
+    scope: str | None = Field(default=None, max_length=120)
+
+
 def _settings():
     return get_settings()
 
@@ -172,6 +177,166 @@ def _action_row(db: Session, action_id: int) -> LearningAction:
     if row is None:
         raise HTTPException(status_code=404, detail="学习动作不存在")
     return row
+
+
+def _action_status(db: Session, action_id: int) -> str | None:
+    try:
+        row = db.get(LearningAction, int(action_id))
+        return row.status if row is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _clean_action_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for raw in ids or []:
+        try:
+            aid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if aid in seen:
+            continue
+        seen.add(aid)
+        out.append(aid)
+    return out
+
+
+def _action_list_item(row: LearningAction) -> dict:
+    data = lrepo.action_to_dict(row)
+    payload = data.get("payload_after") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    node = payload.get("node") if isinstance(payload.get("node"), dict) else {}
+    raw_sources = payload.get("sources") if isinstance(payload.get("sources"), list) else []
+    sources = [str(s) for s in raw_sources if str(s)]
+    return {
+        "id": data["id"],
+        "record_id": data["record_id"],
+        "trigger": data["trigger"],
+        "action_type": data["action_type"],
+        "status": data["status"],
+        "target_id": data["target_id"],
+        "source_digest": sources[0] if sources else None,
+        "sources": sources,
+        "title": str(node.get("title") or ""),
+        "summary": str(node.get("summary") or ""),
+        "scope": node.get("scope"),
+        "confidence": node.get("confidence"),
+        "when_to_use": str(node.get("when_to_use") or ""),
+        "reason": data.get("reason"),
+        "error": data.get("error"),
+        "created_at": data.get("created_at"),
+        "applied_at": data.get("applied_at"),
+        "reverted_at": data.get("reverted_at"),
+    }
+
+
+@router.get("/learning/actions")
+def list_learning_actions(
+    status: str | None = Query(default=None),
+    trigger: str | None = Query(default=None),
+    action_type: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> dict:
+    rows = lrepo.list_actions(
+        db,
+        status=status,
+        trigger=trigger,
+        action_type=action_type,
+        limit=limit,
+        offset=offset,
+    )
+    total = lrepo.count_actions(
+        db, status=status, trigger=trigger, action_type=action_type
+    )
+    return {
+        "items": [_action_list_item(row) for row in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.post("/learning/actions/bulk-apply")
+def bulk_apply_learning_actions(
+    payload: BulkActionsIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量应用 proposed 动作（逐条隔离错误；单条失败不中断整批）。"""
+    settings = _settings()
+    service = LearningService(settings, store=get_store(settings))
+    results: list[dict] = []
+    applied = failed = 0
+    for aid in _clean_action_ids(payload.ids):
+        try:
+            action = db.get(LearningAction, aid)
+            if action is None:
+                raise CognitionNotFound("学习动作不存在")
+            result = service.apply_proposed_action(
+                db, action, scope_override=payload.scope
+            )
+            db.commit()
+            applied += 1
+            results.append(
+                {
+                    "id": aid,
+                    "ok": True,
+                    "status": result.get("status"),
+                    "target_id": result.get("target_id"),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 逐条隔离
+            db.rollback()
+            failed += 1
+            results.append(
+                {
+                    "id": aid,
+                    "ok": False,
+                    "status": _action_status(db, aid),
+                    "error": str(exc)[:300],
+                }
+            )
+    return {"results": results, "applied": applied, "failed": failed, "total": len(results)}
+
+
+@router.post("/learning/actions/bulk-reject")
+def bulk_reject_learning_actions(
+    payload: BulkActionsIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量拒绝 proposed 动作（置 cancelled；逐条隔离错误）。"""
+    settings = _settings()
+    service = LearningService(settings, store=get_store(settings))
+    results: list[dict] = []
+    rejected = failed = 0
+    for aid in _clean_action_ids(payload.ids):
+        try:
+            action = db.get(LearningAction, aid)
+            if action is None:
+                raise CognitionNotFound("学习动作不存在")
+            if action.status != "proposed":
+                raise CognitionConflict(
+                    f"动作状态 {action.status} 不可拒绝（仅 proposed 可拒绝）"
+                )
+            result = service.revert_action(db, action)
+            db.commit()
+            rejected += 1
+            results.append({"id": aid, "ok": True, "status": result.get("status")})
+        except Exception as exc:  # noqa: BLE001 - 逐条隔离
+            db.rollback()
+            failed += 1
+            results.append(
+                {
+                    "id": aid,
+                    "ok": False,
+                    "status": _action_status(db, aid),
+                    "error": str(exc)[:300],
+                }
+            )
+    return {"results": results, "rejected": rejected, "failed": failed, "total": len(results)}
 
 
 @router.post("/learning/actions/{action_id}/apply")
