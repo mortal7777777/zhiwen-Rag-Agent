@@ -5,6 +5,23 @@ from __future__ import annotations
 from app.agent.nodes.finalize import MAX_SOURCES, dedupe_sources
 
 
+def test_citation_indices_accept_fullwidth_brackets():
+    # 实测 2026-12-04 会话 668：模型整篇写成 ［1］，旧口径认为"没有引用"，
+    # 既重复附录参考来源，也让被引用条目失去保留豁免。
+    from app.agent.nodes.finalize import citation_indices
+
+    assert citation_indices("退化［1］［2］，见 [28]") == {1, 2, 28}
+    assert citation_indices("没有引用") == set()
+
+
+def test_remap_citation_indices_fullwidth():
+    from app.agent.nodes.subagent import _remap_citation_indices
+
+    assert _remap_citation_indices("见［1］与［2］", {1: 7, 2: 8}) == "见[7]与[8]"
+    # 映射缺号时原样保留（可能是历史对话里的编号）
+    assert _remap_citation_indices("见［3］", {1: 7}) == "见［3］"
+
+
 def test_sources_sorted_by_index_not_completion_order():
     srcs = [{"index": i, "type": "web"} for i in (6, 7, 8, 9, 10, 1, 2, 3)]
     out = dedupe_sources(srcs)

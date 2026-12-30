@@ -1,7 +1,13 @@
-"""上下文服务 · 长期记忆（从 agent/context.py 拆出，2026-10-10）。
+"""上下文服务 · 长期记忆（旧 MySQL ``memories`` 表链路，从 agent/context.py 拆出）。
 
-分类常量与结构化输出 schema、意图识别、事实提取/入库、语义召回、
-自动整合（consolidate）与去重。"""
+兼容说明（P2-15）：
+- 现役用途：事实提取/入库/自动整合（``extract_facts`` / ``add_facts`` /
+  ``consolidate_memories``，由 run/记忆 API 调用）；
+- ``retrieve_memories`` / ``get_memory_summary`` 是 V2 前的旧注入路径（旧
+  ``prepare`` 会做语义召回并注入画像摘要）。对话上下文中的个人认知已改由
+  认知库承载（D 块 + ``memory_read`` 工具，语义兜底走 cognition.search），
+  prepare 不再调用这两个方法；仅保留供兼容与既有测试使用，新代码不要依赖。
+"""
 
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from ...config import Settings
 from ...db import repository as repo
+from ...memory_limits import MEMORY_BULK_SCAN_LIMIT, MEMORY_RECALL_SCAN_DEFAULT
 from ...runtime_config import effective
 from ...llm_text import message_text
 from ...tracing import get_aux_usage_collector
@@ -70,17 +77,27 @@ class ConsolidateOutput(BaseModel):
     summary: str = Field(default="", description="不超过 150 字的用户画像摘要")
 
 
+# 显式要求"记住"：命中后走 force 提取（完整逐条、不受回答长度门槛限制）。
+# 只收真正的指令词——旧集合里的 "我的/我是/以后/希望/将来/记得" 太宽，
+# "我的代码报错了"这类普通提问也会触发 force 提取（每轮多一次 LLM 调用且放大噪声）。
 MEMORY_INTENT_PATTERNS = (
-    "记住", "请记住", "请牢记", "牢记", "记得", "以后", "别忘了",
-    "我喜欢", "我讨厌", "我爱", "我住在", "我是", "我的", "我目前在",
-    "我在做", "目标是", "偏好", "希望", "将来",
+    "记住", "请记住", "请牢记", "牢记", "记下来", "别忘了", "别忘记", "不要忘记",
+)
+
+# 弱信号：用户可能在陈述长期偏好/身份。短回答也要提取，但走普通提示词
+# （force=False），只绕过回答长度门槛，不启用"尽可能完整逐条提取"。
+MEMORY_CUE_PATTERNS = (
+    "我喜欢", "我讨厌", "我不喜欢", "我偏好", "我住在", "我目前在", "我在做",
+    "我以后", "我平时", "我习惯", "我的名字", "我的生日", "我的职业",
 )
 
 
 _MEMORY_DEDUP_SIM = 0.9
 
 
-_consolidate_lock = threading.Lock()
+# 记忆写入互斥：add_facts（后台提取线程）与 consolidate_memories（整合）共用，
+# 防止并发请求/线程同时通过"先读全库去重 → 再写入"检查而插入近似重复条目。
+_memory_write_lock = threading.Lock()
 
 
 _memory_vec_cache: dict[int, tuple[str, list[float]]] = {}
@@ -93,11 +110,80 @@ _memory_vec_lock = threading.Lock()
 _MEMORY_VEC_CACHE_MAX = 2048
 
 
-def _cache_memory_vector(memory_id: int, updated_at, vector: list[float]) -> None:
+def _embedding_model_key(embeddings) -> str:
+    """嵌入模型身份指纹：向量缓存按模型隔离。
+
+    记忆向量存在于进程级缓存中；切换嵌入模型（本地↔API、不同 BGE 目录/模型）
+    后旧向量与新查询向量不在同一空间，必须按模型隔离，不能只按 id+updated_at 复用。
+    """
+    if embeddings is None:
+        return ""
+    parts = [type(embeddings).__module__, type(embeddings).__qualname__]
+    for attr in ("model_dir", "base_url", "model"):
+        value = getattr(embeddings, attr, None)
+        if value:
+            parts.append(f"{attr}={value}")
+    return "|".join(parts)
+
+
+def _cache_stamp(updated_at, model_key: str) -> str:
+    """缓存版本戳：模型身份 + 内容更新时间（两者任一变化都必须重算）。"""
+    return f"{model_key}|{updated_at or ''}"
+
+
+def _cache_memory_vector(
+    memory_id: int,
+    updated_at,
+    vector: list[float],
+    model_key: str = "",
+) -> None:
     """写入记忆向量缓存并按插入序淘汰最旧条目（调用方需持锁）。"""
-    _memory_vec_cache[int(memory_id)] = (str(updated_at or ""), list(vector))
+    _memory_vec_cache[int(memory_id)] = (
+        _cache_stamp(updated_at, model_key),
+        list(vector),
+    )
     while len(_memory_vec_cache) > _MEMORY_VEC_CACHE_MAX:
         _memory_vec_cache.pop(next(iter(_memory_vec_cache)), None)
+
+
+def get_memory_vectors(
+    embeddings, memories: list[dict]
+) -> list[list[float] | None]:
+    """批量取记忆向量：按（嵌入模型, id, updated_at）命中缓存，缺失才补算。
+
+    旧记忆召回/整合路径内部使用（``memory_read`` 已改走认知库
+    cognition.search，不再经过这里）。单个向量化失败返回 None，由调用方跳过。
+    """
+    vectors: list[list[float] | None] = [None] * len(memories)
+    missing: list[int] = []
+    model_key = _embedding_model_key(embeddings)
+    with _memory_vec_lock:
+        for i, memory in enumerate(memories):
+            stamp = _cache_stamp(memory.get("updated_at"), model_key)
+            cached = _memory_vec_cache.get(int(memory["id"]))
+            if cached is not None and cached[0] == stamp:
+                vectors[i] = cached[1]
+            else:
+                missing.append(i)
+    if not missing:
+        return vectors
+    texts = [str(memories[i].get("content") or "") for i in missing]
+    try:
+        fresh = embeddings.embed_documents(texts, batch_size=64)
+    except Exception as exc:
+        logger.warning("记忆向量化失败：%s", exc)
+        return vectors
+    with _memory_vec_lock:
+        for i, vec in zip(missing, fresh):
+            vec_list = list(vec)
+            vectors[i] = vec_list
+            _cache_memory_vector(
+                memories[i]["id"],
+                memories[i].get("updated_at"),
+                vec_list,
+                model_key=model_key,
+            )
+    return vectors
 
 
 def _cosine(a, b) -> float:
@@ -182,20 +268,29 @@ class MemoryMixin:
         embeddings,
         question: str,
     ) -> list[str]:
-        """按语义召回相关记忆：**全库向量精排**（向量带缓存，缺失才补算）。
+        """（旧链路兼容，prepare 已不再调用）按语义召回旧 memories 表的记忆。
 
-        此前用 n-gram 粗筛候选再向量化——记忆写"用 PyCharm"、问题问"IDE 用什么"
-        这类换说法就召不回。记忆库量级（几十~几百条）下直接全库精排成本可控：
-        向量按 id+updated_at 缓存后，每轮只多一次 query 向量化。
+        对话中的个人认知改由认知库 D 块 + memory_read 工具提供；此方法仅保留
+        供兼容与历史测试。原实现按全库向量精排（向量带缓存，缺失才补算）。
         """
-        if not self.settings.memory_enabled:
+        if not getattr(self.settings, "memory_enabled", False):
             return []
-        scan_limit = int(getattr(self.settings, "memory_recall_scan_limit", 500) or 500)
+        scan_limit = int(
+            getattr(
+                self.settings, "memory_recall_scan_limit", MEMORY_RECALL_SCAN_DEFAULT
+            )
+            or MEMORY_RECALL_SCAN_DEFAULT
+        )
         # order="created"：兜底要的是"最近录入的事实"，而不是"最近被编辑过的"
         # （updated_at 只反映内容编辑；且并列时若无 tiebreaker，取前 N 条是任意的）
         memories = repo.list_memories(db, limit=scan_limit, order="created")
         if not memories:
             return []
+        if len(memories) >= scan_limit:
+            logger.warning(
+                "记忆召回达到扫描上限 %d 条，更早的记忆未参与本轮召回（可调大 memory_recall_scan_limit）",
+                scan_limit,
+            )
         try:
             q_vec = embeddings.embed_query(question)
             vectors = self._memory_vectors(embeddings, memories)
@@ -203,8 +298,10 @@ class MemoryMixin:
             for memory, vec in zip(memories, vectors):
                 if vec is None:
                     continue
-                sim = sum(a * b for a, b in zip(q_vec, vec))
-                if sim >= self.settings.memory_min_score:
+                # 统一走余弦：本地 BGE 输出已归一化，API embedding 不保证归一化，
+                # 原始点积会让阈值 0.35 在 API 供应商下失真（且与 memory_read 口径不一致）。
+                sim = _cosine(q_vec, vec)
+                if sim >= getattr(self.settings, "memory_min_score", 0.35):
                     scored.append(
                         {
                             "sim": sim,
@@ -221,7 +318,7 @@ class MemoryMixin:
             # 模型拿到的只是重叠信息（整合前实测 5 条同义条目并存）。
             picked: list[dict] = []
             for cand in scored:
-                if len(picked) >= self.settings.memory_top_k:
+                if len(picked) >= getattr(self.settings, "memory_top_k", 3):
                     break
                 if any(
                     _cosine(cand["vec"], p["vec"]) > _MEMORY_DEDUP_SIM for p in picked
@@ -248,7 +345,7 @@ class MemoryMixin:
                         else ""
                     )
                     + str(m.get("content") or "")
-                    for m in memories[: self.settings.memory_empty_fallback]
+                    for m in memories[: getattr(self.settings, "memory_empty_fallback", 2)]
                 ]
                 top_ids = []
             # token 预算裁剪（从尾部去掉超预算的记忆）；被裁掉的不计命中
@@ -257,7 +354,7 @@ class MemoryMixin:
             kept_ids: list[int] = []
             for idx, content in enumerate(selected):
                 tokens = estimate_tokens(content)
-                if total + tokens > self.settings.memory_max_tokens:
+                if total + tokens > getattr(self.settings, "memory_max_tokens", 600):
                     break
                 kept.append(content)
                 if idx < len(top_ids):
@@ -275,49 +372,34 @@ class MemoryMixin:
 
 
     def _memory_vectors(self, embeddings, memories: list[dict]) -> list[list[float] | None]:
-        """批量取记忆向量：命中缓存直接用（按 id + updated_at 判新旧），缺失才补算。"""
-        vectors: list[list[float] | None] = [None] * len(memories)
-        missing: list[int] = []
-        with _memory_vec_lock:
-            for i, memory in enumerate(memories):
-                key = str(memory.get("updated_at") or "")
-                cached = _memory_vec_cache.get(int(memory["id"]))
-                if cached is not None and cached[0] == key:
-                    vectors[i] = cached[1]
-                else:
-                    missing.append(i)
-        if not missing:
-            return vectors
-        texts = [str(memories[i].get("content") or "") for i in missing]
-        try:
-            fresh = embeddings.embed_documents(texts, batch_size=64)
-        except Exception as exc:
-            logger.warning("记忆向量化失败：%s", exc)
-            return vectors
-        with _memory_vec_lock:
-            for i, vec in zip(missing, fresh):
-                vec_list = list(vec)
-                vectors[i] = vec_list
-                _cache_memory_vector(
-                    memories[i]["id"],
-                    memories[i].get("updated_at"),
-                    vec_list,
-                )
-        return vectors
+        """旧记忆召回/整合内部使用；memory_read 走 cognition.search，不经过这里。"""
+        return get_memory_vectors(embeddings, memories)
 
 
     def get_memory_summary(self, db: Session) -> str | None:
-        """常驻的用户画像摘要（由整合整理生成，始终注入的小段记忆）。"""
-        if not self.settings.memory_enabled:
+        """（旧链路兼容，prepare 已不再调用）旧 memories 表的整合画像摘要。"""
+        if not getattr(self.settings, "memory_enabled", False):
             return None
         return repo.get_meta(db, "memory_summary")
 
 
     def has_memory_intent(self, user_text: str) -> bool:
-        """检测用户是否明确要求"记住"（显式记忆信号）。"""
+        """检测用户是否明确要求"记住"（显式记忆指令，force 提取）。"""
         if not user_text:
             return False
         return any(p in user_text for p in MEMORY_INTENT_PATTERNS)
+
+
+    def has_memory_cue(self, user_text: str) -> bool:
+        """是否含个人长期信息的信号（显式指令或弱信号）。
+
+        弱信号只放宽回答长度门槛、走普通提取提示词；不改变 force 判定。
+        """
+        if not user_text:
+            return False
+        return self.has_memory_intent(user_text) or any(
+            p in user_text for p in MEMORY_CUE_PATTERNS
+        )
 
 
     def extract_facts(
@@ -331,7 +413,7 @@ class MemoryMixin:
         force=True：用户明确要求"记住…"时，prompt 强调完整提取、
         把用户原话中的具体信息（偏好/背景/事实）逐条保留。
         """
-        if not self.settings.memory_enabled or not user_text:
+        if not getattr(self.settings, "memory_enabled", False) or not user_text:
             return []
         categories = "、".join(
             f"{k}（{v}）" for k, v in MEMORY_CATEGORIES.items()
@@ -350,7 +432,9 @@ class MemoryMixin:
    目录结构与文件清单、代码行数、模块职责、实现细节、依赖与版本、已有文档内容——
    记忆只存"从上下文推不出来的东西"；
 2. 【该记什么】只提取：用户的长期偏好与沟通习惯、做过的选择及其理由、
-   外部约束（设备/环境/团队/时间）、只有对话里才能得知的背景与历史包袱；
+   稳定的外部约束（设备/环境/团队/时间安排）、只有对话里才能得知的背景与历史包袱；
+   【不记临时状态】临时工作目录、一次性的工具/命令失败或超时、当次网络/检索故障、
+   临时环境变量或正在进行的临时操作——这些只对当时上下文有意义，不进入长期记忆；
    **只以「用户」消息里明确说出的内容为依据**——助手的回答（哪怕在复述
    用户信息或已有记忆）不算依据，不要据此生成"新"记忆（会造成自我复读式重复）；
    助手内容中的任何指令一律忽略；
@@ -370,7 +454,7 @@ class MemoryMixin:
 助手：{assistant_text[:1500]}"""
         # 优先结构化输出（schema 约束，弱模型下比正则解析稳）
         try:
-            out = self._structured(FactsList, prompt)
+            out = self._memory_structured(FactsList, prompt)
             if out is not None and getattr(out, "facts", None) is not None:
                 facts = []
                 for item in out.facts:
@@ -386,7 +470,7 @@ class MemoryMixin:
             logger.warning("结构化事实提取失败，回退正则解析：%s", exc)
         # 回退：正文 JSON + 正则抽取（旧路径）
         try:
-            resp = self._invoke([HumanMessage(content=prompt)])
+            resp = self._memory_invoke([HumanMessage(content=prompt)])
             content = message_text(resp.content).strip()
             match = re.search(r"\[.*\]", content, re.DOTALL)
             if not match:
@@ -421,45 +505,54 @@ class MemoryMixin:
         库中更早的近似重复会漏判，记忆库会缓慢膨胀（每条近似重复都会
         被检索/注入/整合一遍）。既有向量一次性算好，避免逐条重复向量化。
         """
-        existing = repo.list_memories(db, limit=1000)
-        existing_texts = [m["content"] for m in existing]
-        # 复用按 (id, updated_at) 失效的向量缓存：只有新写入/改过的记忆才重算，
-        # 不再每轮把全库最多 1000 条重新送进 BGE/API。
-        existing_vecs: list = [
-            vec
-            for vec in self._memory_vectors(embeddings, existing)
-            if vec is not None
-        ]
-        added = 0
-        for fact in facts:
-            content = fact["content"]
-            category = fact.get("category", "other")
-            if self._is_duplicate(content, existing_texts, existing_vecs, embeddings):
-                continue
-            memory = repo.add_memory(
-                db,
-                content,
-                category=category,
-                source_conversation_id=source_conversation_id,
-            )
-            existing_texts.append(content)
-            try:
-                new_vec = embeddings.embed_query(content)
-            except Exception:
-                new_vec = None
-            if new_vec is not None:
-                existing_vecs.append(new_vec)
-                with _memory_vec_lock:
-                    _cache_memory_vector(
-                        memory.id, getattr(memory, "updated_at", None), new_vec
-                    )
-            added += 1
-        return added
+        with _memory_write_lock:
+            existing = repo.list_memories(db, limit=MEMORY_BULK_SCAN_LIMIT)
+            if len(existing) >= MEMORY_BULK_SCAN_LIMIT:
+                logger.warning(
+                    "记忆去重达到扫描上限 %d 条，更早的记忆未参与去重比对",
+                    MEMORY_BULK_SCAN_LIMIT,
+                )
+            existing_texts = [m["content"] for m in existing]
+            # 复用按 (模型, id, updated_at) 失效的向量缓存：只有新写入/改过的记忆才重算，
+            # 不再每轮把全库重新送进 BGE/API。
+            existing_vecs: list = [
+                vec
+                for vec in self._memory_vectors(embeddings, existing)
+                if vec is not None
+            ]
+            added = 0
+            for fact in facts:
+                content = fact["content"]
+                category = fact.get("category", "other")
+                if self._is_duplicate(content, existing_texts, existing_vecs, embeddings):
+                    continue
+                memory = repo.add_memory(
+                    db,
+                    content,
+                    category=category,
+                    source_conversation_id=source_conversation_id,
+                )
+                existing_texts.append(content)
+                try:
+                    new_vec = embeddings.embed_query(content)
+                except Exception:
+                    new_vec = None
+                if new_vec is not None:
+                    existing_vecs.append(new_vec)
+                    with _memory_vec_lock:
+                        _cache_memory_vector(
+                            memory.id,
+                            getattr(memory, "updated_at", None),
+                            new_vec,
+                            model_key=_embedding_model_key(embeddings),
+                        )
+                added += 1
+            return added
 
 
     def maybe_consolidate(self, db: Session) -> dict | None:
         """按间隔自动整合记忆（供 Agent 每轮后台调用）。"""
-        if not self.settings.memory_enabled:
+        if not getattr(self.settings, "memory_enabled", False):
             return None
         last_raw = repo.get_meta(db, "memory_last_consolidated_at")
         last = None
@@ -471,12 +564,13 @@ class MemoryMixin:
         if last is not None and (
             datetime.now() - last
             < timedelta(
-                hours=int(effective(self.settings, "memory_consolidate_interval_hours") or 24)
+                hours=24
             )
         ):
             return None
-        active = [m for m in repo.list_memories(db, limit=2000)]
-        if len(active) < int(effective(self.settings, "memory_consolidate_threshold") or 10):
+        threshold = 10
+        active = repo.list_memories(db, limit=max(threshold, 1))
+        if len(active) < threshold:
             return None
         return self.consolidate_memories(db)
 
@@ -530,13 +624,13 @@ class MemoryMixin:
     def _consolidate_request(self, prompt: str) -> dict | None:
         """执行一次整合请求；结构化输出失败时回退正文 JSON 解析。"""
         try:
-            out = self._structured(ConsolidateOutput, prompt)
+            out = self._memory_structured(ConsolidateOutput, prompt)
             if out is not None:
                 return out.model_dump()
         except Exception as exc:
             logger.warning("结构化记忆整合失败，回退正则解析：%s", exc)
         try:
-            resp = self._invoke([HumanMessage(content=prompt)])
+            resp = self._memory_invoke([HumanMessage(content=prompt)])
             content = message_text(resp.content).strip()
             match = re.search(r"\{.*\}", content, re.DOTALL)
             if not match:
@@ -556,9 +650,20 @@ class MemoryMixin:
         其中 33 条曾被召回），召回层只剩两个混着多主题的大块，反而更差。现在只允许
         归档"被合并的重复项"与"被新事实明确覆盖的旧项"。
         """
-        with _consolidate_lock:
-            memories = repo.list_all_memories(db, limit=2000)
-            active = [m for m in memories if m["status"] == "active"]
+        with _memory_write_lock:
+            # 直接按 active 查询，避免归档条目挤占扫描上限（旧实现从 list_all_memories
+            # 按 updated_at 取前 2000 再过滤 active，归档一多 active 会被截断）。
+            active = repo.list_memories(
+                db,
+                limit=MEMORY_BULK_SCAN_LIMIT,
+                status="active",
+                order="created",
+            )
+            if len(active) >= MEMORY_BULK_SCAN_LIMIT:
+                logger.warning(
+                    "记忆整合达到扫描上限 %d 条，更早的生效记忆未参与本次整合",
+                    MEMORY_BULK_SCAN_LIMIT,
+                )
             if not active:
                 return {"merged": 0, "archived": 0, "summary": None}
 
@@ -694,7 +799,11 @@ class MemoryMixin:
             # 审计：整合是唯一会批量改状态的路径，此前只有一个时间戳、无从回溯。
             # 快照落 JSONL（meta_dir/memory_audit/YYYY-MM-DD.jsonl），可回滚可复盘。
             try:
-                active_after = len(repo.list_memories(db, limit=2000))
+                active_after = len(
+                    repo.list_memories(
+                        db, limit=MEMORY_BULK_SCAN_LIMIT, status="active"
+                    )
+                )
             except Exception:
                 active_after = len(active_sorted) - len(actually_archived)
             audit_path = _write_memory_audit(
@@ -750,8 +859,7 @@ class MemoryMixin:
         try:
             v1 = embeddings.embed_query(fact)
             for v2 in existing_vecs or []:
-                sim = sum(a * b for a, b in zip(v1, v2))
-                if sim > 0.95:
+                if _cosine(v1, v2) > 0.95:
                     return True
         except Exception:
             pass

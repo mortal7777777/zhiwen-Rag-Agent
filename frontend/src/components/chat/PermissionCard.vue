@@ -13,6 +13,14 @@
         </div>
         <div class="permission-body">
           <div class="permission-summary">{{ p.summary }}</div>
+          <div v-if="p.capability || p.policy_source" class="perm-meta">
+            <span v-if="p.capability">能力：{{ p.capability }}</span>
+            <span v-if="p.policy_source">来源：{{ p.policy_source }}</span>
+            <span v-if="p.risk === 'high'">风险：高</span>
+          </div>
+          <div v-if="p.decision_reason && p.risk !== 'high'" class="perm-meta">
+            原因：{{ p.decision_reason }}
+          </div>
           <div v-if="p.risk === 'high'" class="perm-risk">
             <el-icon :size="13"><WarningFilled /></el-icon>
             <span class="perm-risk-text">
@@ -87,7 +95,17 @@
               @click="emit('decide', p, 2)"
               @mouseenter="p._focusIndex = 2"
             >
-              <span class="perm-num">3</span>批准并记住
+              <span class="perm-num">3</span>批准并本会话记住
+            </button>
+            <button
+              v-if="p.rememberable"
+              type="button"
+              class="perm-opt"
+              :class="{ active: p._focusIndex === 3 }"
+              @click="emit('decide', p, 3)"
+              @mouseenter="p._focusIndex = 3"
+            >
+              <span class="perm-num">4</span>批准并本工作区记住
             </button>
           </div>
           <span class="perm-key-hint">数字键 / Enter 确认 · ↑↓ 切换 · Esc 返回输入</span>
@@ -110,9 +128,20 @@
       class="suspension-bar"
     >
       <span class="suspension-text">等待你的决定：全部处理后将自动继续执行</span>
-      <el-button size="small" :disabled="loading" @click="emit('stop')">
-        全部拒绝并停止
-      </el-button>
+      <span class="suspension-actions">
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          :disabled="loading"
+          @click="emit('approve-all')"
+        >
+          全部批准
+        </el-button>
+        <el-button size="small" :disabled="loading" @click="emit('stop')">
+          全部拒绝并停止
+        </el-button>
+      </span>
     </div>
   </div>
 </template>
@@ -121,7 +150,8 @@
 /**
  * 人工确认卡（从 ChatView 抽出，2026-10-09 物理拆分）。
  *
- * 纯展示 + 两个事件：`decide(p, optionIndex)`（0=批准 / 1=拒绝 / 2=批准并记住）
+ * 纯展示 + 两个事件：`decide(p, optionIndex)`（0=批准 / 1=拒绝 / 2=批准并本会话记住 /
+ * 3=批准并本工作区记住；与 CLI 审批选项 1-4 语义一致；权限模型 v2 已去掉全局永久）
  * 与 `stop`（挂起期间"全部拒绝并停止"）。决定后的提交与续跑逻辑留在父组件
  * （涉及 /agent/resume 与跨消息的批次判定），键盘处理也留在父组件（全局监听、
  * 依赖跨消息扫描与输入框焦点状态）。
@@ -142,7 +172,7 @@ defineProps({
   loading: { type: Boolean, default: false },
   toolName: { type: Function, required: true },
 })
-const emit = defineEmits(['decide', 'stop'])
+const emit = defineEmits(['decide', 'stop', 'approve-all'])
 </script>
 
 <style scoped>
@@ -158,6 +188,7 @@ const emit = defineEmits(['decide', 'stop'])
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 6px 10px;
   border-radius: var(--radius-sm);
@@ -165,6 +196,12 @@ const emit = defineEmits(['decide', 'stop'])
   background: var(--bg-soft, transparent);
   font-size: var(--font-xs);
   color: var(--text-2);
+}
+
+.suspension-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .permission-card {
@@ -237,6 +274,11 @@ const emit = defineEmits(['decide', 'stop'])
   font-weight: 600;
   color: var(--text-1);
   line-height: 1.5;
+}
+
+.perm-meta {
+  font-size: var(--font-xs);
+  color: var(--text-2);
 }
 
 /* 高危命令：独立于权限模式的强制确认提示 */
@@ -342,6 +384,17 @@ const emit = defineEmits(['decide', 'stop'])
   outline: none;
 }
 
+.permission-opts:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.perm-opt:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
 .perm-opt {
   display: inline-flex;
   align-items: center;
@@ -353,7 +406,7 @@ const emit = defineEmits(['decide', 'stop'])
   color: var(--text-2);
   font-size: var(--font-sm);
   cursor: pointer;
-  transition: all 0.15s;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s, box-shadow 0.15s;
 }
 
 .perm-opt .perm-num {
@@ -371,7 +424,7 @@ const emit = defineEmits(['decide', 'stop'])
 
 .perm-opt.primary {
   border-color: var(--el-color-primary-light-5);
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .perm-opt.danger {

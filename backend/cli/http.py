@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from cli.term import paint, safe_text
+from cli.term import paint, progress_bar, safe_text
 from cli.format import fmt_num, todo_mark
 
 
@@ -26,10 +26,80 @@ LAST_CONTEXT: dict = {"stats": None}
 HISTORY_FILE = ".zhiwen_history.json"
 
 
+def _api_token_files() -> list[str]:
+    """后端首启自动生成的令牌文件候选：<DATA_DIR>/.api_token，否则仓库 data/.api_token。"""
+    out: list[str] = []
+    env_dir = os.environ.get("DATA_DIR", "").strip()
+    if env_dir:
+        out.append(os.path.join(env_dir, ".api_token"))
+    try:
+        repo_data = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "data",
+        )
+        out.append(os.path.join(repo_data, ".api_token"))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def read_api_token_file() -> str:
+    """读取后端写入 data_dir/.api_token 的令牌（C3：Web/CLI 无 env 时首启生成）。"""
+    for path in _api_token_files():
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f.read().replace("\ufeff", "").splitlines():
+                    token = line.strip()
+                    if token:
+                        return token
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
 def auth_headers() -> dict:
-    """后端启用 ZHIWEN_API_TOKEN 时需要携带的请求头（未设置则为空）。"""
-    token = os.environ.get("ZHIWEN_API_TOKEN", "").strip()
+    """后端鉴权所需的请求头：优先 ZHIWEN_API_TOKEN，否则读取 <data_dir>/.api_token。"""
+    token = os.environ.get("ZHIWEN_API_TOKEN", "").strip() or read_api_token_file()
     return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def maybe_prompt_workspace_trust(base_url: str, cwd: str) -> None:
+    """C5：CLI 仍以启动目录为 project_dir；首次在未信任目录启动时提示是否信任。"""
+    import sys
+
+    if not sys.stdin.isatty():
+        return
+    try:
+        data = http_json(base_url, "GET", "/api/workspace/trust", timeout=5)
+    except Exception:  # noqa: BLE001
+        return
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return
+    target = os.path.normcase(os.path.realpath(os.path.expanduser(cwd)))
+    for item in items:
+        raw = str(item.get("path") or "") if isinstance(item, dict) else ""
+        try:
+            if raw and os.path.normcase(os.path.realpath(os.path.expanduser(raw))) == target:
+                return
+        except Exception:  # noqa: BLE001
+            continue
+    print(paint(
+        f"当前目录尚未信任为工作区：{cwd}（未信任时写入与命令需逐次确认）",
+        "warn",
+    ))
+    try:
+        answer = input("  信任此工作区？[y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if answer not in ("y", "yes"):
+        return
+    try:
+        http_json(base_url, "POST", "/api/workspace/trust", {"path": cwd}, timeout=8)
+        print(paint("  已信任此工作区。", "success"))
+    except Exception as exc:  # noqa: BLE001
+        print(paint(f"  信任失败：{exc}", "danger"))
 
 
 def http_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -67,8 +137,9 @@ def check_backend(base_url: str, timeout: float = 2.0) -> dict | None:
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             print(paint(
-                "后端已启用 API Token 认证：请设置环境变量 ZHIWEN_API_TOKEN（与后端一致）后重试。",
-                "red",
+                "后端已启用 API Token 认证：请设置环境变量 ZHIWEN_API_TOKEN，"
+                "或从后端数据目录的 .api_token 文件读取令牌后重试。",
+                "danger",
             ))
         return None
     except Exception:  # noqa: BLE001 - 预检失败统一转成 None
@@ -161,7 +232,7 @@ def fetch_model_label(base_url: str) -> str | None:
         req = urllib.request.Request(
             f"{base_url}/api/settings", headers=auth_headers()
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         active = data.get("active_chat_provider") or ""
         for p in data.get("providers") or []:
@@ -174,7 +245,7 @@ def fetch_model_label(base_url: str) -> str | None:
 
 def fetch_todos(base_url: str, conversation_id: int | None) -> None:
     if not conversation_id:
-        print(paint("还没有会话，先提问。", "yellow"))
+        print(paint("还没有会话，先提问。", "warn"))
         return
     try:
         req = urllib.request.Request(
@@ -183,43 +254,43 @@ def fetch_todos(base_url: str, conversation_id: int | None) -> None:
         with urllib.request.urlopen(req, timeout=10) as resp:
             todos = json.loads(resp.read().decode("utf-8")).get("todos") or []
     except Exception as exc:
-        print(paint(f"读取任务清单失败：{exc}", "red"))
+        print(paint(f"读取任务清单失败：{exc}", "danger"))
         return
     if not todos:
-        print(paint("当前没有任务清单。", "dim"))
+        print(paint("当前没有任务清单。", "muted"))
         return
-    print(paint("任务清单", "cyan", bold=True))
+    print(paint("任务清单", "accent", bold=True))
     for t in todos:
         mark = todo_mark(t.get("done"))
-        color = "green" if t.get("done") else "dim"
+        color = "success" if t.get("done") else "muted"
         print(paint(f"  {mark} {safe_text(t.get('text', ''))}", color))
 
 
-def fetch_runs(base_url: str, conversation_id: int | None, limit: int = 1) -> list[dict]:
+def fetch_runs(base_url: str, conversation_id: int | None, limit: int = 1, timeout: float = 8) -> list[dict]:
     """会话的运行记录（最近在前；含 token_usage / cache_hit_rate / 估算成本）。"""
     if not conversation_id:
         return []
     try:
         url = f"{base_url}/api/runs?conversation_id={conversation_id}&limit={limit}"
         req = urllib.request.Request(url, headers=auth_headers())
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             runs = json.loads(resp.read().decode("utf-8")) or []
         return runs if isinstance(runs, list) else []
     except Exception:
         return []
 
 
-def fetch_run_metrics(base_url: str, conversation_id: int | None) -> dict:
+def fetch_run_metrics(base_url: str, conversation_id: int | None, timeout: float = 8) -> dict:
     """最近一次运行的完整指标（用量 + 缓存命中率 + 估算成本 + 耗时）。"""
-    runs = fetch_runs(base_url, conversation_id, limit=1)
+    runs = fetch_runs(base_url, conversation_id, limit=1, timeout=timeout)
     return runs[0] if runs else {}
 
 
-def fetch_usage(base_url: str, conversation_id: int | None, limit: int = 1) -> dict:
+def fetch_usage(base_url: str, conversation_id: int | None, limit: int = 1, timeout: float = 8) -> dict:
     if not conversation_id:
         return {}
     usage: dict = {}
-    for run in fetch_runs(base_url, conversation_id, limit=limit):
+    for run in fetch_runs(base_url, conversation_id, limit=limit, timeout=timeout):
         u = run.get("token_usage") or {}
         for key in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens"):
             usage[key] = int(usage.get(key) or 0) + int(u.get(key) or 0)
@@ -229,11 +300,11 @@ def fetch_usage(base_url: str, conversation_id: int | None, limit: int = 1) -> d
 def show_cost(base_url: str, conversation_id: int | None) -> None:
     """本会话累计用量：tokens / 缓存命中率 / 估算成本。"""
     if not conversation_id:
-        print(paint("还没有会话，先提问。", "yellow"))
+        print(paint("还没有会话，先提问。", "warn"))
         return
     runs = fetch_runs(base_url, conversation_id, limit=200)
     if not runs:
-        print(paint("暂无用量记录。", "dim"))
+        print(paint("暂无用量记录。", "muted"))
         return
     total = {"in": 0, "out": 0, "hit": 0, "miss": 0, "cost": 0.0, "calls": 0}
     for run in runs:
@@ -251,7 +322,7 @@ def show_cost(base_url: str, conversation_id: int | None) -> None:
     print(
         paint(
             f"本会话用量（最近 {len(runs)} 次运行 · {total['calls']} 次 LLM 调用）",
-            "cyan",
+            "accent",
             bold=True,
         )
     )
@@ -259,23 +330,23 @@ def show_cost(base_url: str, conversation_id: int | None) -> None:
         paint(
             f"   tokens 输入 {fmt_num(total['in'])} · 输出 {fmt_num(total['out'])}"
             f" · 缓存命中 {rate}",
-            "dim",
+            "muted",
         )
     )
     print(
         paint(
             f"   估算成本 {total['cost']:.4f} 元（按模型单价与峰谷时段估算，非账单）",
-            "dim",
+            "muted",
         )
     )
 
 
-def fetch_context_stats(base_url: str, conversation_id: int | None) -> dict | None:
+def fetch_context_stats(base_url: str, conversation_id: int | None, timeout: float = 8) -> dict | None:
     """拉取上下文占用统计；失败静默（状态行缺上下文不影响使用）。"""
     if not conversation_id:
         return None
     try:
-        stats = http_json(base_url, "GET", f"/api/agent/context/{conversation_id}", timeout=8)
+        stats = http_json(base_url, "GET", f"/api/agent/context/{conversation_id}", timeout=timeout)
         LAST_CONTEXT["stats"] = stats
         return stats
     except Exception:
@@ -283,12 +354,11 @@ def fetch_context_stats(base_url: str, conversation_id: int | None) -> dict | No
 
 
 def ctx_meter(stats: dict | None, width: int = 10) -> str:
-    """紧凑上下文表：上下文 [██░░░░░░░░] 12%（token 占预算比例）。"""
+    """紧凑上下文表：上下文 ███▍░░░░ 12%（token 占预算比例）。"""
     if not stats:
         return ""
     pct = context_pct(stats)
-    filled = int(width * pct / 100)
-    return f"上下文 {'█' * filled}{'░' * (width - filled)} {pct}%"
+    return f"上下文 {progress_bar(pct, 100, width)} {pct}%"
 
 
 def context_pct(stats: dict | None) -> int:

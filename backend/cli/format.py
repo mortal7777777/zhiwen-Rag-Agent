@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import re
-from cli.term import clip, link, pad_right, paint, strwidth, wrap_styled
+from cli.term import clip, link, pad_right, paint, safe_text, strwidth, wrap_styled
 
 
 def todo_mark(done) -> str:
@@ -58,11 +58,11 @@ _LANG_ALIASES = {
     "yml": "yaml", "jsonc": "json",
 }
 _CODE_COLORS = {
-    "comment": "dim",
-    "string": "green",
-    "number": "yellow",
-    "keyword": "cyan",
-    "key": "cyan",
+    "comment": "muted",
+    "string": "success",
+    "number": "warn",
+    "keyword": "accent",
+    "key": "accent",
 }
 
 
@@ -178,14 +178,14 @@ def inline_md(text: str) -> str:
         kind = m.lastgroup
         token = m.group(0)
         if kind == "code":
-            out.append(paint(token[1:-1], "cyan"))
+            out.append(paint(token[1:-1], "accent"))
         elif kind == "bold":
             out.append(paint(token[2:-2], bold=True))
         elif kind == "italic":
             out.append(paint(token[1:-1], italic=True))
         elif kind == "link":
             label, url = token[1:-1].split("](", 1)
-            out.append(link(paint(label, "cyan"), url) + paint(f" ({url})", "dim"))
+            out.append(link(paint(label, "accent"), url) + paint(f" ({url})", "muted"))
         pos = m.end()
     if pos < len(text):
         out.append(text[pos:])
@@ -223,6 +223,21 @@ class MarkdownStream:
     def has_partial(self) -> bool:
         # 不再输出半行：结构/加粗/折行必须在完整行上判断
         return False
+
+    def preview(self, limit: int = 72) -> str:
+        """当前未完成行的尾部预览（只喂 spinner，不写滚动区）。
+
+        完整行仍按原有规则渲染；这里只解决"长段落没有换行时界面像卡住"
+        的观感问题。代码块/表格给出状态提示，避免把半截结构当成正文。
+        """
+        if self._in_fence:
+            return "代码块生成中…"
+        if self._table_active or self._table_rows:
+            return f"表格生成中（{len(self._table_rows)} 行）"
+        line = " ".join(safe_text(self._line).split())
+        if not line:
+            return ""
+        return line[-limit:]
 
     def partial(self) -> str:
         return ""
@@ -262,7 +277,7 @@ class MarkdownStream:
             if m and m.group(1)[0] == self._fence_char:
                 self._in_fence = False
                 self._fence_lang = ""
-                return [paint("└─", "dim") + "\n"]
+                return [paint("└─", "border") + "\n"]
             return [highlight_code(raw, self._fence_lang) + "\n"]
         is_table = "|" in raw
         m = _MD_FENCE_RE.match(raw)
@@ -276,18 +291,18 @@ class MarkdownStream:
             self._in_fence = True
             self._fence_char = fence[0]
             self._fence_lang = info.split()[0].lower() if info else ""
-            return [paint("┌─ ", "dim") + paint(info or "code", "cyan") + "\n"]
+            return [paint("┌─ ", "border") + paint(info or "code", "accent") + "\n"]
         if not raw.strip():
             return ["\n"]
         h = _MD_HEAD_RE.match(raw)
         if h:
             level = len(h.group(1))
             if level == 1:
-                prefix, color = "█ ", "yellow"
+                prefix, color = "█ ", "warn"
             elif level == 2:
-                prefix, color = "▌ ", "cyan"
+                prefix, color = "▌ ", "accent"
             else:
-                prefix, color = "▸ ", "cyan"
+                prefix, color = "▸ ", "accent"
             body = wrap_styled(inline_md(h.group(2)), self.width - 2)
             return [
                 paint(prefix, color, bold=True)
@@ -296,11 +311,11 @@ class MarkdownStream:
                 for line in body
             ]
         if _MD_HR_RE.match(raw):
-            return [paint("─" * min(self.width, 60), "dim") + "\n"]
+            return [paint("─" * min(self.width, 60), "border") + "\n"]
         q = _MD_QUOTE_RE.match(raw)
         if q:
             body = wrap_styled(inline_md(q.group(1)), self.width - 2, indent=2)
-            return [paint("│ ", "dim") + line + "\n" for line in body]
+            return [paint("│ ", "border") + line + "\n" for line in body]
         lst = _MD_LIST_RE.match(raw)
         if lst:
             marker = lst.group(2)
@@ -381,9 +396,10 @@ class MarkdownStream:
                 text = lines[row] if row < len(lines) else ""
                 cell = " " + pad_right(text, widths[i]) + " "
                 if header:
-                    cell = paint(cell, "cyan", bold=True)
+                    cell = paint(cell, "accent", bold=True)
                 parts.append(cell)
-            out.append("│" + "│".join(parts) + "│\n")
+            border = paint("│", "border")
+            out.append(border + border.join(parts) + border + "\n")
         return out
 
     def _render_table_sep(self) -> str:
@@ -391,7 +407,7 @@ class MarkdownStream:
         return (
             paint(
                 "├" + "┼".join("─" * (w + 2) for w in widths) + "┤",
-                "dim",
+                "border",
             )
             + "\n"
         )

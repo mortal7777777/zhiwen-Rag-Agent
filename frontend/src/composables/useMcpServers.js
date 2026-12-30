@@ -31,6 +31,8 @@ export function useMcpServers() {
     url: '',
     envText: '',
     headersText: '',
+    hint: '',
+    maxOutputChars: 0,
   })
 
   async function loadMcp() {
@@ -58,6 +60,8 @@ export function useMcpServers() {
         headersText: Object.entries(server.headers || {})
           .map(([k, v]) => `${k}=${v}`)
           .join('\n'),
+        hint: server.hint || '',
+        maxOutputChars: Number(server.max_output_chars) || 0,
       }
     } else {
       mcpEditingId.value = ''
@@ -68,6 +72,8 @@ export function useMcpServers() {
         url: '',
         envText: '',
         headersText: '',
+        hint: '',
+        maxOutputChars: 0,
       }
     }
     mcpDialogVisible.value = true
@@ -137,6 +143,7 @@ export function useMcpServers() {
     const headerKeys = Object.keys(s.headers || {})
     if (envKeys.length) parts.push(`环境变量 ${envKeys.length} 项`)
     if (headerKeys.length) parts.push(`请求头 ${headerKeys.length} 项`)
+    if (Number(s.max_output_chars) > 0) parts.push(`输出上限 ${s.max_output_chars} 字符`)
     return parts.join(' · ')
   }
 
@@ -154,6 +161,8 @@ export function useMcpServers() {
         const target = mcpServers.value.find((x) => x.id === mcpEditingId.value)
         if (target) {
           target.name = f.name.trim()
+          target.hint = f.hint.trim()
+          target.max_output_chars = Math.max(0, Number(f.maxOutputChars) || 0)
           if (f.type === 'stdio') {
             const parts = f.command.trim().split(/\s+/)
             target.command = parts[0]
@@ -178,6 +187,8 @@ export function useMcpServers() {
           enabled: true,
           env: {},
           headers: {},
+          hint: f.hint.trim(),
+          max_output_chars: Math.max(0, Number(f.maxOutputChars) || 0),
         }
         if (f.type === 'stdio') {
           const parts = f.command.trim().split(/\s+/)

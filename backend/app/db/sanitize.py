@@ -18,7 +18,7 @@ _DEFAULT_MAX_BYTES = 60000
 _DEFAULT_MAX_ITEMS = 200
 # 首元素被读回用于重建工具消息配对（agent/utils._rows_to_history），
 # 单条自身超限时只保留这些字段
-_FIRST_KEEP_KEYS = ("tool_call_id", "name", "step", "duration_ms", "summary")
+_FIRST_KEEP_KEYS = ("tool_call_id", "name", "step", "duration_ms", "summary", "rollback")
 
 
 def _size(value) -> int:

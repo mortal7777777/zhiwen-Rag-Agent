@@ -17,7 +17,15 @@ from pydantic import BaseModel, Field
 from ...rag.retriever import KnowledgeBaseRetriever
 from ...runtime_config import effective_or
 from .common import _truncate
-from .kb import execute_knowledge_search, make_add_document_tool, make_knowledge_base_tool
+from .handoff import HANDOFF_TOOL_NAME, make_handoff_tool
+from .memory import MEMORY_READ_TOOL_NAME, make_memory_read_tool
+from .learning import SAVE_MEMORY_TOOL_NAME, make_save_memory_tool
+from .kb import (
+    execute_knowledge_search,
+    make_add_document_tool,
+    make_kb_catalog_tool,
+    make_knowledge_base_tool,
+)
 from .plan import (
     ASK_QUESTION_TOOL_NAME,
     PLAN_ENTER_TOOL_NAME,
@@ -56,14 +64,27 @@ from .web_search import (
     _decode_bing_url,
     _parse_baidu_html,
     _parse_bing_html,
+    _parse_exa_results,
     _search_baidu,
     _search_bing,
     _search_duckduckgo,
+    _search_exa,
     _search_searxng,
     _search_tavily,
     _search_with_fallback,
     execute_web_search,
+    fetch_url_content,
+    make_web_fetch_tool,
     make_web_search_tool,
+    parse_provider_chain,
+    register_web_state,
+    web_search_options_from_settings,
+)
+from .web_quality import (
+    assess_credibility,
+    normalize_url,
+    parse_domain_rules,
+    process_web_results,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,42 +130,77 @@ def build_tools(
     conv_id: int | None = None,
     kb_scope_paths: list[str] | None = None,
     counter: list[int] | None = None,
+    source_seen: dict[str, int] | None = None,
+    exa_api_key: str = "",
+    provider_chain: str = "",
+    web_language: str = "auto",
+    web_snippet_budget: int = 2200,
+    web_max_per_domain: int = 2,
+    web_domain_rules: str = "",
 ) -> list[BaseTool]:
     """根据前端开关组装工具列表（都不开则返回空列表 = 纯对话）。
 
     counter：全局引用编号器，必须由调用方传入 AgentState 里的同一个列表，
     否则主工具与 merge 会把子代理来源重编号到重复的 [n]。
+    source_seen：同一 run 的来源去重表（键 → 编号），与 counter 同源注入；
+    多次检索命中的重复内容沿用旧编号，不再重复进上下文。
     """
     tools: list[BaseTool] = []
     counter = counter if counter is not None else [0]
-    if use_knowledge_base:
-        tools.append(
-            make_knowledge_base_tool(
-                rag_service,
-                counter,
-                crag_enabled,
-                crag_min_score,
-                provider,
-                tavily_api_key,
-                max_results,
-                allow_web_fallback=use_web_search,
-                searxng_base_url=searxng_base_url,
-                searxng_engines=searxng_engines,
-                scope_paths=kb_scope_paths,
-            )
+    # 本轮联网来源白名单：web_search/kb 兜底写入，web_fetch 只允许抓这些 URL
+    web_state: dict = {}
+    web_opts = {
+        "provider_chain": provider_chain,
+        "language": web_language,
+        "snippet_budget": web_snippet_budget,
+        "max_per_domain": web_max_per_domain,
+        "domain_rules": web_domain_rules,
+        "web_state": web_state,
+    }
+    # 知识库/联网工具无条件注册（每轮用开关通过 enabled 在执行期控制，返回可读
+    # 禁用说明）：bind_tools 的 tools 数组是缓存前缀键，按每轮开关增删工具会让
+    # 整条历史前缀缓存从工具定义段起失效。
+    tools.append(
+        make_knowledge_base_tool(
+            rag_service,
+            counter,
+            crag_enabled,
+            crag_min_score,
+            provider,
+            tavily_api_key,
+            max_results,
+            allow_web_fallback=use_web_search,
+            searxng_base_url=searxng_base_url,
+            searxng_engines=searxng_engines,
+            scope_paths=kb_scope_paths,
+            seen=source_seen,
+            exa_api_key=exa_api_key,
+            **web_opts,
+            enabled=use_knowledge_base,
         )
-        tools.append(make_add_document_tool(rag_service, rag_service.settings))
-    if use_web_search:
-        tools.append(
-            make_web_search_tool(
-                provider,
-                tavily_api_key,
-                max_results,
-                counter,
-                searxng_base_url,
-                searxng_engines,
-            )
+    )
+    tools.append(
+        make_add_document_tool(
+            rag_service, rag_service.settings, enabled=use_knowledge_base
         )
+    )
+    # 书目查询：清单预算外按需查看全部文档的简介/分类/标签（只读）
+    tools.append(make_kb_catalog_tool(rag_service, enabled=use_knowledge_base))
+    tools.append(
+        make_web_search_tool(
+            provider,
+            tavily_api_key,
+            max_results,
+            counter,
+            searxng_base_url,
+            searxng_engines,
+            seen=source_seen,
+            exa_api_key=exa_api_key,
+            **web_opts,
+            enabled=use_web_search,
+        )
+    )
+    tools.append(make_web_fetch_tool(web_state, enabled=use_web_search))
     if vision is not None and getattr(vision, "configured", False):
         tools.append(make_vision_tool(vision))
     if skills_enabled:
@@ -193,10 +249,26 @@ def parse_tool_message(message: ToolMessage) -> dict:
 
 
 def extract_sources(result: dict) -> list[dict]:
-    """从工具结果里抽取引用来源（知识库片段 + 联网条目，供前端展示）。"""
+    """从工具结果里抽取引用来源（知识库片段 + 联网条目，供前端展示）。
+
+    同源重复项（duplicate 标记）与同编号条目在这里就过滤掉：它们沿用第一次
+    出现的编号，来源卡片只需要一份；finalize 的 dedupe_sources 再按 index
+    兜底去重。
+    """
     sources: list[dict] = []
+    seen_index: set[int] = set()
     items = list(result.get("results", [])) + list(result.get("fallback_web", []))
     for item in items:
+        if item.get("duplicate"):
+            continue
+        try:
+            idx = int(item.get("index"))
+        except (TypeError, ValueError):
+            idx = None
+        if idx is not None:
+            if idx in seen_index:
+                continue
+            seen_index.add(idx)
         if item.get("type") == "web":
             sources.append(
                 {
@@ -205,6 +277,14 @@ def extract_sources(result: dict) -> list[dict]:
                     "title": item.get("title", ""),
                     "url": item.get("url", ""),
                     "content": item.get("snippet", "") or item.get("content", ""),
+                    "domain": item.get("domain", ""),
+                    "published_at": item.get("published_at", ""),
+                    "freshness": item.get("freshness", ""),
+                    "credibility": item.get("credibility", ""),
+                    "credibility_reason": item.get("credibility_reason", ""),
+                    "credibility_signals": item.get("credibility_signals") or [],
+                    "corroborated": bool(item.get("corroborated")),
+                    "verification_note": item.get("verification_note", ""),
                 }
             )
         elif item.get("source") or item.get("content"):

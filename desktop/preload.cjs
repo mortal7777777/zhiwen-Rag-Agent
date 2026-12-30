@@ -15,6 +15,7 @@ if (document.documentElement) markDesktop()
 document.addEventListener('DOMContentLoaded', markDesktop, { once: true })
 
 contextBridge.exposeInMainWorld('zhiwenDesktop', {
+  ready: () => ipcRenderer.send('boot:page-ready'),
   getState: () => ipcRenderer.invoke('boot:get-state'),
   saveConfig: (patch) => ipcRenderer.invoke('boot:save-config', patch),
   start: (mode) => ipcRenderer.invoke('boot:start', { mode }),

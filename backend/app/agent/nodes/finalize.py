@@ -19,12 +19,23 @@ from sqlalchemy.orm import Session
 
 from ...config import Settings
 from ...db import repository as repo
-from ...runtime_config import chat_provider_config, effective, effective_or
+from ...runtime_config import (
+    chat_model_supports_vision,
+    chat_provider_config,
+    effective,
+    effective_or,
+)
 
 logger = logging.getLogger(__name__)
 from ..state import AgentState, EventBus
 from .common import _bump_patch, _plan_hint
 from ..utils import _strip_xml_tool_tags
+from ..user_images import (
+    KB_VISION_PATHS_KEY,
+    USER_IMAGE_META_KEY,
+    kb_vision_marker_json,
+    persist_user_images,
+)
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -37,6 +48,62 @@ from ...tracing import usage_summary, usage_summary_with_aux, write_trace
 MAX_SOURCES = 200
 # messages.sources 是 MySQL TEXT（64KB），给 JSON 留余量；超出时优先缩正文、不丢被引用条目
 SOURCES_MAX_BYTES = 58_000
+
+# 引用编号识别：模型偶发用全角方括号写引用（［1］，实测 2026-12-04 会话 668
+# 整篇如此）。识别口径必须与前端 citations.js 一致，否则会误判"正文没有引用"
+# 而重复附录"参考来源"，被引用条目也失去保留豁免。
+_CITE_DETECT_RE = re.compile(r"[［\[](\d{1,4})[］\]]")
+
+
+def citation_indices(text: str) -> set[int]:
+    """正文里出现的引用编号（全角/半角方括号都算），供来源保留与附录判定。"""
+    return {int(m) for m in _CITE_DETECT_RE.findall(text or "")}
+
+
+def _fill_cited_from_history(
+    db: Session | None,
+    conv_id: int | None,
+    sources: list[dict],
+    cited: set[int],
+) -> list[dict]:
+    """补齐正文引用到、本轮却没有产出的历史来源。
+
+    引用编号已改为跨轮持续递增（counter / source_index_map 随检查点保留），
+    历史回答里的 [n] 仍指向同一来源；但 state["sources"] 每轮只存本轮产出，
+    所以历史来源要按需从会话历史补回，否则角标在本轮点不到来源卡片。
+    同一编号在历史里出现多次（升级前的旧会话每轮重排）时取最早一次，与
+    assign_source_index 的"首次分配"语义一致；本轮已有的编号优先（不做覆盖）。
+    """
+    if db is None or conv_id is None or not cited:
+        return sources
+    have: set[int] = set()
+    for item in sources or []:
+        try:
+            have.add(int(item.get("index")))
+        except (TypeError, ValueError):
+            continue
+    missing = cited - have
+    if not missing:
+        return sources
+    try:
+        history = repo.list_assistant_sources(db, conv_id)
+    except Exception as exc:  # noqa: BLE001 - 补齐失败不能影响回答收尾
+        logger.warning("历史来源补齐失败：%s", exc)
+        return sources
+    found: dict[int, dict] = {}
+    for items in history:  # 旧→新：首次出现即首次分配，先到先得
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if idx in missing and idx not in found:
+                found[idx] = item
+    if not found:
+        return sources
+    return [*(sources or []), *(found[i] for i in sorted(found))]
 
 
 def _dispatch_summary(state: AgentState, rt: dict | None) -> dict:
@@ -292,13 +359,15 @@ def _finalize_node(state: AgentState, runtime) -> dict:
         except Exception as exc:
             logger.warning("收尾任务清单同步失败：%s", exc)
 
-    # 来源去重 + 按编号排序；正文引用到的 [n] 一律保留（多轮检索编号可超过旧的 50 上限）
-    cited_indices = {int(m) for m in re.findall(r"\[(\d{1,3})\]", final_text or "")}
+    # 来源去重 + 按编号排序；正文引用到的 [n] 一律保留（编号跨轮持续递增，
+    # 一轮答案可能引用到历史轮次的 [n]，按需从会话历史补回对应来源）
+    cited_indices = citation_indices(final_text)
+    sources = _fill_cited_from_history(db, conv_id, sources, cited_indices)
     deduped = dedupe_sources(sources, cited=cited_indices)
 
     # 联网来源自动附录：模型未标注 [n] 时补"参考来源"链接
     appendix = ""
-    if final_text and not re.search(r"\[\d{1,3}\]", final_text):
+    if final_text and not cited_indices:
         web_sources = [s for s in deduped if s.get("type") == "web" and s.get("url")]
         if web_sources:
             refs = "\n".join(
@@ -328,8 +397,37 @@ def _finalize_node(state: AgentState, runtime) -> dict:
         except Exception as exc:
             logger.warning("答复核对失败：%s", exc)
 
-    # 持久化 user 消息 + assistant 消息
+    # ---- 崩溃续跑幂等（P1-12）----
+    # 进程在 finalize 落库中途被杀，/agent/continue 会重跑 finalize：用本轮
+    # turn_id 作守护标记（app_meta），消息已落库就跳过消息块、运行记录已写
+    # 就跳过运行记录/学习钩子，避免 MySQL 重复行。
+    finalize_digest = ""
+    already_saved_messages = False
+    already_finalized = False
     if db is not None and conv_id is not None:
+        finalize_digest = str(rt.get("turn_id") or "")
+        if not finalize_digest:
+            finalize_digest = hashlib.sha1(
+                f"{state.get('question') or ''}|{final_text}".encode("utf-8")
+            ).hexdigest()[:16]
+        try:
+            already_saved_messages = (
+                repo.get_meta(db, f"turn_saved:{conv_id}") == finalize_digest
+            )
+            already_finalized = (
+                repo.get_meta(db, f"finalize_done:{conv_id}") == finalize_digest
+            )
+        except Exception as exc:  # noqa: BLE001 - 读不到标记按首次收尾
+            logger.debug("读取 finalize 幂等标记失败：%s", exc)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
+    # 持久化 user 消息 + assistant 消息
+    assistant_msg = None
+    messages_saved_ok = already_saved_messages
+    if db is not None and conv_id is not None and not already_saved_messages:
         try:
             # 工具轮消息持久化（缓存前缀保真 + 跨轮工具记忆）：
             # AIMessage(带 tool_calls) -> role='assistant'，content 为
@@ -352,11 +450,41 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     if isinstance(chain[idx], HumanMessage):
                         persist_start = idx + 1
                         break
+            def _save_user_row() -> None:
+                # 带图问题：图片引用记在 user 行 tool_trace 的内部元数据里，
+                # 历史重建时按引用还原多模态 HumanMessage（前缀缓存保真）
+                images = state.get("images") or []
+                user_trace = None
+                if images and chat_model_supports_vision(settings):
+                    refs = persist_user_images(settings, images)
+                    if refs:
+                        user_trace = [{USER_IMAGE_META_KEY: refs}]
+                repo.add_message(
+                    db,
+                    conv_id,
+                    "user",
+                    state["question"],
+                    tool_trace=user_trace,
+                )
+
             q_inserted = False
             for m in chain[persist_start:]:
                 if isinstance(m, HumanMessage):
+                    kb_paths = (getattr(m, "additional_kwargs", None) or {}).get(
+                        KB_VISION_PATHS_KEY
+                    )
+                    if isinstance(kb_paths, list) and kb_paths:
+                        # 知识库检索图注入消息：只存文本 + 图片路径标记（不存
+                        # base64），重建时由 agent 节点按路径加载后展开
+                        repo.add_message(
+                            db,
+                            conv_id,
+                            "system",
+                            kb_vision_marker_json(str(m.content or ""), kb_paths),
+                        )
+                        continue
                     if not q_inserted:
-                        repo.add_message(db, conv_id, "user", state["question"])
+                        _save_user_row()
                         q_inserted = True
                     continue
                 if isinstance(m, SystemMessage):
@@ -400,9 +528,9 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     )
                 # 无 tool_calls 的 AIMessage（最终回答）单独落库，这里跳过
             if not q_inserted:
-                repo.add_message(db, conv_id, "user", state["question"])
+                _save_user_row()
             if rt.get("status") != "stopped" and final_text:
-                repo.add_message(
+                assistant_msg = repo.add_message(
                     db,
                     conv_id,
                     "assistant",
@@ -410,14 +538,42 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     tool_trace=tool_trace,
                     sources=deduped,
                 )
+            messages_saved_ok = True
+            try:
+                repo.set_meta(db, f"turn_saved:{conv_id}", finalize_digest)
+            except Exception as exc:  # noqa: BLE001 - 标记写失败只影响幂等
+                logger.debug("写入 turn_saved 标记失败：%s", exc)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
         except Exception as exc:
             # 单条落库失败会让 Session 处于 failed 事务，后续写入全部连带失败
             # （2026-09-24 实测：tool_trace 溢出后 agent_runs 与轨迹压缩一起丢）
             db.rollback()
             logger.warning("保存对话消息失败：%s", exc)
 
+    # 会话进程通知已随 D 块进入本轮模型输入且消息已落库 → 标记 delivered
+    process_notice_ids = rt.get("process_notice_ids") or []
+    if (
+        db is not None
+        and conv_id is not None
+        and process_notice_ids
+        and messages_saved_ok
+        and not already_saved_messages
+        and (bool(rt.get("calls")) or not rt.get("error"))
+    ):
+        try:
+            from ...session_processes import deliver_process_notices
+
+            deliver_process_notices(db, [str(i) for i in process_notice_ids])
+        except Exception as exc:
+            logger.warning("标记进程通知已投递失败：%s", exc)
+
     # 决策运行记录 + 结构化 trace（可观测性）
-    if db is not None:
+    run_record = None
+    run_summary_payload = None
+    if db is not None and not already_finalized:
         try:
             run_status = (
                 "stopped"
@@ -432,18 +588,9 @@ def _finalize_node(state: AgentState, runtime) -> dict:
             except Exception:
                 chat_model = None
             dispatch_meta = _dispatch_summary(state, rt)
-            run = repo.create_agent_run(
-                db,
-                conversation_id=conv_id,
-                question=state["question"],
-                plan=state.get("plan_steps") or [],
-                tool_trace=tool_trace,
-                answer_len=len(final_text),
-                latency_ms=_compute_latency_ms(deps, rt),
-                status=run_status,
-                error=rt.get("error"),
-                token_usage={                    **usage_summary_with_aux(),
-                    "model": chat_model,
+            run_usage = {
+                **usage_summary_with_aux(),
+                "model": chat_model,
                     "last_call": rt.get("token_usage"),
                     # 逐调用遥测：input/output/cache_read，定位轮内断链
                     "calls": rt.get("calls") or [],
@@ -452,13 +599,33 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     # 工具定义哈希（缓存前缀监测）：与上一 run 对比，
                     # 变化说明前缀被破坏，命中率可能下降
                     "tools_hash": rt.get("tools_hash"),
+                    # 工具语义哈希（按名称排序，忽略顺序）：与 tools_hash 不同
+                    # 但此项相同 = 仅顺序变化（同样断缓存）；两项都变 = 集合变化
+                    "tools_hash_canonical": rt.get("tools_hash_canonical"),
+                    # 分层缓存指纹（P1-11/P2-17）：系统核 / 工具面顺序 / D 块键
+                    # 版本，配合 chain_hashes 定位失配发生在哪一层
+                    "core_hash": rt.get("core_hash"),
+                    "tools_ordered_hash": rt.get("tools_ordered_hash"),
+                    "dblock_hashes": rt.get("dblock_hashes"),
+                    # 会话级工具面漂移（基准来自 app_meta tool_surface:<conv>）
+                    "tools_surface_drift": rt.get("tools_surface_drift"),
                     # 工具面体积（字符数）：每次调用都在输入里（缓存命中时也计费），
                     # 用于验收"工具瘦身"并防止无意识膨胀
                     "tools_chars": rt.get("tools_chars"),
+                    # 提示词/静态动态段的字符遥测（会话面板上下文组成细分）：
+                    # system_core_chars=模板+工具规则+全局约束，skills_catalog_chars /
+                    # kb_inventory_chars 把技能目录与文档清单拆开；只做展示与统计。
+                    "system_core_chars": rt.get("system_core_chars"),
+                    "static_dynamic_chars": rt.get("static_dynamic_chars"),
+                    "skills_catalog_chars": rt.get("skills_catalog_chars"),
+                    "kb_inventory_chars": rt.get("kb_inventory_chars"),
+                    "kb_inventory": rt.get("kb_inventory"),
                     # 工具面分项（core vs MCP）：定位体积来源，防止 MCP 静默膨胀
                     "tools_breakdown": rt.get("tools_breakdown"),
                     # 技能索引统计（可见数/names-only/字符数/签名）：验证不再静默截断
                     "skills_index": rt.get("skills_index"),
+                    # 记忆索引统计（生效/展示条数、token、版本）：验收常驻目录体积
+                    "memory_index": rt.get("memory_index"),
                     # 本轮实际使用的提示词模板/片段版本（只做溯源，不进消息）
                     "prompt": rt.get("prompt") or {},
                     # 子代理 LLM 调用数（并行分支共享预算）：与父级 token 用量分开看
@@ -471,17 +638,64 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     "mutation_count": len(rt.get("mutation_ledger") or []),
                     "answer_lint_missing": rt.get("answer_lint_missing"),
                     # 消息链指纹（缓存前缀监测）：下一轮与本轮做前缀比对，
-                    # 首个分歧位置即前缀命中断点
-                    "chain_len": rt.get("chain_len"),
+                    # 首个分歧位置即前缀命中断点。chain_hashes 取本轮最后一次
+                    # 模型调用实际发送的完整链（含工具轮与视觉展开内容）；
+                    # prep_chain_len 保留 prepare 初始链长度便于定位
+                    "chain_len": (
+                        rt.get("last_sent_chain_len")
+                        if rt.get("last_sent_chain_len") is not None
+                        else rt.get("chain_len")
+                    ),
+                    "prep_chain_len": rt.get("chain_len"),
+                    "last_call_chain_len": (
+                        rt.get("last_sent_chain_len")
+                        if rt.get("last_sent_chain_len") is not None
+                        else rt.get("chain_len")
+                    ),
+                    # prepare 阶段与上一 run 的链指纹首个分歧位置（None=纯追加命中）
                     "chain_divergence": rt.get("chain_divergence"),
-                    "chain_hashes": rt.get("chain_hashes") or [],
+                    # 续跑历史前缀诊断（P2-16）：memory_cache=复用挂起前缀；
+                    # db_rebuild=进程重启后从 DB 重建（可能断一次缓存）
+                    "resume_prefix": (
+                        getattr(deps, "prefix_diagnostics", None) or None
+                    ),
+                    "chain_hashes": (
+                        rt.get("last_sent_chain_hashes")
+                        or rt.get("chain_hashes")
+                        or []
+                    ),
                     # 本轮范围/划选溯源（回放面板展示；只存元数据）
                     "kb_scope": _scope_meta(state),
                     "quote": _quote_meta(state),
-                    # 子代理派发汇总：轮数/子任务数/模式/错误/降级
-                    "dispatch": dispatch_meta,
-                },
+                # 子代理派发汇总：轮数/子任务数/模式/错误/降级
+                "dispatch": dispatch_meta,
+            }
+            run = repo.create_agent_run(
+                db,
+                conversation_id=conv_id,
+                question=state["question"],
+                plan=state.get("plan_steps") or [],
+                tool_trace=tool_trace,
+                answer_len=len(final_text),
+                latency_ms=_compute_latency_ms(deps, rt),
+                status=run_status,
+                error=rt.get("error"),
+                token_usage=run_usage,
+                message_id=getattr(assistant_msg, "id", None),
             )
+            run_record = run
+            try:
+                run_summary_payload = repo.run_summary(run)
+            except Exception:
+                run_summary_payload = None
+            try:
+                repo.set_meta(db, f"finalize_done:{conv_id}", finalize_digest)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("写入 finalize_done 标记失败：%s", exc)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
             write_trace(
                 settings,
                 run.id,
@@ -495,6 +709,7 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     "status": run_status,
                     "error": rt.get("error"),
                     "memory_hits": (state.get("memory_hits") or [])[:5],
+                    "memory_index": rt.get("memory_index"),
                     "todos": state.get("todos") or [],
                     "plan_done_count": state.get("plan_done_count", 0),
                     "subagents": int(state.get("subagent_round_count") or 0),
@@ -517,6 +732,50 @@ def _finalize_node(state: AgentState, runtime) -> dict:
             db.rollback()
             logger.warning("写入 Agent 运行记录失败：%s", exc)
 
+    # 学习闭环 V2 finalize 钩子（实践账本 + 学习台账 + tool 记录回填 + task_end 触发）
+    if db is not None and conv_id is not None and not already_finalized:
+        try:
+            from ...cognition.store import get_store
+            from ...learning.worker import on_finalize as learning_on_finalize
+
+            learning_on_finalize(
+                settings,
+                db,
+                get_store(settings),
+                conversation_id=int(conv_id),
+                state=state,
+                rt=rt,
+                final_text=final_text,
+                message_id=getattr(assistant_msg, "id", None),
+                run_id=getattr(run_record, "id", None),
+                rag=getattr(service, "rag", None),
+            )
+        except Exception as exc:
+            logger.warning("学习闭环收尾钩子失败：%s", exc)
+
+    # 会话交接：本会话若是交接子会话，收尾时回写最终状态与有界 recap
+    # （独立短会话写，见 handoffs.mark_handoff_status；普通会话是一次 PK 查询后跳过）
+    if db is not None and conv_id is not None and not already_finalized:
+        try:
+            if repo.get_handoff_child(db, conv_id) is not None:
+                from ...handoffs import mark_handoff_status
+
+                handoff_status = (
+                    "cancelled"
+                    if rt.get("status") == "stopped"
+                    else "failed"
+                    if rt.get("error")
+                    else "done"
+                )
+                mark_handoff_status(
+                    conv_id,
+                    handoff_status,
+                    recap=final_text or "",
+                    run_id=getattr(run_record, "id", None),
+                )
+        except Exception as exc:
+            logger.warning("回写交接状态失败：%s", exc)
+
     # 原生检查点裁剪：每线程只留最近 N 条快照
     # （每 superstep 一条含完整 messages 的快照，长会话会让 checkpoints.sqlite 单调增长；
     #   实测曾到 700MB+。收尾时无未完成任务，裁剪不会碰挂起中的线程。）
@@ -526,6 +785,13 @@ def _finalize_node(state: AgentState, runtime) -> dict:
             getattr(service, "_pending_prefix", {}).pop(conv_id, None)
         except Exception:
             pass
+        # 工具执行台账清理（仅在本轮消息已落库时清；落库失败保留台账供
+        # continue 回放，避免重复副作用）
+        if db is not None and (messages_saved_ok or already_saved_messages or already_finalized):
+            try:
+                repo.delete_meta_by_prefix(db, f"tool_exec:{conv_id}:")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("清理工具执行台账失败：%s", exc)
         try:
             saver = deps.service.checkpoint_saver
             if saver is not None:
@@ -558,6 +824,8 @@ def _finalize_node(state: AgentState, runtime) -> dict:
             "stopped": rt.get("status") == "stopped",
             "sources": deduped,
             "tool_trace": tool_trace,
+            # 每轮用量折叠行即时展示（历史由消息接口的 run 字段带回）
+            "run": run_summary_payload,
         },
     )
 

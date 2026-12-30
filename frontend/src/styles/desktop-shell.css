@@ -15,6 +15,15 @@ html[data-desktop] {
   --titlebar-h: 40px;
 }
 
+/* 抽屉遮罩层让出标题栏：原生窗口按钮（最小化/最大化/关闭）叠加在右上角，
+   抽屉铺满窗口顶部时会盖住这些按钮、与抽屉右上的操作图标重叠。
+   height:auto + top/bottom 让遮罩正好铺满标题栏以下的区域。 */
+html[data-desktop] .el-overlay.el-modal-drawer {
+  top: var(--titlebar-h);
+  bottom: 0;
+  height: auto;
+}
+
 .app-shell {
   height: 100vh;
   display: flex;
@@ -31,6 +40,73 @@ html[data-desktop] {
 .app-main {
   container-type: inline-size;
   container-name: page-content;
+}
+
+/* 启动状态横幅：核心先显示界面，OpenSearch / 知识库在后台启动时提示进度 */
+.startup-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  border-bottom: 1px solid var(--border);
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+
+.startup-banner.is-warning {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border-bottom-color: var(--warning-border);
+}
+
+.startup-banner.is-danger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-bottom-color: var(--danger-border);
+}
+
+.startup-spinner {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-top-color: currentColor;
+  animation: startup-spin 0.8s linear infinite;
+}
+
+@keyframes startup-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.startup-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.startup-banner-close {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+@media (max-width: 768px) {
+  .startup-banner-text {
+    white-space: normal;
+  }
 }
 
 .desktop-titlebar {
@@ -56,7 +132,7 @@ html[data-desktop] {
   background: var(--primary-grad);
   color: var(--text-on-brand);
   font-family: var(--font-display);
-  font-size: 12px;
+  font-size: var(--font-xs);
   font-weight: 700;
   line-height: 1;
 }

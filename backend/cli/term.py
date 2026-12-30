@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -32,12 +33,71 @@ _LIGHT_CODES = {
     "dim": "\033[38;5;245m",
 }
 
+# 语义色 token：优先真彩色，其次 256 色；旧颜色名保持兼容。
+_TOKEN_RGB = {
+    "accent": {"dark": (122, 162, 247), "light": (30, 70, 140)},
+    "brand": {"dark": (187, 154, 247), "light": (88, 20, 130)},
+    "success": {"dark": (158, 206, 106), "light": (27, 94, 32)},
+    "warn": {"dark": (224, 175, 104), "light": (150, 85, 0)},
+    "danger": {"dark": (247, 118, 142), "light": (165, 25, 35)},
+    "muted": {"dark": (150, 155, 170), "light": (85, 85, 85)},
+    "border": {"dark": (80, 84, 98), "light": (160, 160, 160)},
+}
+_TOKEN_256 = {
+    "accent": {"dark": "38;5;75", "light": "38;5;25"},
+    "brand": {"dark": "38;5;141", "light": "38;5;55"},
+    "success": {"dark": "38;5;114", "light": "38;5;28"},
+    "warn": {"dark": "38;5;179", "light": "38;5;130"},
+    "danger": {"dark": "38;5;203", "light": "38;5;160"},
+    "muted": {"dark": "38;5;244", "light": "38;5;240"},
+    "border": {"dark": "38;5;238", "light": "38;5;244"},
+}
+
+
+def _config_path() -> str:
+    """用户级 CLI 配置（目前保存 /theme 选择）；ZHIWEN_CLI_CONFIG 可覆盖路径。"""
+    override = (os.environ.get("ZHIWEN_CLI_CONFIG") or "").strip()
+    if override:
+        return override
+    return os.path.join(os.path.expanduser("~"), ".zhiwen", "config.json")
+
+
+def _read_config() -> dict:
+    try:
+        with open(_config_path(), "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_config(data: dict) -> bool:
+    try:
+        path = _config_path()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+        return True
+    except OSError:
+        return False
+
+
+def saved_theme() -> str:
+    """上次 /theme 持久化的选择（dark|light），没有或损坏返回空串。"""
+    value = str(_read_config().get("theme") or "").strip().lower()
+    return value if value in ("dark", "light") else ""
+
 
 def _detect_theme() -> str:
-    """ZHIWEN_THEME=dark|light|auto；auto 读取 COLORFGBG 的背景色。"""
+    """ZHIWEN_THEME=dark|light|auto；auto 时优先 /theme 保存值，再读 COLORFGBG。"""
     env = (os.environ.get("ZHIWEN_THEME") or "auto").strip().lower()
     if env in ("dark", "light"):
         return env
+    saved = saved_theme()
+    if saved:
+        return saved
     fgbg = os.environ.get("COLORFGBG") or ""
     try:
         bg = int(fgbg.split(";")[-1])
@@ -47,6 +107,39 @@ def _detect_theme() -> str:
 
 
 THEME = _detect_theme()
+
+
+def theme_name() -> str:
+    return THEME
+
+
+def theme_is_light() -> bool:
+    return THEME == "light"
+
+
+def set_theme(name: str, persist: bool = False) -> str:
+    """运行时切换主题（/theme）。已输出内容不重绘，新输出立即生效。
+
+    persist=True（/theme 命令）时把选择写入用户配置，下次启动沿用；
+    auto 会清掉保存值，回到 COLORFGBG/env 自动检测。
+    """
+    global THEME
+    name = (name or "").strip().lower()
+    if name == "auto":
+        os.environ["ZHIWEN_THEME"] = "auto"
+        if persist:
+            cfg = _read_config()
+            cfg.pop("theme", None)
+            _write_config(cfg)
+        THEME = _detect_theme()
+    elif name in ("dark", "light"):
+        os.environ["ZHIWEN_THEME"] = name
+        if persist:
+            cfg = _read_config()
+            cfg["theme"] = name
+            _write_config(cfg)
+        THEME = name
+    return THEME
 
 
 def _detect_no_color() -> bool:
@@ -60,10 +153,54 @@ def _detect_no_color() -> bool:
 
 USE_COLOR = bool(sys.stdout.isatty()) and not _detect_no_color()
 
-# ASCII 模式：把 UI 装饰字符替换成纯 ASCII（SSH/老终端/无障碍）
-ASCII_MODE = (os.environ.get("ZHIWEN_ASCII") or "").strip().lower() in (
-    "1", "true", "yes", "on",
+TRUECOLOR = USE_COLOR and (os.environ.get("COLORTERM") or "").strip().lower() in (
+    "truecolor", "24bit",
 )
+
+
+def _detect_ascii() -> bool:
+    icons = (os.environ.get("ZHIWEN_ICONS") or "").strip().lower()
+    if icons in ("ascii", "minimal", "plain"):
+        return True
+    if icons in ("emoji", "unicode"):
+        return False
+    return (os.environ.get("ZHIWEN_ASCII") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+# ASCII 模式：把 UI 装饰字符替换成纯 ASCII（SSH/老终端/无障碍）
+ASCII_MODE = _detect_ascii()
+
+
+def icons_ascii() -> bool:
+    return ASCII_MODE
+
+
+def set_icons(mode: str) -> str:
+    """运行时切换图标（/icons ascii|emoji）。"""
+    global ASCII_MODE
+    mode = (mode or "").strip().lower()
+    if mode in ("ascii", "minimal", "plain"):
+        ASCII_MODE = True
+    elif mode in ("emoji", "unicode"):
+        ASCII_MODE = False
+    return "ascii" if ASCII_MODE else "emoji"
+
+
+# 过程信息开关（/verbose）：关闭后隐藏标题、hook 与思考摘要
+VERBOSE = {"on": True}
+
+
+def set_verbose(on: bool) -> bool:
+    VERBOSE["on"] = bool(on)
+    return VERBOSE["on"]
+
+
+def verbose_on() -> bool:
+    return bool(VERBOSE.get("on", True))
+
+
 _ASCII_MAP = {
     "╭": "+", "╮": "+", "╰": "+", "╯": "+", "─": "-", "│": "|",
     "⏺": "*", "⎿": "|", "⏸": "||", "▶": ">", "▸": ">", "•": "-",
@@ -71,7 +208,10 @@ _ASCII_MAP = {
     "💭": "[think]", "📋": "[plan]", "🪝": "[hook]", "👁": "[vision]",
     "🖼": "[image]", "📎": "[file]", "⚠": "!", "✖": "x", "⏹": "[]",
     "⏰": "!", "✔": "ok", "✓": "ok", "○": "o", "█": "#", "░": ".",
-    "❓": "?", "▏": "|",
+    "❓": "?", "▏": "|", "▎": "|", "▍": "|", "▌": "|", "▋": "|", "▊": "|", "▉": "|",
+    # 新增设计 token 图标的 ASCII 回退
+    "◆": "*", "▤": "#", "▥": "#", "▣": "#", "⌁": "~", "◉": "o",
+    "◷": "@", "■": "#", "●": "o", "✎": ">", "└": "+", "├": "+",
 }
 
 
@@ -83,7 +223,50 @@ def ascii_text(text: str) -> str:
     return text
 
 
+# 统一图标表：结构性图标集中在这里，ASCII 回退由 ascii_text 处理。
+GLYPHS = {
+    "brand": "◆",
+    "tool": "⏺",
+    "result": "⎿",
+    "plan": "▥",
+    "question": "?",
+    "hook": "⌁",
+    "vision": "◉",
+    "think": "…",
+    "image": "▣",
+    "file": "▤",
+    "warn": "⚠",
+    "error": "✖",
+    "stop": "■",
+    "pause": "⏸",
+    "clock": "◷",
+    "check": "✔",
+    "circle": "○",
+    "dot": "●",
+    "arrow": "▶",
+    "cursor": "▶",
+    "selected": "✓",
+    "bullet": "•",
+    "source": "└",
+    "branch": "├",
+    "line": "─",
+    "draft": "✎",
+}
+
+
+def glyph(name: str, fallback: str = "") -> str:
+    return ascii_text(GLYPHS.get(name, fallback))
+
+
 def _color_code(name: str) -> str:
+    if name == "text":
+        return ""
+    if name in _TOKEN_256:
+        theme = "light" if THEME == "light" else "dark"
+        if TRUECOLOR:
+            r, g, b = _TOKEN_RGB[name][theme]
+            return f"\033[38;2;{r};{g};{b}m"
+        return f"\033[{_TOKEN_256[name][theme]}m"
     if THEME == "light" and name in _LIGHT_CODES:
         return _LIGHT_CODES[name]
     return ANSI.get(name, "")
@@ -205,6 +388,53 @@ def clip(text: str, width: int, ellipsis: str = "...") -> str:
 
 def pad_right(text: str, width: int) -> str:
     return text + " " * max(0, width - strwidth(text))
+
+
+_EIGHTHS = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+
+
+def progress_bar(value: float, total: float, width: int = 10) -> str:
+    """八分块进度条（纯文本，不含颜色）；调用方按 progress_color 上色。"""
+    width = max(1, int(width))
+    total = float(total or 0)
+    ratio = 0.0 if total <= 0 else max(0.0, min(1.0, float(value or 0) / total))
+    filled = ratio * width
+    full = int(filled)
+    body = "█" * full
+    if full < width:
+        idx = int((filled - full) * 8)
+        if idx > 0:
+            body += _EIGHTHS[min(7, idx)]
+    return body + "░" * max(0, width - len(body))
+
+
+def progress_color(value: float, total: float) -> str:
+    total = float(total or 0)
+    ratio = 0.0 if total <= 0 else max(0.0, min(1.0, float(value or 0) / total))
+    if ratio >= 0.85:
+        return "danger"
+    if ratio >= 0.6:
+        return "warn"
+    return "success"
+
+
+def highlight(text: str, needle: str) -> str:
+    """把 plain text 中的匹配片段反显（分页器搜索用）。"""
+    needle = str(needle or "")
+    if not needle or not USE_COLOR:
+        return text
+    lower, target = text.lower(), needle.lower()
+    out: list[str] = []
+    pos = 0
+    while True:
+        idx = lower.find(target, pos)
+        if idx < 0:
+            break
+        out.append(text[pos:idx])
+        out.append("\033[7m" + text[idx : idx + len(needle)] + "\033[0m")
+        pos = idx + len(needle)
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def wrap_styled(

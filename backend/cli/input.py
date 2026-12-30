@@ -6,24 +6,42 @@ Interrupted/QuitRequested/RetryRequested/OutputRequested 也在这里：由 read
 from __future__ import annotations
 
 import collections
+import codecs
 import os
 import sys
 import threading
 import time
 from cli.term import (
-    ASCII_MODE,
-    THEME,
     USE_COLOR,
     clip,
+    icons_ascii,
     paint,
     strwidth,
     term_height,
     term_width,
+    theme_is_light,
 )
 
 
 # "?" 键展开的命令帮助面板开关（本层行编辑 UI 的状态机）
 HELP_OPEN: dict = {"on": False}
+
+# 双击 Esc 清空输入的连按窗口（秒）
+ESC_CLEAR_WINDOW_S = 1.0
+
+
+def double_esc_clears(last_at: float, now: float) -> tuple[bool, float]:
+    """双击 Esc 判定：返回（是否清空输入, 更新后的上次按 Esc 时刻）。
+
+    上一次按 Esc 在窗口内才算双击（清空后重置计时，避免连按三次重复清空）。
+    """
+    if last_at > 0 and now - last_at <= ESC_CLEAR_WINDOW_S:
+        return True, 0.0
+    return False, now
+
+# 输入区状态（模型/工具/会话/上下文）：prompt_toolkit 底栏读取；
+# read_line 每次设置，结束后清空，避免选择类输入显示过期状态。
+STATUS: dict = {"text": ""}
 
 
 COMMANDS = [
@@ -42,7 +60,11 @@ COMMANDS = [
     "/output",
     "/tools",
     "/sandbox",
+    "/theme",
+    "/icons",
+    "/verbose",
     "/doctor",
+    "/permissions",
     "/mcp",
     "/skills",
     "/init",
@@ -53,6 +75,24 @@ COMMANDS = [
     "/exit",
     "/quit",
 ]
+
+# 常用命令别名（不进菜单，减少列表噪音）
+ALIASES = {
+    "/q": "/exit",
+    "/h": "/help",
+    "/?": "/help",
+    "/c": "/clear",
+    "/r": "/resume",
+    "/m": "/model",
+    "/s": "/status",
+    "/t": "/todos",
+    "/x": "/export",
+}
+
+
+def resolve_command(cmd: str) -> str:
+    return ALIASES.get((cmd or "").strip(), cmd)
+
 
 # / 命令面板的描述（类 Claude Code 的命令菜单）
 COMMAND_META = {
@@ -72,11 +112,15 @@ COMMAND_META = {
     "/rewind": "回退到历史消息",
     "/output": "分页查看工具输出",
     "/sandbox": "切换命令沙箱",
+    "/theme": "切换配色主题",
+    "/icons": "切换图标模式",
+    "/verbose": "切换过程信息显示",
     "/clear": "清屏并重绘横幅",
     "/init": "创建 AGENTS.md",
     "/resume": "恢复历史会话",
     "/timeline": "检查点时间线 / 回滚",
     "/doctor": "环境诊断（后端/索引/MCP/技能）",
+    "/permissions": "查看权限规则与最近决定",
     "/mcp": "查看 MCP 服务器",
     "/skills": "查看技能列表",
     "/memory": "查看项目记忆",
@@ -97,6 +141,8 @@ def _command_matches(text: str) -> list[str]:
 
 def menu_matches(text: str) -> list[str]:
     """返回命令菜单候选；前缀变化时把选中项重置到第一条。"""
+    if (text or "").strip() in ALIASES:
+        return []  # 精确别名直接执行，不再显示前缀菜单
     matches = _command_matches(text)
     prefix = (text or "").strip()
     if MENU["prefix"] != prefix:
@@ -119,6 +165,14 @@ def menu_selected(text: str) -> str | None:
     return matches[MENU["index"]] if matches else None
 
 
+def selected_command(text: str) -> str | None:
+    """回车时选中的命令：精确别名优先于前缀菜单。"""
+    raw = (text or "").strip()
+    if raw in ALIASES:
+        return raw
+    return menu_selected(raw)
+
+
 _INPUT_ROWS = [1]  # 上次输入块占用的终端行数（含菜单行），用于回清残留
 _CURSOR_ROW = [0]  # 光标在输入块内的行号（0=输入首行；菜单在输入块下方）
 _FALLBACK_NOTICE = [False]
@@ -132,6 +186,69 @@ class Key:
         self.data = data
 
 
+class DraftBuffer:
+    """生成期间暂存的键入（type-ahead），结束后预填到下一次输入。
+
+    只处理可打印字符与基础编辑键：生成中用户可以先打下一问，
+    不再出现"字被静默吞掉"；控制键（Ctrl+C/Esc 等）由流式循环单独处理。
+    """
+
+    def __init__(self) -> None:
+        self._text = ""
+        self._pos = 0
+
+    def feed(self, key: Key) -> None:
+        name = key.name
+        if name == "char":
+            ch = str(key.data or "")
+            if ch and (ch.isprintable() or ch == "\t"):
+                self._text = self._text[: self._pos] + ch + self._text[self._pos :]
+                self._pos += 1
+        elif name == "backspace":
+            if self._pos > 0:
+                self._text = (
+                    self._text[: self._pos - 1] + self._text[self._pos :]
+                )
+                self._pos -= 1
+        elif name == "delete":
+            if self._pos < len(self._text):
+                self._text = (
+                    self._text[: self._pos] + self._text[self._pos + 1 :]
+                )
+        elif name == "left":
+            self._pos = max(0, self._pos - 1)
+        elif name == "right":
+            self._pos = min(len(self._text), self._pos + 1)
+        elif name == "home":
+            self._pos = 0
+        elif name == "end":
+            self._pos = len(self._text)
+        elif name == "enter":
+            self._text = (
+                self._text[: self._pos] + "\n" + self._text[self._pos :]
+            )
+            self._pos += 1
+
+    def text(self) -> str:
+        return self._text
+
+    def count(self) -> int:
+        return len(self._text)
+
+    def clear(self) -> None:
+        self._text = ""
+        self._pos = 0
+
+    def take(self) -> str:
+        text = self._text
+        self.clear()
+        return text
+
+
+# 生成期间由 stream_question 写入；主循环在流结束后 take() 预填输入框。
+PENDING_DRAFT = DraftBuffer()
+
+
 class KeyReader:
     """后台线程读取键盘，主线程通过队列消费（Ctrl+C 不再被 socket 读阻塞）。"""
 
@@ -140,6 +257,8 @@ class KeyReader:
         self._items: collections.deque[Key] = collections.deque()
         self._stop = threading.Event()
         self._paused = threading.Event()
+        # Unix 原始字节流按 UTF-8 增量解码（中文键入不再被拆成乱码）
+        self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -315,8 +434,9 @@ class KeyReader:
         if data.startswith(b"\x1b[") and data[2:] in mapping:
             self._push(Key(mapping[data[2:]]))
             return
-        for byte in data:
-            self._push_key(chr(byte))
+        text = self._utf8.decode(data)
+        for ch in text:
+            self._push_key(ch)
 
 
 _SKIP_DIRS = {
@@ -414,6 +534,8 @@ def input_layout(buf: str, pos: int, cols: int) -> tuple[int, int, int]:
 
 def complete(buf: str) -> tuple[list[str], str]:
     """返回 (候选列表, 幽灵补全文本)。"""
+    if (buf or "").strip() in ALIASES:
+        return [], ""
     if " " in buf and buf.split(" ", 1)[0] == "/tools":
         _, _, arg = buf.partition(" ")
         values = ["auto", "knowledge", "web", "none"]
@@ -426,6 +548,30 @@ def complete(buf: str) -> tuple[list[str], str]:
         matches = [v for v in values if v.startswith(arg) and v != arg]
         cp = _common_prefix(matches)
         return matches, cp[len(arg):] if cp else ""
+    if " " in buf and buf.split(" ", 1)[0] == "/theme":
+        _, _, arg = buf.partition(" ")
+        values = ["dark", "light", "auto"]
+        matches = [v for v in values if v.startswith(arg) and v != arg]
+        cp = _common_prefix(matches)
+        return matches, cp[len(arg):] if cp else ""
+    if " " in buf and buf.split(" ", 1)[0] == "/icons":
+        _, _, arg = buf.partition(" ")
+        values = ["ascii", "emoji"]
+        matches = [v for v in values if v.startswith(arg) and v != arg]
+        cp = _common_prefix(matches)
+        return matches, cp[len(arg):] if cp else ""
+    if " " in buf and buf.split(" ", 1)[0] == "/export":
+        _, _, arg = buf.partition(" ")
+        values = ["md", "json"]
+        matches = [v for v in values if v.startswith(arg) and v != arg]
+        cp = _common_prefix(matches)
+        return matches, cp[len(arg):] if cp else ""
+    if " " in buf and buf.split(" ", 1)[0] == "/verbose":
+        _, _, arg = buf.partition(" ")
+        values = ["on", "off"]
+        matches = [v for v in values if v.startswith(arg) and v != arg]
+        cp = _common_prefix(matches)
+        return matches, cp[len(arg):] if cp else ""
     if buf.startswith("/"):
         word = buf.split(" ", 1)[0]
         matches = [c for c in COMMANDS if c.startswith(word)]
@@ -435,13 +581,35 @@ def complete(buf: str) -> tuple[list[str], str]:
     return [], ""
 
 
+class CmdAutoSuggest:
+    """内联幽灵补全：/ 命令与 /theme、/icons 等参数；其余回落历史建议。"""
+
+    def __init__(self) -> None:
+        from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+
+        self._history = AutoSuggestFromHistory()
+
+    def get_suggestion(self, buffer, document):
+        from prompt_toolkit.auto_suggest import Suggestion
+
+        if document.cursor_position == len(document.text):
+            _, ghost = complete(document.text_before_cursor)
+            if ghost:
+                return Suggestion(ghost)
+        return self._history.get_suggestion(buffer, document)
+
+    async def get_suggestion_async(self, buffer, document):
+        # prompt_toolkit 的 DynamicAutoSuggest 走异步接口；必须显式委托
+        return self.get_suggestion(buffer, document)
+
+
 def _render_input(buf: str, pos: int, with_ghost: bool = True) -> None:
     """重绘输入行；支持跨行内容（回清上一次占用的所有行，避免残影堆叠）。"""
     if not USE_COLOR:
         return  # 非终端（管道输入）不重绘，避免转义序列污染输出
     matches, ghost = complete(buf)
-    prompt = paint("› ", "green", bold=True)
-    ghost_text = paint(ghost, "dim") if with_ghost and ghost else ""
+    prompt = paint("› ", "success", bold=True)
+    ghost_text = paint(ghost, "muted") if with_ghost and ghost else ""
     line = prompt + buf + ghost_text
     cols = term_width()
     rows, pos_row, pos_col = input_layout(
@@ -479,7 +647,7 @@ def _render_input(buf: str, pos: int, with_ghost: bool = True) -> None:
     menu_text = ""
     if command_list:
         selected = command_list[MENU["index"]]
-        mark = "> " if ASCII_MODE else "❯ "
+        mark = "> " if icons_ascii() else "❯ "
         menu_text = (
             f"{mark}{selected}  {COMMAND_META.get(selected, '')}"
             f"   ↑/↓ 选择 · 回车执行 · {MENU['index'] + 1}/{len(command_list)}"
@@ -504,8 +672,16 @@ def _render_input(buf: str, pos: int, with_ghost: bool = True) -> None:
     sys.stdout.flush()
 
 
+def _status_row() -> list[tuple[str, str]]:
+    """底栏第一行：模型/工具/会话/上下文状态（空则省略）。"""
+    text = str(STATUS.get("text") or "").strip()
+    if not text:
+        return []
+    return [("class:tbstatus", " " + clip(text, max(10, term_width() - 2)) + "\n")]
+
+
 def _toolbar_text():
-    """底部工具栏：/ 命令菜单（可上下选择）或常驻快捷键提示。"""
+    """底部工具栏：状态行 + / 命令菜单（可上下选择）或常驻快捷键提示。"""
     from prompt_toolkit.application import get_app
 
     key = lambda s: ("class:tbkey", s)
@@ -520,8 +696,8 @@ def _toolbar_text():
         rows = max(3, min(6, term_height() - 8))
         idx = MENU["index"]
         start = max(0, min(idx - rows // 2, len(menu_list) - rows))
-        mark = "> " if ASCII_MODE else "❯ "
-        out: list[tuple[str, str]] = []
+        mark = "> " if icons_ascii() else "❯ "
+        out: list[tuple[str, str]] = _status_row()
         for i in range(start, min(start + rows, len(menu_list))):
             cmd = menu_list[i]
             style = "class:menu.current" if i == idx else "class:menu"
@@ -536,25 +712,56 @@ def _toolbar_text():
         return out
 
     if not HELP_OPEN["on"]:
-        return [
-            key(" ? "),
-            txt("命令帮助   "),
-            key(" / "),
-            txt("命令补全   "),
-            key("@"),
-            txt("文件补全   "),
-            key("Ctrl+J "),
-            txt("换行   "),
-            key("Ctrl+O "),
-            txt("分页查看   "),
-            key("Ctrl+R "),
-            txt("历史搜索   "),
-            key("Ctrl+Y "),
-            txt("重发   "),
-            key("Ctrl+C "),
-            txt("打断 / 双击退出"),
-        ]
-    return [
+        width = term_width()
+        if width >= 100:
+            hints = [
+                key(" ? "),
+                txt("帮助 · "),
+                key(" / "),
+                txt("命令 · "),
+                key("@"),
+                txt("文件 · "),
+                key("Ctrl+J "),
+                txt("换行 · "),
+                key("Ctrl+O "),
+                txt("分页 · "),
+                key("Ctrl+R "),
+                txt("搜索 · "),
+                key("Ctrl+Y "),
+                txt("重发 · "),
+                key("Ctrl+C "),
+                txt("打断 · "),
+                key("Esc×2 "),
+                txt("清空"),
+            ]
+        elif width >= 60:
+            hints = [
+                key(" ? "),
+                txt("帮助 · "),
+                key(" / "),
+                txt("命令 · "),
+                key("@"),
+                txt("文件 · "),
+                key("Ctrl+J "),
+                txt("换行 · "),
+                key("Ctrl+O "),
+                txt("分页 · "),
+                key("Ctrl+C "),
+                txt("打断 · "),
+                key("Esc×2 "),
+                txt("清空"),
+            ]
+        else:
+            hints = [
+                key(" ? "),
+                txt("帮助 · "),
+                key(" / "),
+                txt("命令 · "),
+                key("@"),
+                txt("文件"),
+            ]
+        return _status_row() + hints
+    return _status_row() + [
         key(" /context "), txt("上下文占用   "),
         key(" /compact "), txt("手动压缩   "),
         key(" /rewind "), txt("消息回退   "),
@@ -569,12 +776,17 @@ def _toolbar_text():
         key(" /mcp "), txt("MCP   "),
         key(" /skills "), txt("技能\n"),
         key(" /tools auto|knowledge|web|none\n"),
+        key(" /sandbox docker|subprocess|off "), txt("命令沙箱\n"),
+        key(" /theme dark|light|auto "), txt("主题   "),
+        key(" /icons ascii|emoji "), txt("图标   "),
+        key(" /verbose on|off\n"), txt("过程信息\n"),
         key(" /new "), txt("新会话   "),
         key(" /resume "), txt("恢复会话   "),
         key(" /init "), txt("创建 AGENTS.md   "),
         key(" /memory "), txt("项目记忆\n"),
         key(" /clear "), txt("清屏   "),
         key(" /exit "), txt("退出   "),
+        key("Esc×2 "), txt("清空输入   "),
         key(" ? "), txt("收起面板"),
     ]
 
@@ -608,8 +820,13 @@ def make_prompt_session(history: list[str], submit_empty: bool = True):
     from prompt_toolkit.application import get_app
     from prompt_toolkit.completion import Completer, Completion
     from prompt_toolkit.filters import Condition
+    from prompt_toolkit.formatted_text import FormattedText
     from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.key_binding import KeyBindings
+
+    def _continuation(width, line_number, wrap_count):
+        """多行输入续行提示：第二行起用 dim 省略号标出归属。"""
+        return FormattedText([("class:continuation", "  … ")])
 
     class _CmdCompleter(Completer):
         def get_completions(self, document, complete_event):
@@ -625,6 +842,8 @@ def make_prompt_session(history: list[str], submit_empty: bool = True):
                 )
 
     kb = KeyBindings()
+    # 双击 Esc（1 秒内）才清空输入，避免误碰单个 Esc 丢掉长问题
+    last_esc = {"at": 0.0}
 
     def menu_active() -> bool:
         try:
@@ -646,7 +865,7 @@ def make_prompt_session(history: list[str], submit_empty: bool = True):
     def _(event):
         # 多行编辑：回车提交。命令菜单：执行选中项；@ 文件补全：只接受路径。
         buf = event.current_buffer
-        selected = menu_selected(buf.text)
+        selected = selected_command(buf.text)
         if selected:
             buf.text = selected
             buf.cursor_position = len(selected)
@@ -674,14 +893,30 @@ def make_prompt_session(history: list[str], submit_empty: bool = True):
     @kb.add("escape")
     def _(event):
         buf = event.app.current_buffer
-        if buf.text:
-            # Esc：有内容 = 清空输入（与旧行为一致）
-            buf.text = ""
-            buf.cursor_position = 0
-        elif HELP_OPEN["on"]:
+        if buf.complete_state:
+            # 补全弹层打开时 Esc 先关弹层（prompt_toolkit 默认语义），
+            # 不能直接把整段输入清空。
+            buf.cancel_completion()
+            return
+        if HELP_OPEN["on"]:
             # Esc：空输入且面板开着 = 收起帮助面板
             HELP_OPEN["on"] = False
             event.app.invalidate()
+            return
+        if buf.text:
+            # 有内容：1 秒内连按两次 Esc 才清空（单次 Esc 不动输入）。
+            # prompt_toolkit 会把相邻的两个 ESC 拆成两次 escape 事件。
+            clear, last_esc["at"] = double_esc_clears(
+                last_esc["at"], time.monotonic()
+            )
+            if clear:
+                buf.text = ""
+                buf.cursor_position = 0
+
+    @kb.add("c-l")
+    def _(event):
+        # 帮助里宣传的清屏；显式绑定，不依赖 prompt_toolkit 默认行为
+        event.app.renderer.clear()
 
     @kb.add("c-d")
     def _(event):
@@ -716,7 +951,10 @@ def make_prompt_session(history: list[str], submit_empty: bool = True):
         completer=_CmdCompleter(),
         key_bindings=kb,
         enable_history_search=True,
+        auto_suggest=CmdAutoSuggest(),
+        prompt_continuation=_continuation,
         bottom_toolbar=_toolbar_text,
+        reserve_space_for_menu=4,
     )
 
 
@@ -726,12 +964,13 @@ def read_line(
     default: str = "",
     status: str = "",
     submit_empty: bool = True,
+    session=None,
 ) -> str:
     """prompt_toolkit 行编辑；Ctrl+C/Esc/D/R/O 抛对应异常（与旧语义兼容）。
 
     default：预填文本（/rewind 后把被回退的用户消息放回输入框）。
-    status：输入区状态行（模型/工具/会话/上下文），空串则只显示提示符；
-    与对话历史之间用全宽分隔线隔开（类 Claude Code 输入框分区）。
+    status：输入区状态（模型/工具/会话/上下文），显示在底栏，不再逐轮打印；
+    session：主循环持有的常驻 PromptSession（避免每轮重建导致闪烁）。
     """
     # 非 TTY（管道/IDE 终端/测试）走 legacy：prompt_toolkit 需要真实终端，
     # 管道输入下会挂起等待；ZHIWEN_INPUT=legacy 可强制旧实现（排查终端兼容）
@@ -739,34 +978,28 @@ def read_line(
         return _read_line_legacy(reader, history, default)
     if os.environ.get("ZHIWEN_INPUT") == "legacy":
         return _read_line_legacy(reader, history, default, status, submit_empty)
-    try:
-        session = make_prompt_session(history, submit_empty)
-    except Exception:
-        # prompt_toolkit 不可用（极老环境/非 Windows 控制台）时回退旧实现
-        _FALLBACK_NOTICE[0] = True
-        return _read_line_legacy(reader, history, default, status, submit_empty)
+    if session is None:
+        try:
+            session = make_prompt_session(history, submit_empty)
+        except Exception:
+            # prompt_toolkit 不可用（极老环境/非 Windows 控制台）时回退旧实现
+            _FALLBACK_NOTICE[0] = True
+            return _read_line_legacy(reader, history, default, status, submit_empty)
     from prompt_toolkit.formatted_text import FormattedText
     from prompt_toolkit.styles import Style
 
-    # prompt 消息是多行富文本：分隔线 + 状态行 + 提示符
-    # （prompt_toolkit 的 message 不能带 ANSI 转义串，颜色走样式类）
+    # prompt 只保留提示符；状态走底栏（STATUS），不再每轮往滚动区
+    # 打印整行横线 + 模型/会话信息。
     message = FormattedText([("class:prompt", "› ")])
-    if status:
-        cols = term_width()
-        message = FormattedText(
-            [
-                ("class:status", "─" * cols + "\n"),
-                ("class:status", " " + clip(status, max(10, cols - 2)) + "\n"),
-                ("class:prompt", "› "),
-            ]
-        )
+    STATUS["text"] = status
 
     # 命令菜单/底栏配色随主题走（浅色终端用浅底，避免深色块突兀）
-    if THEME == "light":
+    if theme_is_light():
         chrome = {
             "bottom-toolbar": "noreverse bg:#eeeeee fg:#666666",
             ".tbkey": "fg:ansiblue bold",
             ".tb": "fg:#444444",
+            ".tbstatus": "fg:#555555",
             ".menu": "fg:#444444",
             ".menu.current": "bg:#dbe7ff fg:#111111 bold",
             ".menu.hint": "fg:#777777",
@@ -780,6 +1013,7 @@ def read_line(
             "bottom-toolbar": "noreverse bg:#262626 fg:#9e9e9e",
             ".tbkey": "fg:ansicyan bold",
             ".tb": "fg:#c8c8c8",
+            ".tbstatus": "fg:#8a8a8a",
             ".menu": "fg:#c8c8c8",
             ".menu.current": "bg:#3a3a3a fg:#ffffff bold",
             ".menu.hint": "fg:#8a8a8a",
@@ -798,6 +1032,7 @@ def read_line(
                 {
                     "prompt": "ansigreen bold",
                     "status": "ansibrightblack",
+                    "continuation": "ansibrightblack",
                     **chrome,
                 }
             ),
@@ -814,10 +1049,16 @@ def read_line(
         raise QuitRequested()
     finally:
         reader.resume()
+        STATUS["text"] = ""
         HELP_OPEN["on"] = False  # 提交后收起帮助面板
     if text and (not history or history[-1] != text):
         history.append(text)
         del history[:-200]
+        try:
+            # 常驻 session：把新条目同步进它自己的 InMemoryHistory
+            session.history.append_string(text)
+        except Exception:
+            pass
     return text
 
 
@@ -850,16 +1091,16 @@ def _read_line_legacy(
             paint(
                 "输入：prompt_toolkit 不可用，已切换 legacy 模式（/ 菜单仍可用；"
                 "可设 ZHIWEN_INPUT=legacy 固定此模式）",
-                "dim",
+                "muted",
             )
         )
     if status:
         cols = term_width()
-        sys.stdout.write(paint("─" * cols, "dim") + "\n")
-        sys.stdout.write(paint(" " + clip(status, max(10, cols - 2)), "dim") + "\n")
+        sys.stdout.write(paint("─" * cols, "border") + "\n")
+        sys.stdout.write(paint(" " + clip(status, max(10, cols - 2)), "muted") + "\n")
     _INPUT_ROWS[0] = 1
     _CURSOR_ROW[0] = 0
-    sys.stdout.write(paint("› ", "green", bold=True))
+    sys.stdout.write(paint("› ", "success", bold=True))
     sys.stdout.flush()
     if buf:
         _render_input(buf, pos)
@@ -932,7 +1173,7 @@ def _read_line_legacy(
             elif key.name == "enter":
                 if not submit_empty and not buf.strip():
                     continue  # 主输入框：空内容回车不提交
-                selected = menu_selected(buf)
+                selected = selected_command(buf)
                 if selected:
                     buf = selected
                     pos = len(buf)

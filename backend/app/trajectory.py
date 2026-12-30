@@ -74,3 +74,11 @@ def load_trajectory_summary(db, conversation_id: int) -> str | None:
         return repo.get_meta(db, _meta_key(conversation_id))
     except Exception:
         return None
+
+
+def clear_trajectory_summary(db, conversation_id: int) -> None:
+    """清空该会话的轨迹摘要（时间线回滚后旧摘要与已回滚轨迹矛盾）。"""
+    try:
+        repo.set_meta(db, _meta_key(conversation_id), "")
+    except Exception as exc:
+        logger.warning("清理轨迹摘要失败：%s", exc)

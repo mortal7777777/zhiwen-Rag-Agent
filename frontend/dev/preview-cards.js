@@ -263,6 +263,17 @@ const sessionFixture = [
   { id: 351, title: '群体实相与共识现实', message_count: 8 },
   { id: 352, title: '前端重构：卡片组件拆分方案', message_count: 21 },
   { id: 353, title: '狂喜艺术的核心思想', message_count: 6 },
+  // 会话交接子会话（handoff_task）：应显示「交接自 #350」徽标（替换 fork 图标）
+  {
+    id: 354,
+    title: '写评测脚本（交接任务）',
+    message_count: 3,
+    parent_conversation_id: 350,
+    handoff_kind: 'task',
+    handoff_status: 'running',
+  },
+  // 普通 fork 分支：仍显示 fork 图标（tooltip「分支自…」）
+  { id: 355, title: '狂喜艺术（分支）', message_count: 2, forked_from_conversation_id: 353 },
 ]
 
 const App = {

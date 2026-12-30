@@ -14,8 +14,20 @@ from ...db import repository as repo
 from ...runtime_config import effective, effective_or
 from ...tracing import get_aux_usage_collector, reset_usage, usage_summary
 from ..nodes.finalize import _finalize_node
+from ..search_budget import apply_search_budget
 from ..state import AgentState, Deps, EventBus, runtime_of
-from .base import ServiceBaseMixin
+# 无人值守运行登记表定义在 base（RunMixin / ResumeMixin 共用）；这里 re-export
+# 保持既有导入路径（api/agent.py、交接工具与测试都从 service.run 取）。
+from .base import (  # noqa: F401
+    _AUTO_LOCK,
+    _AUTO_RUNNING,
+    ServiceBaseMixin,
+    clear_auto_running,
+    is_auto_running,
+    latest_checkpoint_state,
+    mark_auto_running,
+    merge_runtime_into,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -74,15 +86,7 @@ def resolve_kb_scope(settings, kb_scope: dict | None) -> tuple[list[str], str]:
 # 看门狗自动续跑的会话集合：这条续跑不经过 API 的 _ACTIVE_CONVS 注册表，
 # 但客户端轮询 /agent/pending 时需要知道"没有挂起但仍在跑"，否则会把
 # 自动续跑的间隙误判成已结束。api/agent.py 的 is_conversation_active 会合并它。
-_AUTO_RUNNING: set[int] = set()
-_AUTO_LOCK = threading.Lock()
-
-
-def is_auto_running(conversation_id: int | None) -> bool:
-    if conversation_id is None:
-        return False
-    with _AUTO_LOCK:
-        return conversation_id in _AUTO_RUNNING
+# （定义在 service/base.py，见上方 re-export。）
 
 
 class RunMixin(ServiceBaseMixin):
@@ -104,6 +108,7 @@ class RunMixin(ServiceBaseMixin):
         command_sandbox: str | None = None,
         kb_scope: dict | None = None,
         quote: dict | None = None,
+        permission_policy_snapshot: dict | None = None,
         *,
         event_sink,
     ) -> threading.Thread:
@@ -140,6 +145,7 @@ class RunMixin(ServiceBaseMixin):
                 command_sandbox=command_sandbox,
                 kb_scope=kb_scope,
                 quote=quote,
+                permission_policy_snapshot=permission_policy_snapshot,
                 emit=event_sink,
                 close_db=owned,
             )
@@ -170,6 +176,7 @@ class RunMixin(ServiceBaseMixin):
         command_sandbox: str | None = None,
         kb_scope: dict | None = None,
         quote: dict | None = None,
+        permission_policy_snapshot: dict | None = None,
     ):
         """CLI/测试入口：阻塞队列 + 生成器逐事件产出。"""
         queue: Queue = Queue()
@@ -190,6 +197,7 @@ class RunMixin(ServiceBaseMixin):
             command_sandbox=command_sandbox,
             kb_scope=kb_scope,
             quote=quote,
+            permission_policy_snapshot=permission_policy_snapshot,
             emit=queue.put,
         )
         while True:
@@ -217,6 +225,7 @@ class RunMixin(ServiceBaseMixin):
         command_sandbox: str | None = None,
         kb_scope: dict | None = None,
         quote: dict | None = None,
+        permission_policy_snapshot: dict | None = None,
         *,
         emit,
         close_db: bool = False,
@@ -227,10 +236,14 @@ class RunMixin(ServiceBaseMixin):
             : int(effective(settings, "vision_max_images") or 6)
         ]
 
-        # 工具开关解析：tool_mode 优先，兼容旧前端布尔开关
+        # 工具开关解析：tool_mode 优先，兼容旧前端布尔开关；知识库扩展关闭时强制关
         use_knowledge_base, use_web_search = self._resolve_tool_flags(
             tool_mode, use_web_search, use_knowledge_base
         )
+        from ...capabilities import capability_enabled
+
+        if not capability_enabled("knowledge_base", settings):
+            use_knowledge_base = False
         # 本轮知识库范围（单文档/整本书）：解析为相对路径，空 = 全库
         kb_scope_paths, kb_scope_label = resolve_kb_scope(settings, kb_scope)
 
@@ -264,8 +277,13 @@ class RunMixin(ServiceBaseMixin):
         bus = EventBus(sink=emit)
         # 请求级活对象走 Runtime context（不进检查点）；state 只留可序列化数据
         deps = Deps(service=self, bus=bus, db=db, stop_event=stop_event)
+        # 检索次数预算先按普通档初始化；prepare 判定 task_mode 后刷新为任务档
+        apply_search_budget(deps, False, settings)
         runtime: dict = {
             "conv_id": conversation_id,
+            # 本轮唯一标识（P1-12）：finalize 幂等守护标记与续跑去重用；
+            # 随检查点保存，continue 重跑 finalize 时读到同一个值
+            "turn_id": uuid.uuid4().hex[:16],
             "started": time.perf_counter(),
             "final_text": "",
             "status": "ok",
@@ -287,8 +305,14 @@ class RunMixin(ServiceBaseMixin):
             "template_id": template_id,
             "system_prompt": system_prompt,
             "tool_mode": tool_mode,
-            "plan_only": bool(plan_only),
             "project_dir": project_dir,
+            # 权限模型 v2：handoff 子会话继承父会话策略快照（普通 run 由 prepare 重建）
+            "permission_policy_snapshot": (
+                dict(permission_policy_snapshot)
+                if isinstance(permission_policy_snapshot, dict)
+                else None
+            ),
+            "permission_policy_snapshot_inherited": bool(permission_policy_snapshot),
             "kb_scope_paths": kb_scope_paths,
             "kb_scope_label": kb_scope_label,
             "quote": quote or {},
@@ -297,8 +321,14 @@ class RunMixin(ServiceBaseMixin):
             "pending_subtasks": [],
             "sources": [],
             "tool_trace": [],
-            "counter": [0],
+            # counter / source_index_map 不在这里重置：引用编号跨轮持续递增，
+            # 否则模型复用历史回答里的 [n] 会在新一轮撞到不同来源（2026-12-04
+            # 会话 461 实测 [22] 二轮=知识库原文、三轮=联网广告）。首轮由
+            # prepare 的 _source_index_state 补默认值，之后随检查点接续。
             "tool_calls_used": 0,
+            # 检索预算已用次数与派发追加额度（knowledge_base_search + web_search；prepare 复位）
+            "search_calls_used": 0,
+            "search_budget_extra": 0,
             "failure_count": 0,
             "forced_final": False,
             "last_call_warned": False,
@@ -327,9 +357,16 @@ class RunMixin(ServiceBaseMixin):
             "subagent_results": [],
             "sub_task": {},
             "persist_start": 0,
-            # D 块版本账本（prepare 每轮读取并回写；首轮为空）
-            "dblock_versions": {},
+            # D 块判重已改为无状态（按窗口内该键最后一条 system 行判定），
+            # 不再有需要跨轮随检查点保留的版本账本；state 模板里不得再出现
+            # dblock_versions 之类的账本键（历史 bug：每轮清空账本 → 所有
+            # D 块每轮重复注入，2026-12-18 实测 conv 484）。
         }
+        # 计划模式状态跨轮保留：仅显式请求 plan_only=True 时写入本键；
+        # False 不覆盖检查点里已由 enter_plan_mode 置为 True 的状态
+        # （否则下一轮普通追问会把只读状态静默清掉，模型却仍在按计划模式行事）。
+        if plan_only:
+            state["plan_only"] = True
         # 延迟统计：本段起点只在请求级 Deps 里，不进检查点
         deps.elapsed_ms = int(runtime.get("elapsed_ms") or 0)
         deps.started = time.perf_counter()
@@ -337,15 +374,16 @@ class RunMixin(ServiceBaseMixin):
         def worker():
             # 本轮所有 LLM 调用的 token 用量聚合（线程级 callback）
             reset_usage()
+            config = {
+                "recursion_limit": self._recursion_limit(),
+                "configurable": {
+                    "thread_id": f"conv:{conversation_id or uuid.uuid4().hex}"
+                },
+            }
             try:
                 result = self.graph.invoke(
                     state,
-                    config={
-                        "recursion_limit": self._recursion_limit(),
-                        "configurable": {
-                            "thread_id": f"conv:{conversation_id or uuid.uuid4().hex}"
-                        },
-                    },
+                    config=config,
                     context=deps,
                 )
                 if isinstance(result, dict) and result.get("__interrupt__"):
@@ -369,13 +407,16 @@ class RunMixin(ServiceBaseMixin):
                     bus.emit("token", msg)
                 bus.emit("error", {"message": str(exc)})
                 try:
-                    # 超限/异常兜底：保证有 done 事件与运行记录（图外直调，给 runtime 替身）
-                    _finalize_node(state, runtime_of(deps))
+                    # 超限/异常兜底：保证有 done 事件与运行记录（图外直调，给 runtime 替身）。
+                    # 必须用检查点里的最新状态：局部 state 仍是入口初值（messages 为空、
+                    # persist_start=0），拿它 finalize 会把异常前已完成的工具轮从历史抹掉。
+                    latest = latest_checkpoint_state(self.graph, config, state)
+                    merge_runtime_into(latest, runtime)
+                    _finalize_node(latest, runtime_of(deps))
                 except Exception as inner:
                     logger.warning("兜底收尾失败：%s", inner)
             finally:
-                # 先启动后台记忆提取，再发哨兵：消费端看到 None 即可收流
-                self._spawn_memory_postprocess(runtime, question)
+                # D10：旧长期记忆后台提取链路已停用（学习闭环 V2 在 finalize 内落账）
                 emit(None)
                 if close_db and db is not None:
                     try:
@@ -411,6 +452,7 @@ class RunMixin(ServiceBaseMixin):
                     return
                 bg_db = SessionLocal()
                 force_memory = self.context.has_memory_intent(question)
+                cue_memory = self.context.has_memory_cue(question)
                 auto_extract = (
                     len(final_text)
                     >= int(
@@ -418,42 +460,55 @@ class RunMixin(ServiceBaseMixin):
                         or 400
                     )
                 )
-                # 短问答跳过记忆提取，减少一轮无必要 LLM 调用；显式"记住"始终提取
-                if not (force_memory or auto_extract):
-                    return
-                self.rag.acquire_llm()
-                try:
-                    facts = self.context.extract_facts(
-                        question, final_text, force=force_memory
-                    )
-                finally:
-                    self.rag.release_llm()
-                if not facts:
-                    return
-                # 后台线程也要遵守 GPU 串行契约（BGE encode 不允许并发）
-                self.rag.acquire_gpu()
-                try:
-                    added = self.context.add_facts(
-                        bg_db, self.rag.embeddings, facts, conv_id
-                    )
-                finally:
-                    self.rag.release_gpu()
-                if not added:
-                    return
-                logger.info("新增 %d 条长期记忆", added)
-                try:
-                    result = self.context.maybe_consolidate(bg_db)
-                    if result and (result["merged"] or result["archived"]):
-                        logger.info("长期记忆自动整合：%s", result)
-                    # 记忆变化后同步导出文件型项目记忆（AGENTS.md）
+                changed = False
+                # 短问答且无个人信号跳过提取；弱信号只放宽长度门槛、不启用 force 提示词。
+                if force_memory or cue_memory or auto_extract:
                     try:
-                        from ...project_memory import export_project_memory
-
-                        export_project_memory(self.settings, bg_db)
+                        self.rag.acquire_llm()
+                        try:
+                            facts = self.context.extract_facts(
+                                question, final_text, force=force_memory
+                            )
+                        finally:
+                            self.rag.release_llm()
                     except Exception as exc:
-                        logger.warning("项目记忆导出失败：%s", exc)
+                        logger.warning("长期记忆提取失败：%s", exc)
+                        facts = []
+                    if facts:
+                        # 后台线程也要遵守 GPU 串行契约（BGE encode 不允许并发）
+                        self.rag.acquire_gpu()
+                        try:
+                            added = self.context.add_facts(
+                                bg_db, self.rag.embeddings, facts, conv_id
+                            )
+                        finally:
+                            self.rag.release_gpu()
+                        if added:
+                            logger.info("新增 %d 条长期记忆", added)
+                            changed = True
+                # 整合检查不依赖"本轮是否新增了事实"：提取持续零新增时若跳过这里，
+                # 自动整合永远不会触发（旧实现因 `if not added: return` 长期停摆）。
+                # maybe_consolidate 自带 24h 间隔 + 条数阈值，未到期时只有一次 meta 查询。
+                try:
+                    self.rag.acquire_llm()
+                    try:
+                        result = self.context.maybe_consolidate(bg_db)
+                    finally:
+                        self.rag.release_llm()
+                    if result is not None:
+                        if result.get("merged") or result.get("archived"):
+                            logger.info("长期记忆自动整合：%s", result)
+                        changed = True
                 except Exception as exc:
                     logger.warning("长期记忆自动整合失败：%s", exc)
+                if changed:
+                    # 记忆变化后同步文件投影：AGENTS.md + 只读 Markdown 快照
+                    try:
+                        from ...memory_export import sync_memory_files
+
+                        sync_memory_files(self.settings, bg_db)
+                    except Exception as exc:
+                        logger.warning("记忆文件导出失败：%s", exc)
             except Exception as exc:
                 logger.warning("长期记忆提取失败：%s", exc)
             finally:
@@ -482,6 +537,14 @@ class RunMixin(ServiceBaseMixin):
         thread-local，由 resume 端 seed 后与恢复段自然合并；后端重启则丢快照
         （少计一段，但不会产生负数/异常巨值）。
         """
+        # 交接子会话挂起（等它自己的审批）：父方 status/D 块按 waiting_approval 呈现
+        if conversation_id is not None:
+            try:
+                from ...handoffs import mark_handoff_status
+
+                mark_handoff_status(conversation_id, "waiting_approval")
+            except Exception as exc:
+                logger.warning("回写交接挂起状态失败：%s", exc)
         if deps is not None and conversation_id is not None:
             started = float(getattr(deps, "started", 0.0) or 0.0)
             segment = (

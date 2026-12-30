@@ -34,10 +34,12 @@ from .subagent import (
 )
 from ..utils import (
     _XML_TOOL_MARKERS,
+    _chain_fingerprints,
     _normalize_tool_markers,
     _parse_xml_tool_calls,
     _strip_xml_tool_tags,
 )
+from ..user_images import KB_VISION_PATHS_KEY
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from typing import TYPE_CHECKING
@@ -248,20 +250,73 @@ def _kb_image_paths_from_state(state_messages: list, limit: int) -> list[str]:
     return paths
 
 
-def _vision_message(data_urls: list[str]) -> HumanMessage:
-    content: list[dict] = [
-        {
-            "type": "text",
-            "text": (
-                "以下是本轮知识库检索命中的图片（题目图形/表格/选项）。"
-                "请结合这些图片与上面的检索文本作答，图片内容优先。"
-            ),
-        }
-    ]
+KB_VISION_TEXT = (
+    "以下是本轮知识库检索命中的图片（题目图形/表格/选项）。"
+    "请结合这些图片与上面的检索文本作答，图片内容优先。"
+)
+
+
+def _kb_vision_placeholder(
+    paths: list[str], text: str = KB_VISION_TEXT
+) -> HumanMessage:
+    """知识库检索图占位消息（只带图片路径，不把 base64 写进状态/检查点/库）。
+
+    由 tools 节点按固定位置追加进消息链、随 finalize 落库（system 行标记）；
+    模型调用前由 `_expand_kb_vision_messages` 在同一位置展开为图片内容，
+    保证轮内多次工具往返与跨轮重建都是纯追加、逐字节一致。
+    """
+    return HumanMessage(
+        content=text,
+        additional_kwargs={KB_VISION_PATHS_KEY: [str(p) for p in paths]},
+    )
+
+
+def _vision_message(
+    data_urls: list[str], text: str = KB_VISION_TEXT
+) -> HumanMessage:
+    content: list[dict] = [{"type": "text", "text": text}]
     content.extend(
         {"type": "image_url", "image_url": {"url": url}} for url in data_urls
     )
     return HumanMessage(content=content)
+
+
+def _expand_kb_vision_messages(messages: list, rag, settings) -> list:
+    """把链上的知识库视觉占位消息展开为多模态 HumanMessage（模型调用前）。"""
+    if not any(
+        isinstance(m, HumanMessage)
+        and (getattr(m, "additional_kwargs", None) or {}).get(
+            KB_VISION_PATHS_KEY
+        )
+        for m in messages
+    ):
+        return messages
+    limit = int(effective(settings, "kb_vision_max_images") or 3)
+    vision_ok = chat_model_supports_vision(settings)
+    out: list = []
+    for m in messages:
+        paths = (
+            (getattr(m, "additional_kwargs", None) or {}).get(
+                KB_VISION_PATHS_KEY
+            )
+            if isinstance(m, HumanMessage)
+            else None
+        )
+        if not isinstance(paths, list) or not paths:
+            out.append(m)
+            continue
+        urls = (
+            rag.load_image_data_urls([str(p) for p in paths], limit)
+            if vision_ok and rag is not None
+            else []
+        )
+        text = str(m.content or KB_VISION_TEXT)
+        if urls:
+            logger.info("主模型视觉：注入 %d 张知识库图片", len(urls))
+            out.append(_vision_message(urls, text))
+        else:
+            out.append(HumanMessage(content=text))
+    return out
 
 
 def _agent_node(state: AgentState, runtime) -> dict:
@@ -279,17 +334,6 @@ def _agent_node(state: AgentState, runtime) -> dict:
     messages = _compose_model_messages(
         state_messages, history_prefix, history_insert_at
     )
-    model_messages = messages
-    if chat_model_supports_vision(settings) and _VISUAL_QUESTION_RE.search(
-        str(state.get("question") or "")
-    ):
-        image_limit = int(effective(settings, "kb_vision_max_images") or 3)
-        image_paths = _kb_image_paths_from_state(state_messages, image_limit)
-        if image_paths:
-            image_urls = service.rag.load_image_data_urls(image_paths, image_limit)
-            if image_urls:
-                logger.info("主模型视觉：注入 %d 张知识库图片", len(image_urls))
-                model_messages = list(messages) + [_vision_message(image_urls)]
     tools = deps.tools
     stop_event = deps.stop_event
 
@@ -311,6 +355,14 @@ def _agent_node(state: AgentState, runtime) -> dict:
     ):
         state["last_call_warned"] = True
         messages.append(SystemMessage(content=LAST_CALL_WARNING))
+
+    # 知识库检索图占位消息按原位置展开（纯追加链：不再于每次迭代尾部临时追加）。
+    # 必须在最后一次 append 之后计算，否则提示消息不会进入本次请求。
+    model_messages = _expand_kb_vision_messages(messages, service.rag, settings)
+    # 记录本次实际发送链的完整指纹（含历史前缀、D 块、视觉展开内容与 thinking）：
+    # finalize 落库到 token_usage，下一轮 prepare 据此逐条核验跨轮纯追加前缀
+    rt["last_sent_chain_len"] = len(model_messages)
+    rt["last_sent_chain_hashes"] = _chain_fingerprints(model_messages)
 
     bus.emit("status", {"phase": "thinking", "text": "正在思考并生成回答…"})
 
@@ -660,15 +712,18 @@ def _agent_node(state: AgentState, runtime) -> dict:
         # 工具轮的过渡思考文本已随流增量推送：整轮撤回（不入历史）。
         # reason 让前端把这段文本归档为「过程说明」，而不是直接丢掉。
         bus.emit("stream_end", {"keep": False, "reason": "tool_round"})
-    if not is_tool_round and buf_parts:
+    # 正文草稿暂不落定：后面还有 xml/空正文重试与 plan_push/plan_submit 推回
+    # 判定；只有确认本轮是最终回答才 keep=True + 写 final_text + 发全文 token，
+    # 否则发 keep=False 撤回草稿（避免 final_text 拼接多段草稿、前端误把重试
+    # 中间的草稿当最终正文显示）。
+    draft_ready = not is_tool_round and bool(buf_parts)
+    draft_text = (
         # 逐片清理 XML 工具调用标记：sensenova 等模型偶尔把
         # <tool_calls> 写进正文，直接展示会泄漏
-        text = _strip_xml_tool_tags("".join(buf_parts))
-        rt["final_text"] += text
-        # 正文已增量推送：告知前端跳过下面这条全文 token，避免重复显示；
-        # 这条 token 仍保留给 CLI / run_json / 评测脚本消费（事件协议向后兼容）
-        bus.emit("stream_end", {"keep": True})
-        bus.emit("token", text)
+        _strip_xml_tool_tags("".join(buf_parts))
+        if draft_ready
+        else ""
+    )
 
     # ---- XML 标记存在但兜底解析失败：有界重试，避免"静默停止" ----
     # 模型把工具调用写成 XML 文本且格式无法解析时，不执行工具也不作答就
@@ -773,6 +828,22 @@ def _agent_node(state: AgentState, runtime) -> dict:
         )
         messages.append(SystemMessage(content=hint))
         plan_submit_force = True
+
+    # ---- 正文草稿落定/撤回（必须在所有重试/推回判定之后）----
+    if draft_ready:
+        if xml_force or empty_force or force_continue or plan_submit_force:
+            reason = (
+                "retry"
+                if (xml_force or empty_force)
+                else ("plan_push" if force_continue else "plan_submit")
+            )
+            bus.emit("stream_end", {"keep": False, "reason": reason})
+        else:
+            rt["final_text"] += draft_text
+            # 正文已增量推送：告知前端跳过下面这条全文 token，避免重复显示；
+            # 这条 token 仍保留给 CLI / run_json / 评测脚本消费（事件协议向后兼容）
+            bus.emit("stream_end", {"keep": True})
+            bus.emit("token", draft_text)
 
     return {
         # 落回 state 的消息必须剔除临时插入的历史前缀（它只用于本次模型调用）

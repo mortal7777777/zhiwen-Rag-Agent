@@ -287,78 +287,28 @@ def make_write_skill_tool(settings=None) -> BaseTool:
         name 小写连字符，description 一句话，content 为不含 frontmatter 的正文，category 默认 other。
         正文建议包含 When to Use / Prerequisites / Procedure / Pitfalls / Verification 章节。"""
         try:
-            import os
-            import re
-            from datetime import date
+            from ...skills.agent_skills import write_agent_skill
 
-            # 名称规范化：小写、连字符、只保留字母数字
-            clean_name = re.sub(r"[^a-z0-9-]", "-", name.lower().strip())
-            clean_name = re.sub(r"-+", "-", clean_name).strip("-")
-            if not clean_name or len(clean_name) < 2:
-                return {
-                    "summary": "技能名称无效（至少 2 个字母数字字符）",
-                    "error": "invalid name",
-                }
-            clean_cat = re.sub(
-                r"[^a-z0-9-]", "-", (category or "other").lower().strip()
-            ).strip("-") or "other"
-
-            # 自创技能落点：data/agent_skills（与 Hermes 个人层隔离，按需共享）
-            from ...skills import AGENT_SKILLS_DIR
-
-            skills_root = str(AGENT_SKILLS_DIR)
-            skill_dir = os.path.join(skills_root, clean_cat, clean_name)
-            skill_md_path = os.path.join(skill_dir, "SKILL.md")
-
-            # 检查是否已存在（覆盖前告知）
-            existed = os.path.exists(skill_md_path)
-
-            # 组装 frontmatter + body
-            desc_clean = description.strip().replace('"', "'")[:200]
-            frontmatter = (
-                "---\n"
-                f"name: {clean_name}\n"
-                f'description: "{desc_clean}"\n'
-                "origin: agent\n"
-                f"created_at: {date.today().isoformat()}\n"
-                "---\n\n"
+            info = write_agent_skill(
+                settings,
+                name=name,
+                description=description,
+                content=content,
+                category=category or "other",
+                enable=False,
             )
-            full_content = frontmatter + content.strip() + "\n"
-
-            os.makedirs(skill_dir, exist_ok=True)
-            with open(skill_md_path, "w", encoding="utf-8") as f:
-                f.write(full_content)
-
-            # force 刷新 scan_skills 缓存，使新技能在下一次 skill_view 时可见
-            try:
-                from ...skills import scan_skills
-
-                scan_skills(force=True)
-            except Exception:
-                pass  # 缓存刷新失败不影响写入成功
-
-            if settings is None or bool(
-                effective_or(settings, "skills_usage_tracking", True)
-            ):
-                try:
-                    from ...skills import record_patch
-
-                    record_patch(clean_name)
-                except Exception:
-                    pass
-
             return {
                 "summary": (
-                    f"技能 {clean_name} 已{'覆盖' if existed else '创建'}"
-                    f"（自创技能库 {clean_cat}/{clean_name}/SKILL.md，"
-                    f"{len(full_content)} 字符，当前为待启用状态）。"
+                    f"技能 {info['name']} 已{'覆盖' if info['overwritten'] else '创建'}"
+                    f"（自创技能库 {info['category']}/{info['name']}/SKILL.md，"
+                    f"当前为待启用状态）。"
                     "在 设置 → 技能 → 自创 里可启用（启用后 skill_view 才能查到）；"
                     "如需给 Hermes 使用，可在同一处点「共享」。"
                 ),
-                "name": clean_name,
-                "path": skill_md_path,
-                "category": clean_cat,
-                "overwritten": existed,
+                "name": info["name"],
+                "path": info["path"],
+                "category": info["category"],
+                "overwritten": info["overwritten"],
             }
         except Exception as exc:
             return {"summary": f"技能创建失败：{exc}", "error": str(exc)}

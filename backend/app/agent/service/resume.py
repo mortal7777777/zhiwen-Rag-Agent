@@ -11,10 +11,16 @@ from queue import Queue
 from langgraph.types import Command
 from sqlalchemy.orm import Session
 from ...tracing import reset_usage, seed_usage
+from ..search_budget import apply_search_budget
 from ..state import Deps, EventBus, runtime_of
 from ..nodes.finalize import _finalize_node
 from ..tool_contracts import contracts_snapshot
-from .base import ServiceBaseMixin
+from .base import (
+    ServiceBaseMixin,
+    is_auto_running,
+    latest_checkpoint_state,
+    merge_runtime_into,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -26,7 +32,9 @@ class ResumeMixin(ServiceBaseMixin):
 
         - pending：有 interrupt 等用户决定（审批/计划确认），走 /agent/resume；
         - interrupted：有未完成任务但没有挂起（进程被杀/异常退出留下的半成品），
-          走 /agent/continue（invoke(None) 续跑）。
+          走 /agent/continue（invoke(None) 续跑）。无人值守后台 run（交接子会话、
+          看门狗续跑）执行中也会留下未完成节点，但那是"正在跑"不是"中断"——
+          用 is_auto_running 排除，否则打开交接子会话会误报「上一轮被中断」。
         判据用 `tasks[].interrupts`，不要用 `get_state().next`——实测多 interrupt
         场景下恢复一段后 next 会是空元组，但任务仍挂起。
         """
@@ -36,6 +44,7 @@ class ResumeMixin(ServiceBaseMixin):
             "ops": [],
             "plan": None,
             "questions": [],
+            "mcp_trust": [],
             "_payload": None,
         }
         if conversation_id is None or self.checkpoint_saver is None:
@@ -60,8 +69,9 @@ class ResumeMixin(ServiceBaseMixin):
             result["ops"] = pending_payload.get("ops") or []
             result["plan"] = pending_payload.get("plan") or None
             result["questions"] = pending_payload.get("questions") or []
+            result["mcp_trust"] = pending_payload.get("mcp_trust") or []
             result["_payload"] = pending_payload
-        elif has_tasks:
+        elif has_tasks and not is_auto_running(conversation_id):
             result["interrupted"] = True
         return result
 
@@ -99,6 +109,7 @@ class ResumeMixin(ServiceBaseMixin):
         db: Session | None = None,
         stop_event: threading.Event | None = None,
         answers: dict | None = None,
+        mcp_trust: dict | None = None,
     ):
         """恢复挂起的运行：Command(resume=...) 续跑同一 thread，事件协议同 _run。
 
@@ -106,6 +117,7 @@ class ResumeMixin(ServiceBaseMixin):
         续跑，收尾语义与旧阻塞式的"停止"路径一致。
         plan：计划确认决定（{approved, steps?, reason?}），随同一次 resume 提交。
         answers：ask_user_question 的回答（{call_id: {"items": [...]}}）。
+        mcp_trust：首次 MCP 信任配置卡决定（{server_id: bool}）。
         """
         if stop_event is None:
             stop_event = threading.Event()
@@ -119,6 +131,7 @@ class ResumeMixin(ServiceBaseMixin):
                     "decisions": decisions or {},
                     "plan": plan,
                     "answers": answers or {},
+                    "mcp_trust": mcp_trust or {},
                 }
             ),
             db=db,
@@ -151,11 +164,19 @@ class ResumeMixin(ServiceBaseMixin):
         """进程重启后重建历史前缀（与 prepare 首次组合同一口径）。"""
         conv_id = (values or {}).get("conversation_id")
         if db is None or conv_id is None:
+            logger.info(
+                "续跑重建历史前缀跳过：缺少 db 或 conversation_id（conv=%s）", conv_id
+            )
             return []
         try:
             from ..nodes.prepare import load_history_messages
 
             history, _summary, _rows = load_history_messages(self, db, conv_id)
+            logger.info(
+                "续跑重建历史前缀：conv=%s 条数=%d（来源=DB 窗口）",
+                conv_id,
+                len(history),
+            )
             return history
         except Exception as exc:
             logger.warning("重建历史前缀失败（续跑可能缺历史）：%s", exc)
@@ -171,6 +192,7 @@ class ResumeMixin(ServiceBaseMixin):
         db: Session | None = None,
         stop_event: threading.Event | None = None,
         answers: dict | None = None,
+        mcp_trust: dict | None = None,
         *,
         event_sink,
     ) -> threading.Thread:
@@ -187,6 +209,7 @@ class ResumeMixin(ServiceBaseMixin):
                     "decisions": decisions or {},
                     "plan": plan,
                     "answers": answers or {},
+                    "mcp_trust": mcp_trust or {},
                 }
             ),
             db=db,
@@ -265,31 +288,53 @@ class ResumeMixin(ServiceBaseMixin):
         except Exception:
             values = {}
         rt = values.get("runtime") or {}
+        # 检索预算：计数与派发追加额度从检查点快照接上（挂起/进程重启后
+        # 续跑不归零），上限按检查点里的 task_mode 选普通档/任务档。
+        deps.search_calls = int(values.get("search_calls_used") or 0)
+        deps.search_budget_extra = int(values.get("search_budget_extra") or 0)
+        apply_search_budget(deps, bool(values.get("task_mode")), self.settings)
         # 历史前缀不进检查点：优先复用挂起时留在内存的副本（逐字节一致，
         # 缓存前缀不失效）；进程重启导致缓存丢失时从 DB 重建。
         # 旧格式检查点没有 history_insert_at，其 messages 自带完整历史，跳过。
         if values.get("history_insert_at") is not None:
             cached_prefix = self._pending_prefix.pop(conversation_id, None)
-            deps.prefix_messages = (
-                cached_prefix
-                if cached_prefix is not None
-                else self._rebuild_history_prefix(values, db)
-            )
+            if cached_prefix is not None:
+                deps.prefix_messages = cached_prefix
+                deps.prefix_diagnostics = {
+                    "source": "memory_cache",
+                    "messages": len(cached_prefix),
+                }
+            else:
+                deps.prefix_messages = self._rebuild_history_prefix(values, db)
+                deps.prefix_diagnostics = {
+                    "source": "db_rebuild",
+                    "messages": len(deps.prefix_messages),
+                }
+                logger.warning(
+                    "续跑历史前缀内存缓存缺失（进程重启/已清理），已从 DB 重建："
+                    "conv=%s 条数=%d；若与原挂起前缀不一致将从历史起点断一次缓存",
+                    conversation_id,
+                    len(deps.prefix_messages),
+                )
         # 恢复段重新计时；把挂起前累计的纯执行耗时接上（不含人工审批等待）。
         deps.elapsed_ms = self._suspended_elapsed.pop(
             conversation_id, int((rt or {}).get("elapsed_ms") or 0)
         )
         deps.started = time.perf_counter()
+        from ...capabilities import capability_enabled
+
         try:
             deps.tools = self.build_tool_list(
                 db,
                 use_web_search=bool(values.get("use_web_search")),
-                use_knowledge_base=bool(values.get("use_knowledge_base")),
+                use_knowledge_base=bool(values.get("use_knowledge_base"))
+                and capability_enabled("knowledge_base", self.settings),
                 conv_id=conversation_id,
                 project_dir=values.get("project_dir"),
                 command_sandbox=(rt or {}).get("command_sandbox"),
                 kb_scope_paths=values.get("kb_scope_paths") or None,
                 counter=values.get("counter"),
+                source_seen=values.get("source_index_map"),
             )
         except Exception as exc:
             logger.warning("续跑时重建工具列表失败：%s", exc)
@@ -305,6 +350,14 @@ class ResumeMixin(ServiceBaseMixin):
             reset_usage()
             if seed:
                 seed_usage(seed[0], seed[1])
+            # 交接子会话被恢复/续跑：状态回到 running（非交接会话为空操作）
+            if conversation_id is not None:
+                try:
+                    from ...handoffs import mark_handoff_status
+
+                    mark_handoff_status(conversation_id, "running")
+                except Exception as exc:
+                    logger.warning("回写交接运行状态失败：%s", exc)
             completed_rt: dict | None = None
             question_text = str(values.get("question") or "")
             try:
@@ -323,12 +376,15 @@ class ResumeMixin(ServiceBaseMixin):
                     rt["error"] = str(exc)
                 bus.emit("error", {"message": str(exc)})
                 try:
-                    _finalize_node(values, runtime_of(deps))
+                    # 兜底收尾必须用检查点里的最新状态：values 是 invoke 前读的
+                    # 挂起前快照，恢复段完成的工具轮/消息都在新检查点里
+                    latest = latest_checkpoint_state(self.graph, config, values)
+                    merge_runtime_into(latest, rt if isinstance(rt, dict) else {})
+                    _finalize_node(latest, runtime_of(deps))
                 except Exception as inner:
                     logger.warning("兜底收尾失败：%s", inner)
             finally:
-                if isinstance(completed_rt, dict):
-                    self._spawn_memory_postprocess(completed_rt, question_text)
+                # D10：旧长期记忆后台提取链路已停用（学习闭环 V2 在 finalize 内落账）
                 emit(None)
                 if db_owned is not None:
                     try:

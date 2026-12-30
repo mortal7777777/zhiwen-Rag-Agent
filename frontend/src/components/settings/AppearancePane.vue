@@ -2,16 +2,18 @@
   <div class="settings-pane">
     <div class="pane-head">
       <div class="pane-title">外观</div>
-      <div class="pane-sub">主题与内容布局</div>
+      <div class="pane-sub">主题、界面风格、字体与内容布局</div>
     </div>
 
     <div class="settings-section">
       <div class="settings-label">主题</div>
       <div class="theme-options">
-        <div
+        <button
           v-for="opt in themeOptions"
           :key="opt.value"
+          type="button"
           :class="['theme-card', { active: theme === opt.value }]"
+          :aria-pressed="theme === opt.value ? 'true' : 'false'"
           @click="theme = opt.value"
         >
           <div class="theme-preview" :class="opt.value">
@@ -28,17 +30,19 @@
               <CircleCheckFilled />
             </el-icon>
           </div>
-        </div>
+        </button>
       </div>
     </div>
 
     <div class="settings-section">
       <div class="settings-label">界面风格</div>
       <div class="theme-options">
-        <div
+        <button
           v-for="opt in styleOptions"
           :key="opt.value"
+          type="button"
           :class="['theme-card', { active: styleMode === opt.value }]"
+          :aria-pressed="styleMode === opt.value ? 'true' : 'false'"
           @click="styleMode = opt.value"
         >
           <div class="style-swatch" :class="opt.value">
@@ -54,7 +58,7 @@
               <CircleCheckFilled />
             </el-icon>
           </div>
-        </div>
+        </button>
       </div>
       <div class="settings-tip">
         风格与深浅主题独立生效：改变配色与排版气质，立即应用并记住选择。
@@ -64,10 +68,12 @@
     <div class="settings-section">
       <div class="settings-label">布局</div>
       <div class="layout-options">
-        <div
+        <button
           v-for="opt in layoutOptions"
           :key="opt.value"
+          type="button"
           :class="['theme-card', 'layout-card', { active: layoutMode === opt.value }]"
+          :aria-pressed="layoutMode === opt.value ? 'true' : 'false'"
           @click="layoutMode = opt.value"
         >
           <div class="lay-wire" :class="'lay-' + opt.value">
@@ -88,7 +94,7 @@
               <CircleCheckFilled />
             </el-icon>
           </div>
-        </div>
+        </button>
       </div>
       <div class="merged-row">
         <div class="merged-text">
@@ -105,7 +111,7 @@
           <span class="merged-title">按工作区分类会话</span>
           <span class="merged-desc">
             会话按工作目录分组：置顶会话单独置顶，其余按工作区分组、组内再按时间分桶。
-            工作区同时是文件与命令工具的工作根；关闭则回到纯时间分组。
+            工作区同时是文件与命令工具的工作根（设置页的「全局工作区根目录」优先）。关闭则回到纯时间分组。
           </span>
         </div>
         <el-switch v-model="groupSessionsByWorkspace" />
@@ -116,10 +122,12 @@
 
       <div class="settings-label" style="margin-top: 22px">主页样式</div>
       <div class="layout-options home-options">
-        <div
+        <button
           v-for="opt in homeOptions"
           :key="opt.value"
+          type="button"
           :class="['theme-card', 'home-card', { active: homeStyle === opt.value }]"
+          :aria-pressed="homeStyle === opt.value ? 'true' : 'false'"
           @click="homeStyle = opt.value"
         >
           <div class="home-wire" :class="'hw-' + opt.value">
@@ -135,7 +143,7 @@
               <CircleCheckFilled />
             </el-icon>
           </div>
-        </div>
+        </button>
       </div>
       <div class="settings-tip">
         只影响空对话时的欢迎页：品牌块、问候语、推荐问法与快捷入口。四种样式都按聊天列宽自适应，
@@ -146,17 +154,19 @@
     <div class="settings-section">
       <div class="settings-label">字体</div>
       <div class="font-options">
-        <div
+        <button
           v-for="opt in fontOptions"
           :key="opt.value"
+          type="button"
           :class="['theme-card', 'font-card', { active: fontMode === opt.value }]"
+          :aria-pressed="fontMode === opt.value ? 'true' : 'false'"
           @click="fontMode = opt.value"
         >
           <span class="font-sample" :style="opt.stack ? { fontFamily: opt.stack } : null">
             Aa 知识库
           </span>
           <span class="font-name">{{ opt.label }}</span>
-        </div>
+        </button>
       </div>
       <div class="settings-tip">
         「跟随风格」时每种界面风格自带默认字体：书斋/炭火 → 宋体，森野 → 楷体，
@@ -176,13 +186,14 @@
         <div class="width-preview-track">
           <div
             class="width-preview-bar"
-            :style="{ width: contentWidth === '100%' ? '100%' : contentWidth }"
+            :style="{ width: widthPreview }"
           ></div>
         </div>
         <span class="width-value">当前：{{ widthLabel }}</span>
       </div>
       <div class="settings-tip">
-        按窗口比例控制聊天区宽度，各档位始终有明显区别，点击立即生效。
+        按像素上限控制对话区最大宽度：正文与输入框同宽并居中，输入框自适应铺满，
+        窄窗口或打开分栏时自动收缩（最小可缩到一行文字宽度）。
       </div>
     </div>
   </div>
@@ -218,10 +229,10 @@ const themeOptions = [
   { value: 'system', label: '跟随系统' },
 ]
 const widthOptions = [
-  { label: '窄', value: '55%' },
-  { label: '标准', value: '70%' },
-  { label: '宽', value: '85%' },
-  { label: '全宽', value: '100%' },
+  { label: '窄', value: '560px', preview: '52%' },
+  { label: '标准', value: '720px', preview: '68%' },
+  { label: '宽', value: '960px', preview: '86%' },
+  { label: '全宽', value: '100%', preview: '100%' },
 ]
 // 布局：图标体系与导航形态都不同，不是同一套骨架换皮
 const homeOptions = [
@@ -265,5 +276,9 @@ const styleOptions = [
 
 const widthLabel = computed(
   () => widthOptions.find((o) => o.value === contentWidth.value)?.label || contentWidth.value,
+)
+// 预览条按档位给定比例（像素值直接塞进 flex 轨道会溢出）
+const widthPreview = computed(
+  () => widthOptions.find((o) => o.value === contentWidth.value)?.preview || '100%',
 )
 </script>

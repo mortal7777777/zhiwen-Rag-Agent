@@ -399,6 +399,8 @@ def make_todo_tool(db: Session | None, conversation_id: int | None):
         description=(
             "维护当前会话的任务清单（TodoWrite 式，计划硬约束）：list 查看、"
             "add 新增、complete 标记完成、remove 删除、set 整体修订（tasks 传完整数组）。"
+            "complete 可传 task_id / 任务文本 / 数字序号（1-based），支持唯一模糊匹配；"
+            "set 是整体替换（同名项保留 id 与完成状态）。"
             "长任务每完成一步就 complete 对应任务；计划未完成前不要输出最终回答；"
             "某步确实无需执行时 remove 并说明原因，不要假装完成。"
         ),

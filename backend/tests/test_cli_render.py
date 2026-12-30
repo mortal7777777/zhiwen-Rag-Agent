@@ -41,7 +41,7 @@ def test_permission_enter_approves():
         "approve": True,
         "reason": "",
         "remember_session": False,
-        "remember_forever": False,
+        "remember_workspace": False,
     }
 
 
@@ -71,6 +71,61 @@ def test_permission_invalid_key_is_ignored():
         _Reader([Key("char", "9"), Key("esc")]), _op()
     )
     assert decision["approve"] is False
+
+
+def test_permission_remember_keys_match_web_options():
+    # 与 Web 审批卡统一（权限模型 v2）：3=本会话记住，4=本工作区记住（无全局永久）
+    session = ask_permission_decision(_Reader([Key("char", "3")]), _op())
+    assert session["approve"] is True
+    assert session["remember_session"] is True
+    assert session["remember_workspace"] is False
+    workspace = ask_permission_decision(_Reader([Key("char", "4")]), _op())
+    assert workspace["approve"] is True
+    assert workspace["remember_workspace"] is True
+    assert workspace["remember_session"] is False
+
+
+def test_banner_is_compact(monkeypatch, capsys):
+    monkeypatch.setattr(render, "term_width", lambda: 120)
+    render.print_banner(
+        "deepseek-chat", "auto", True, version="0.2.0", sandbox="off"
+    )
+    lines = [
+        line
+        for line in strip_ansi(capsys.readouterr().out).splitlines()
+        if line.strip()
+    ]
+    assert len(lines) == 5
+    assert "ZhiWen" in lines[0]
+    assert "模型" in lines[2] and "deepseek-chat" in lines[2]
+    assert "/help" in lines[-1] and "Esc" in lines[-1]
+
+
+def test_permission_d_returns_details_marker():
+    decision = ask_permission_decision(_Reader([Key("char", "d")]), _op())
+    assert decision == {"__details__": True}
+
+
+def test_plan_e_returns_edit_marker():
+    decision = ask_plan_decision(
+        _Reader([Key("char", "e")]), {"summary": "计划", "steps": ["a"]}
+    )
+    assert decision == {"__edit__": True}
+
+
+def test_plan_confirm_grants_bundle_by_default_and_b_opts_out():
+    plan = {
+        "summary": "计划",
+        "steps": ["写文件"],
+        "bundle_preview": ["工作区内文件写入 / 编辑 / 删除", "命令：pytest"],
+    }
+    d = ask_plan_decision(_Reader([Key("enter")]), plan)
+    assert d["approved"] is True and d.get("bundle") is True
+    d2 = ask_plan_decision(_Reader([Key("char", "b")]), plan)
+    assert d2["approved"] is True and "bundle" not in d2
+    # 无权限包预览时行为不变（不出现 bundle 字段）
+    d3 = ask_plan_decision(_Reader([Key("enter")]), {"summary": "计划", "steps": ["a"]})
+    assert d3["approved"] is True and "bundle" not in d3
 
 
 def test_permission_diff_unified_has_line_numbers(monkeypatch):
@@ -232,3 +287,19 @@ def test_todo_mark_uses_check_and_circle():
     assert todo_mark(True) == "✔"
     assert todo_mark(False) == "○"
     assert todo_mark(None) == "○"
+
+
+def test_source_score_bar_uses_relevance_color(monkeypatch):
+    """高相关度是好事：用 success，不能沿用占用率的危险红。"""
+    from cli import render, term
+
+    monkeypatch.setattr(term, "USE_COLOR", True)
+    monkeypatch.setattr(term, "THEME", "dark")
+    monkeypatch.setattr(term, "TRUECOLOR", False)
+    monkeypatch.setattr(render, "term_width", lambda: 80)
+    lines = render.source_lines(
+        [{"type": "kb", "relative_path": "a.md", "page": 1, "score": 0.92}]
+    )
+    joined = "\n".join(lines)
+    assert "38;5;114" in joined  # success
+    assert "38;5;203" not in joined  # danger

@@ -247,13 +247,19 @@ def retrieval_fingerprint() -> str:
     退化为只含参数的指纹（仍能挡住参数变更）。"""
     from app.config import get_settings
     from app.rag.retriever import RETRIEVAL_VERSION
-    from app.runtime_config import effective
+    from app.runtime_config import (
+        active_embedding_entry,
+        effective,
+        embedding_entry_alias,
+        embedding_model_identity,
+    )
 
     s = get_settings()
+    alias = embedding_entry_alias(s, active_embedding_entry(s))
     physical = ""
     try:
         r = httpx.get(
-            f"{s.opensearch_url.rstrip('/')}/_alias/{s.opensearch_index}",
+            f"{s.opensearch_url.rstrip('/')}/_alias/{alias}",
             timeout=5,
             trust_env=False,
         )
@@ -269,7 +275,7 @@ def retrieval_fingerprint() -> str:
         s.max_parents,
         int(bool(s.query_expansion_enabled)),
         int(bool(s.parent_child_enabled)),
-        str(effective(s, "embedding_provider") or "local"),
+        embedding_model_identity(s),
         str(effective(s, "reranker_provider") or "local"),
         physical,
     ]

@@ -5,15 +5,16 @@ POST /agent/resume 续跑），本模块不再持有待审批请求，只剩两�
 - 判定与展示：is_sensitive_tool / describe_tool_call / display_args / build_diff_lines；
 - 会话级"不再询问"命令白名单（进程内单例，随会话生命周期）。
 
-策略（tool_permission_mode）：
-- ask        （默认）：敏感操作必须人工确认（对应 Claude Code 默认行为）；
-- acceptedits       ：工作区内的文件写/改/删自动批准（高危文件路径仍确认），
-                       命令、技能、知识库写入照常确认（对应 Claude Code acceptEdits）；
-- allow             ：自动批准所有敏感操作（对应 Claude Code --dangerously-skip-permissions）。
+权限模型 v2（Phase 1）：判定入口统一在 `app/permission/engine.py`（PermissionEngine），
+本模块保留旧常量/函数名（审批卡展示、CLI 与测试兼容）。模式取值：
+- manual   ：敏感操作逐项确认（旧 ask 映射）；
+- auto     ：默认；已信任工作区读写/删除、严格只读命令与已记住规则自动执行（旧 acceptedits 映射）；
+- readonly ：硬只读（C2）——只允许只读/检索/流程类，写/命令/数据写入直接拒绝；
+- bypass   ：跳过普通敏感操作确认（旧 allow 映射）；host 下首次切换需强警告（C4），
+             高危命令（T3）与控制面/密钥路径仍不可绕过。
 
-命令白名单是"自动放行前缀"：命中白名单的命令无需确认直接执行，
-未命中的命令在 ask 模式下仍需人工确认——白名单不是唯一通行证，确认才是兜底。
-Docker 沙箱内命令可在设置页选择免确认（sandbox_auto_allow），高危命令除外。
+审批卡「记住」为作用域规则（本会话 / 本工作区，默认 30 天），不再提供全局永久允许；
+旧命令白名单 `command_allowlist` 兼容读取并可按规则模型迁移。
 """
 
 from __future__ import annotations
@@ -48,12 +49,45 @@ COMMAND_TOOLS = {"bash", "command_tool", "bash_background"}
 # 旧版 file_tool 中需要确认的操作（兼容保留）
 SENSITIVE_FILE_OPS = {"write", "append", "edit", "delete", "move", "mkdir"}
 
+# readonly 模式自动放行的只读/检索类工具（其余工具——写文件/命令/联网/
+# 子代理/MCP/技能写入等——一律仍需人工确认；白名单与「记住」不生效）
+READONLY_SAFE_TOOLS = {
+    "knowledge_base_search",
+    "kb_catalog",
+    "read_file",
+    "list_dir",
+    "grep_search",
+    "skill_view",
+    "memory_read",
+    "todo_update",
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "ask_user_question",
+}
+
+
+def is_readonly_safe_tool(name: str, args: dict | None = None) -> bool:
+    """readonly 权限档下是否可自动批准（只读/检索/流程控制类工具）。"""
+    if name in READONLY_SAFE_TOOLS:
+        return True
+    if name == "file_tool":
+        op = str((args or {}).get("operation") or "").strip().lower()
+        # 只有明确的只读操作放行；未知/空操作按敏感处理
+        return op in {"read", "list", "search", "stat", "info"}
+    return False
+
 
 def _preview(text: Any, limit: int = 200) -> str:
     s = str(text or "").replace("\r\n", "\n")
     if len(s) <= limit:
         return s
     return s[:limit] + f"…（共 {len(s)} 字符）"
+
+
+def _clip(text: Any, limit: int = 40) -> str:
+    """单行摘要：折叠空白并按需截断（状态条/进度提示用，不能换行）。"""
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
 def build_diff_lines(old: str, new: str, max_lines: int = 80) -> list[dict]:
@@ -79,6 +113,9 @@ def build_diff_lines(old: str, new: str, max_lines: int = 80) -> list[dict]:
 def is_sensitive_tool(name: str, args: dict | None = None) -> bool:
     """判断该工具调用是否属于敏感操作（需要人工确认）。"""
     if name in SENSITIVE_TOOLS:
+        return True
+    # C6：MCP 工具默认全部 ask（只读白名单由 mcp_trust 决定，交互/写类永远 ask）
+    if str(name or "").startswith("mcp_"):
         return True
     # 用户自写工具（user_tools 目录）：按模块声明的 SENSITIVE 标记判断；
     # 未声明标记的工具在加载器里已默认按敏感处理
@@ -163,7 +200,7 @@ _BASH_HINTS = {
 
 
 def describe_tool_call(name: str, args: dict | None = None) -> str:
-    """生成一句话操作描述，用于审批卡片与状态栏。"""
+    """生成一句话操作描述，用于审批卡片、状态栏与子代理进度提示。"""
     args = args or {}
     path = str(args.get("path") or "")
     if name in ("bash", "command_tool", "bash_background"):
@@ -185,7 +222,116 @@ def describe_tool_call(name: str, args: dict | None = None) -> str:
     if name == "file_tool":
         op = str(args.get("operation") or "")
         return f"{op} {path}"
+    # ---- 只读/查询类：状态条要说清"正在查什么"，而不是工具名 + 参数原文 ----
+    if name.startswith("mcp_"):
+        # MCP 工具名本身可读（前端映射为 "MCP · xxx"），参数原文只会刷屏
+        return ""
+    query = str(args.get("query") or "")
+    if name == "knowledge_base_search":
+        return f"检索知识库「{_clip(query, 40)}」" if query else "检索知识库"
+    if name == "web_search":
+        return f"联网搜索「{_clip(query, 40)}」" if query else "联网搜索"
+    if name == "kb_catalog":
+        keyword = str(args.get("keyword") or "")
+        return f"浏览知识库目录「{_clip(keyword, 30)}」" if keyword else "浏览知识库目录"
+    if name == "read_file":
+        return f"读取文件 {path}"
+    if name == "list_dir":
+        return f"列出目录 {path or '.'}"
+    if name == "grep_search":
+        pattern = str(args.get("pattern") or "")
+        scope = f"（{path}）" if path else ""
+        return f"搜索内容「{_clip(pattern, 30)}」{scope}"
+    if name == "skill_view":
+        skill = str(args.get("name") or "")
+        section = str(args.get("section") or "")
+        return f"查看技能 {skill}" + (f" · {_clip(section, 20)}" if section else "")
+    if name == "memory_read":
+        return f"读取长期记忆「{_clip(query, 30)}」" if query else "读取长期记忆"
+    if name == "subagent":
+        label = _clip(args.get("task"), 50)
+        return f"子任务：{label}" if label else "子任务"
+    if name == "dispatch_subtasks":
+        return f"派发子任务：{_clip(args.get('task'), 50)}"
+    if name == "ask_user_question":
+        questions = args.get("questions")
+        count = len(questions) if isinstance(questions, list) else 0
+        return f"向你提问（{count} 题）" if count else "向你提问"
+    if name == "todo_update":
+        op = str(args.get("operation") or "list").strip().lower()
+        base = {
+            "list": "查看任务清单",
+            "add": "新增任务",
+            "complete": "勾选任务",
+            "remove": "删除任务",
+            "delete": "删除任务",
+            "set": "修订任务清单",
+        }.get(op, "更新任务清单")
+        text = _clip(args.get("text"), 30)
+        return f"{base}：{text}" if text and op in ("add", "complete") else base
+    if name == "enter_plan_mode":
+        return "进入计划模式（只读探索）"
+    if name == "exit_plan_mode":
+        steps = args.get("steps")
+        return (
+            f"提交执行计划（{len(steps)} 步）"
+            if isinstance(steps, list) and steps
+            else "提交执行计划"
+        )
+    if name == "handoff_task":
+        action = str(args.get("action") or "").strip().lower()
+        base = {
+            "start": "发起会话交接",
+            "status": "查看交接状态",
+            "collect": "收取交接结果",
+        }.get(action, "会话交接")
+        title = _clip(args.get("title"), 30)
+        return f"{base}：{title}" if title else base
+    if name == "image_to_text":
+        return "识别图片内容"
     return f"{name}({str(args)[:80]})"
+
+
+def permission_summary(settings) -> dict:
+    """当前权限模式/执行环境/规则概况（输入区 chip tooltip 与 /permissions 展示用）。"""
+    from .command_risk import builtin_readonly_command_count
+    from .permission.capabilities import execution_env, normalize_permission_mode
+    from .permission.rules import legacy_allowlist_rules, list_rules
+    from .runtime_config import effective_or
+
+    raw_mode = effective_or(settings, "tool_permission_mode", "manual")
+    mode = normalize_permission_mode(raw_mode)
+    allowlist = str(effective_or(settings, "command_allowlist", "") or "")
+    prefixes = [p.strip() for p in allowlist.split(",") if p.strip()]
+    sandbox_auto_allow = bool(effective_or(settings, "sandbox_auto_allow", False))
+    sandbox_mode = str(effective_or(settings, "command_sandbox", "subprocess") or "")
+    env = execution_env(settings)
+    try:
+        workspace = getattr(settings, "tool_workspace", "") or ""
+        rules = list_rules(settings, workspace=workspace or None)
+        rules_count = len(rules)
+    except Exception:  # noqa: BLE001 - 展示数据失败不影响设置读取
+        rules_count = 0
+    try:
+        legacy_rules = legacy_allowlist_rules(settings)
+    except Exception:  # noqa: BLE001
+        legacy_rules = []
+    return {
+        "mode": mode,
+        "execution_env": env,
+        "allowlist_count": len(prefixes),
+        "builtin_readonly_commands": builtin_readonly_command_count(),
+        "readonly_safe_tools": len(READONLY_SAFE_TOOLS),
+        "sensitive_tools": len(SENSITIVE_TOOLS),
+        "file_edit_tools": len(FILE_EDIT_TOOLS),
+        "rules_count": rules_count,
+        "legacy_allowlist_rules": len(legacy_rules),
+        "sandbox_auto_allow": bool(
+            sandbox_auto_allow and sandbox_mode == "docker"
+        ),
+        # C4：host + bypass 需要前端强警告（等价本机用户权限）
+        "bypass_host_warning": bool(mode == "bypass" and env == "host"),
+    }
 
 
 @dataclass

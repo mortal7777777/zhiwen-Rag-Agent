@@ -220,3 +220,49 @@ def test_save_cache_stores_timestamp_and_items(monkeypatch):
     payload = json.loads(captured["value"])
     assert payload["items"] == items
     assert datetime.now() - datetime.fromisoformat(payload["generated_at"]) < timedelta(minutes=1)
+
+
+# ---------------- 核心模式：关闭知识库不生成 kb 建议 ----------------
+
+def test_build_items_without_kb_skips_knowledge_suggestion(monkeypatch):
+    monkeypatch.setattr(
+        sug, "_kb_question", lambda *a: (_ for _ in ()).throw(AssertionError("不应调用"))
+    )
+    monkeypatch.setattr(sug, "_news_question", lambda agent: "今天热点？")
+    monkeypatch.setattr(sug, "_recent_question", lambda db, agent: "继续任务？")
+
+    items = sug._build_items(None, None, None, include_kb=False)
+
+    assert [i["type"] for i in items] == ["news", "recent"]
+    assert all(i["type"] != "kb" for i in items)
+
+
+def test_suggestions_uses_separate_cache_when_kb_disabled(monkeypatch):
+    monkeypatch.setattr(sug, "capability_enabled", lambda *a, **k: False)
+    captured = {}
+
+    def fake_load(db, key=sug.CACHE_KEY):
+        captured["load_key"] = key
+        return None
+
+    def fake_save(db, items, key=sug.CACHE_KEY):
+        captured["save_key"] = key
+        captured["items"] = items
+
+    monkeypatch.setattr(sug, "_load_cache", fake_load)
+    monkeypatch.setattr(sug, "_save_cache", fake_save)
+    monkeypatch.setattr(
+        sug,
+        "_build_items",
+        lambda db, agent, service, include_kb=True: (
+            captured.update(include_kb=include_kb)
+            or [{"type": "news", "text": "热点"}]
+        ),
+    )
+
+    out = sug.suggestions(db=None, agent=None, service=SimpleNamespace(settings=None))
+
+    assert captured["load_key"] == sug.CACHE_KEY + "_core"
+    assert captured["save_key"] == sug.CACHE_KEY + "_core"
+    assert captured["include_kb"] is False
+    assert out == [{"type": "news", "text": "热点"}]

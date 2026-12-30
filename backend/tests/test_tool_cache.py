@@ -18,7 +18,15 @@ _NON_CACHEABLE = {
 
 def test_cacheable_tools_classification():
     # 纯查询类应全部在缓存集合内
-    for name in ("knowledge_base_search", "web_search", "list_dir", "read_file", "grep_search", "skill_view"):
+    for name in (
+        "knowledge_base_search",
+        "kb_catalog",
+        "web_search",
+        "list_dir",
+        "read_file",
+        "grep_search",
+        "skill_view",
+    ):
         assert name in _CACHEABLE_TOOLS, f"{name} 应可缓存"
     # 副作用类绝不在缓存集合内
     for name in _NON_CACHEABLE:

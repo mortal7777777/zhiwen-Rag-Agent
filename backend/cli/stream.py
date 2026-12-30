@@ -26,10 +26,11 @@ from .http import (
     http_error_detail,
     save_session,
 )
-from .input import KeyReader
+from .input import KeyReader, PENDING_DRAFT, read_line
 from .pager import page_text
 from .pending import collect_suspended_decisions
 from .render import (
+    ask_mcp_trust_decision,
     ask_permission_decision,
     ask_plan_decision,
     ask_question_answer,
@@ -38,18 +39,63 @@ from .render import (
 from .term import (
     Screen,
     clip,
+    glyph,
     notify,
     paint,
+    progress_bar,
+    progress_color,
     safe_text,
     set_title,
     strwidth,
     term_width,
+    verbose_on,
     visible_rows,
 )
 
 
 # 本会话的工具完整输出（供 Ctrl+O / /output 展开查看）：最新在前访问
 TOOL_OUTPUTS: collections.deque = collections.deque(maxlen=30)
+
+
+def _edit_plan_steps(reader, plan, screen=None):
+    """逐条编辑计划步骤；返回新步骤列表，None=取消编辑。"""
+    steps = [str(s) for s in (plan.get("steps") or [])]
+    if screen is not None:
+        screen.newline()
+    print(
+        paint(
+            "编辑计划：直接回车保留，输入 - 删除该步；Ctrl+C 取消编辑",
+            "muted",
+        )
+    )
+    out: list[str] = []
+    for i, step in enumerate(steps, 1):
+        print(paint(f"  {i}. {safe_text(step)}", "muted"))
+        try:
+            new = read_line(reader, [], default=step).strip()
+        except Exception:
+            return None
+        if new == "-":
+            continue
+        out.append(new or step)
+    return out or steps
+
+
+def _show_op_details(reader, op, screen=None):
+    """审批卡 d：分页查看完整参数/风险信息。"""
+    if screen is not None:
+        screen.newline()
+    lines: list[str] = []
+    if op.get("summary"):
+        lines.append(f"摘要：{safe_text(str(op['summary']))}")
+    if op.get("risk_reason"):
+        lines.append(f"风险：{safe_text(str(op['risk_reason']))}")
+    args = op.get("arguments")
+    if not isinstance(args, dict):
+        args = op
+    lines.append(json.dumps(args, ensure_ascii=False, indent=2))
+    title = f"{glyph('tool')} {safe_text(str(op.get('name') or '操作'))} 详情"
+    page_text("\n".join(lines), title, reader)
 
 
 def record_tool_output(name: str, summary: str, detail: str) -> None:
@@ -59,15 +105,15 @@ def record_tool_output(name: str, summary: str, detail: str) -> None:
 def show_tool_output(n: int = 1, reader: KeyReader | None = None) -> None:
     """分页展开最近第 n 次（默认 1）工具调用的完整输出（Ctrl+O / /output）。"""
     if not TOOL_OUTPUTS:
-        print(paint("本会话还没有工具输出。", "yellow"))
+        print(paint("本会话还没有工具输出。", "warn"))
         return
     if not 1 <= n <= len(TOOL_OUTPUTS):
-        print(paint(f"只有 {len(TOOL_OUTPUTS)} 条工具输出，序号需在 1~{len(TOOL_OUTPUTS)} 之间。", "yellow"))
+        print(paint(f"只有 {len(TOOL_OUTPUTS)} 条工具输出，序号需在 1~{len(TOOL_OUTPUTS)} 之间。", "warn"))
         return
     item = list(TOOL_OUTPUTS)[-n]
     idx = len(TOOL_OUTPUTS) - n + 1
     title = (
-        f"⏺ {item['name']}（第 {idx}/{len(TOOL_OUTPUTS)} 条）"
+        f"{glyph('tool')} {item['name']}（第 {idx}/{len(TOOL_OUTPUTS)} 条）"
         f"  {item['summary'] or ''}"
     )
     page_text(item["detail"], title, reader)
@@ -103,6 +149,16 @@ def _activity_copy(phase: str, detail: str, elapsed: int) -> str:
     if phase == "reasoning" and detail:
         return f"{label} {detail}"
     return label
+
+
+def _thinking_snippet(text: str, limit: int = 48) -> str:
+    """思考链尾部 → 状态行里的一行摘要（取最近一行，去掉 markdown 标记）。"""
+    lines = [ln.strip(" \t#>-•·") for ln in str(text or "").splitlines()]
+    line = next((ln for ln in reversed(lines) if ln), "")
+    if not line:
+        return ""
+    line = " ".join(line.split())
+    return line if len(line) <= limit else "…" + line[-limit:]
 
 
 class GenerationInterrupted(Exception):
@@ -148,6 +204,7 @@ def stream_question(
     continue_run=True：不发问题，改为续跑该会话被中断的一轮（/agent/continue）。
     attachment_ids/images：@ 文件与图片附件，仅随本轮请求携带。
     """
+    PENDING_DRAFT.clear()  # 新一轮开始：上一轮暂存已被主循环取走
     if continue_run and conversation_id:
         first_url = f"{base_url}/api/agent/continue/{conversation_id}"
         body = None
@@ -243,8 +300,10 @@ def stream_question(
     last_partial = time.time()
     reasoning_parts: list[str] = []
     reasoning_chars = 0
+    reasoning_tail = ""
     stream_completed = False
     stale_ends = 0  # 409 恢复时旧 reader 还会补一个 __end__，消费掉避免误报断流
+    todos_sig: tuple | None = None
 
     def _next_item():
         with lines_cond:
@@ -269,7 +328,7 @@ def stream_question(
             screen.newline()
             if text:
                 screen.write(
-                    paint("（审批超时自动取消后，后端已继续完成本轮）", "dim")
+                    paint("（审批超时自动取消后，后端已继续完成本轮）", "muted")
                 )
                 screen.write_stream(md.feed(safe_text(text)))
                 tail = md.flush()
@@ -280,47 +339,68 @@ def stream_question(
                 screen.write(
                     paint(
                         "审批已超时，后端已自动继续执行并结束；可 /resume 查看。",
-                        "yellow",
+                        "warn",
                     )
                 )
         elif outcome.get("interrupted"):
-            screen.write(paint("运行已中断；可输入 /continue 续跑。", "yellow"))
+            screen.write(paint("运行已中断；可输入 /continue 续跑。", "warn"))
         else:
             screen.write(
                 paint(
                     "等待后端状态超时；请稍后用 /resume 查看结果。",
-                    "yellow",
+                    "warn",
                 )
             )
         return False
+
+    def _edit_plan_cb(reader_, plan_):
+        return _edit_plan_steps(reader_, plan_, screen)
+
+    def _details_cb(reader_, op_):
+        _show_op_details(reader_, op_, screen)
 
     try:
         while True:
             for key in reader.drain():
                 if key.name in ("ctrl-c", "esc", "ctrl-d"):
                     raise GenerationInterrupted()
-                reader.unget(key)  # 打字先行：留给下一轮输入
+                # 生成中的键入先暂存，结束后预填到下一次输入（type-ahead）
+                PENDING_DRAFT.feed(key)
             item = _next_item()
             now = time.time()
             if item is None:
                 if now - last_partial > 0.15 and md.has_partial():
                     screen.write_stream(md.partial())
                     last_partial = now
-                elif busy_text or active_tools:
-                    if active_tools:
-                        label = " · ".join(
-                            f"{name} {fmt_dur(now - start)}"
-                            for _tid, (name, start) in active_tools.items()
+                else:
+                    preview = md.preview()
+                    draft_n = PENDING_DRAFT.count()
+                    if busy_text or active_tools or preview or draft_n:
+                        if active_tools:
+                            label = " · ".join(
+                                f"{name} {fmt_dur(now - start)}"
+                                for _tid, (name, start) in active_tools.items()
+                            )
+                        elif busy_text:
+                            label = _activity_copy(
+                                busy_phase, busy_detail, int(now - t0)
+                            )
+                        else:
+                            label = "生成中…"
+                        if draft_n:
+                            label += f" · 已暂存 {draft_n} 字"
+                        status = (
+                            f"{SPINNER[frame % 4]} {label} · "
+                            f"{fmt_dur(now - t0)} · Esc 打断"
                         )
-                    else:
-                        label = _activity_copy(
-                            busy_phase, busy_detail, int(now - t0)
+                        line = paint(
+                            clip(status, max(10, term_width() - 2)), "warn"
                         )
-                    status = (
-                        f"{SPINNER[frame % 4]} {label} · {fmt_dur(now - t0)} · Esc 打断"
-                    )
-                    screen.busy_line(paint(clip(status, term_width() - 2), "yellow"))
-                    frame += 1
+                        room = term_width() - strwidth(status) - 4
+                        if preview and room > 8:
+                            line += paint("  " + clip(preview, room), "muted")
+                        screen.busy_line(line)
+                        frame += 1
                 continue
             if isinstance(item, tuple):
                 if item[0] == "__end__" and stale_ends:
@@ -338,7 +418,7 @@ def stream_question(
                                 paint(
                                     "发现未处理的审批，先处理它"
                                     "（处理完请重新输入刚才的问题，↑ 可找回）：",
-                                    "yellow",
+                                    "warn",
                                 )
                             )
                             outcome = collect_suspended_decisions(
@@ -349,6 +429,7 @@ def stream_question(
                                     "ops": pending.get("ops") or [],
                                     "plan": pending.get("plan"),
                                     "questions": pending.get("questions") or [],
+                                    "mcp_trust": pending.get("mcp_trust") or [],
                                     "created_at": pending.get("created_at"),
                                 },
                                 reader,
@@ -356,6 +437,9 @@ def stream_question(
                                 ask_permission_decision,
                                 ask_plan_decision,
                                 ask_question_answer,
+                                edit_plan=_edit_plan_cb,
+                                details_op=_details_cb,
+                                ask_mcp_trust=ask_mcp_trust_decision,
                             )
                             if outcome.get("resume_body"):
                                 stale_ends += 1
@@ -363,26 +447,28 @@ def stream_question(
                                 continue
                             break
                     screen.newline()
-                    screen.write(paint(f"✖ 流式连接出错：{message}", "red"))
+                    screen.write(
+                        paint(f"{glyph('error')} 流式连接出错：{message}", "danger")
+                    )
                     if "上一轮执行被中断" in message:
                         screen.write(
                             paint(
                                 "   TUI 操作：输入 /continue 续跑该轮，或 /abandon 丢弃后重新提问。",
-                                "yellow",
+                                "warn",
                             )
                         )
                     elif "待确认的操作" in message:
                         screen.write(
                             paint(
                                 "   重新加载审批卡失败；请稍后重试，或用 /abandon 丢弃该轮。",
-                                "yellow",
+                                "warn",
                             )
                         )
                     elif "正在进行" in message:
                         screen.write(
                             paint(
                                 "   后端仍在执行，稍等几秒再发送；也可用 /status 查看状态。",
-                                "yellow",
+                                "warn",
                             )
                         )
                     break
@@ -400,6 +486,9 @@ def stream_question(
                         ask_permission_decision,
                         ask_plan_decision,
                         ask_question_answer,
+                        edit_plan=_edit_plan_cb,
+                        details_op=_details_cb,
+                        ask_mcp_trust=ask_mcp_trust_decision,
                     )
                     suspended = None
                     if _finish_suspended(outcome):
@@ -409,8 +498,8 @@ def stream_question(
                     screen.newline()
                     screen.write(
                         paint(
-                            "⚠ 流式连接已断开，未收到完成事件；可 /resume 查看会话结果。",
-                            "yellow",
+                            f"{glyph('warn')} 流式连接已断开，未收到完成事件；可 /resume 查看会话结果。",
+                            "warn",
                         )
                     )
                 break
@@ -432,60 +521,97 @@ def stream_question(
                 busy_phase = safe_text(data.get("phase") or "thinking")
                 busy_detail = busy_text
             elif name == "plan":
-                screen.write(paint("📋 执行计划", "cyan", bold=True))
+                screen.write(
+                    paint(f"{glyph('plan')} 执行计划", "accent", bold=True)
+                )
                 for i, step in enumerate(data.get("steps") or [], 1):
-                    screen.write(paint(f"   {i}. {safe_text(step)}", "cyan"))
+                    screen.write(paint(f"   {i}. {safe_text(step)}", "accent"))
             elif name == "plan_progress":
                 done = int(data.get("done") or 0)
                 total = int(data.get("total") or 0)
                 if total > 0:
                     width = max(10, term_width() - 24)
-                    filled = int(width * done / total)
-                    bar = "█" * filled + "░" * (width - filled)
-                    screen.write(paint(f"   {bar} {done}/{total}", "dim"))
+                    bar = progress_bar(done, total, width)
+                    line = (
+                        paint("   ", "")
+                        + paint(bar, progress_color(done, total))
+                        + paint(f" {done}/{total}", "muted")
+                    )
+                    if data.get("current"):
+                        line += paint(
+                            clip(f" · {safe_text(data['current'])}", term_width() - 12),
+                            "muted",
+                        )
+                    # 原地刷新，避免每个进度事件都往滚动区塞一条进度条
+                    screen.busy_line(clip(line, term_width() - 2))
                     busy_phase = "plan"
                     busy_detail = f"第 {done}/{total} 步"
                     if data.get("current"):
                         busy_detail += f" · {safe_text(data['current'])}"
             elif name == "todos":
-                screen.write(paint("任务清单", "cyan", bold=True))
-                for t in data.get("todos") or []:
-                    mark = todo_mark(t.get("done"))
-                    color = "green" if t.get("done") else "dim"
-                    text = clip(safe_text(t.get("text", "")), max(10, term_width() - 6))
-                    screen.write(paint(f"   {mark} {text}", color))
+                todos = data.get("todos") or []
+                sig = tuple(
+                    (bool(t.get("done")), str(t.get("text") or ""))
+                    for t in todos
+                )
+                if sig != todos_sig:
+                    todos_sig = sig
+                    if todos:
+                        screen.write(paint("任务清单", "accent", bold=True))
+                        for t in todos:
+                            mark = todo_mark(t.get("done"))
+                            color = "success" if t.get("done") else "muted"
+                            text = clip(
+                                safe_text(t.get("text", "")),
+                                max(10, term_width() - 6),
+                            )
+                            screen.write(paint(f"   {mark} {text}", color))
             elif name == "reasoning_delta":
-                # 思考链增量：不把原文刷进对话区，只用 spinner 显示字数，
+                # 思考链增量：不把原文刷进对话区，状态行显示最新一句摘要，
                 # 完成后可从 /output 展开查看（避免长思考淹没正文）。
                 chunk = safe_text(data if isinstance(data, str) else str(data))
                 if chunk:
                     reasoning_parts.append(chunk)
                     reasoning_chars += len(chunk)
+                    reasoning_tail = (reasoning_tail + chunk)[-400:]
+                    snippet = _thinking_snippet(reasoning_tail)
                     busy_text = f"思考中… {reasoning_chars} 字"
                     busy_phase = "reasoning"
-                    busy_detail = f"{reasoning_chars} 字"
+                    busy_detail = f"{reasoning_chars} 字" + (
+                        f" · {snippet}" if snippet else ""
+                    )
             elif name == "vision":
                 descs = data.get("descriptions") or []
                 model = safe_text(str(data.get("model") or data.get("provider") or ""))
                 screen.write(
-                    paint("👁 识图完成" + (f" · {model}" if model else ""), "dim")
+                    paint(
+                        f"{glyph('vision')} 识图完成" + (f" · {model}" if model else ""),
+                        "muted",
+                    )
                 )
                 if descs:
                     screen.write(
-                        paint("   " + clip(safe_text(str(descs[0])), term_width() - 4), "dim")
+                        paint(
+                            "   " + clip(safe_text(str(descs[0])), term_width() - 4),
+                            "muted",
+                        )
                     )
             elif name == "tool_start":
                 busy_text = None
                 tid = data.get("id") or data.get("name")
                 name_text = safe_text(data.get("name", "tool"))
-                active_tools[str(tid)] = (name_text, time.time())
+                # 运行中状态行用一句话提示（检索什么/读哪个文件），比工具名更可读
+                active_tools[str(tid)] = (
+                    safe_text(data.get("hint") or name_text),
+                    time.time(),
+                )
                 max_w = max(20, term_width() - 2)
-                head = clip(f"⏺ {name_text}", max_w)
+                head = clip(f"{glyph('tool')} {name_text}", max_w)
                 args_text = render_tool_args(data.get("arguments"))
-                line = paint(head, "cyan", bold=True)
+                line = paint(head, "accent", bold=True)
                 room = max_w - strwidth(head)
                 if args_text and room > 4:
-                    line += paint(clip(f"({args_text})", room), "dim")
+                    line += paint(clip(f"({args_text})", room), "muted")
                 screen.write(line)
             elif name == "tool_result":
                 tid = str(data.get("id") or "")
@@ -500,24 +626,31 @@ def stream_question(
                     safe_text(data.get("summary") or ""),
                     max(10, term_width() - 6 - strwidth(suffix)),
                 )
-                color = "red" if data.get("error") else "green"
+                color = "danger" if data.get("error") else "success"
                 # 完整输出留档：Ctrl+O / /output n 可展开查看
                 record_tool_output(
                     safe_text(data.get("name", "tool")),
                     safe_text(data.get("summary") or ""),
                     safe_text(data.get("detail") or ""),
                 )
-                screen.write(paint(f"⎿ {summary}{suffix}", color))
+                screen.write(
+                    paint(f"{glyph('result')} ", "border")
+                    + paint(f"{summary}{suffix}", color)
+                )
                 if not active_tools:
                     busy_text = None
             elif name == "permission_resolved":
                 if data.get("approved"):
-                    screen.write(paint("   ▶ 已批准", "green"))
+                    screen.write(
+                        paint(f"   {glyph('arrow')} 已批准", "success")
+                    )
                 else:
                     reason = clip(
                         safe_text(data.get("reason", "")), max(10, term_width() - 12)
                     )
-                    screen.write(paint(f"   ▶ 已拒绝：{reason}", "red"))
+                    screen.write(
+                        paint(f"   {glyph('arrow')} 已拒绝：{reason}", "danger")
+                    )
             elif name == "run_suspended":
                 # 图在敏感操作处挂起：本流即将结束，决定收集在流尾统一做
                 suspended = data
@@ -562,7 +695,7 @@ def stream_question(
                     if erased and data.get("reason") == "tool_round":
                         note_line = _process_note_line(round_text)
                         if note_line:
-                            screen.write(paint(note_line, "dim"))
+                            screen.write(paint(note_line, "muted"))
                     md.reset()
                     round_printed = ""
                     round_text = ""
@@ -576,14 +709,19 @@ def stream_question(
                     screen.write_stream(md.feed(token))
                     last_partial = time.time()
             elif name == "title":
-                screen.write(paint(f"[标题：{safe_text(data.get('title', ''))}]", "dim"))
-            elif name == "hook":
-                screen.write(
-                    paint(
-                        f"🪝 {safe_text(data.get('event', 'hook'))} {safe_text(data.get('name', ''))}",
-                        "dim",
+                if verbose_on():
+                    screen.write(
+                        paint(f"[标题：{safe_text(data.get('title', ''))}]", "muted")
                     )
-                )
+            elif name == "hook":
+                if verbose_on():
+                    screen.write(
+                        paint(
+                            f"{glyph('hook')} {safe_text(data.get('event', 'hook'))} "
+                            f"{safe_text(data.get('name', ''))}",
+                            "muted",
+                        )
+                    )
             elif name == "done":
                 stream_completed = True
                 rest = md.flush()
@@ -593,29 +731,79 @@ def stream_question(
                     record_tool_output(
                         "思考过程", f"{reasoning_chars} 字", "".join(reasoning_parts)
                     )
-                    screen.write(
-                        paint(f"💭 已思考 {reasoning_chars} 字（/output 查看）", "dim")
-                    )
+                    if verbose_on():
+                        screen.write(
+                            paint(
+                                f"{glyph('think')} 已思考 {reasoning_chars} 字"
+                                "（/output 查看）",
+                                "muted",
+                            )
+                        )
                 for line in source_lines(data.get("sources") or []):
                     screen.write(line)
-                run_meta = fetch_run_metrics(base_url, conv_id)
-                usage = run_meta.get("token_usage") or fetch_usage(base_url, conv_id)
-                # 回答完成后刷新上下文占用（输入区状态行的 meter 数据源）
-                stats = fetch_context_stats(base_url, conv_id)
+                # 先给即时页脚：不让用量/上下文查询拖住"本轮结束"的反馈
                 elapsed = fmt_dur(time.time() - t0)
-                bits = [f"会话 {conv_id}", tool_mode, f"耗时 {elapsed}"]
-                tok = fmt_tokens(usage)
-                if tok:
-                    bits.append(tok)
-                rate = run_meta.get("cache_hit_rate")
-                if rate is not None:
-                    bits.append(f"缓存 {rate * 100:.0f}%")
-                cost = run_meta.get("estimated_cost_yuan")
-                if isinstance(cost, (int, float)):
-                    bits.append(f"{cost:.4f} 元")
-                if stats:
-                    bits.append(f"上下文 {context_pct(stats)}%")
-                screen.write(paint("─ " + " · ".join(bits) + " ─", "dim"))
+                screen.write(
+                    paint("─", "border")
+                    + paint(
+                        f" 会话 {conv_id} · {tool_mode} · 耗时 {elapsed} ",
+                        "muted",
+                    )
+                    + paint("─", "border")
+                )
+                try:
+                    t_metrics = time.time()
+                    run_meta = fetch_run_metrics(base_url, conv_id, timeout=2)
+                    usage = run_meta.get("token_usage") or (
+                        fetch_usage(base_url, conv_id, timeout=2)
+                        if time.time() - t_metrics < 1.0
+                        else {}
+                    )
+                    # 回答完成后刷新上下文占用（底栏 meter 的数据源）；
+                    # 前两步已慢时跳过，优先把输入权还给用户
+                    stats = (
+                        fetch_context_stats(base_url, conv_id, timeout=2)
+                        if time.time() - t_metrics < 1.0
+                        else None
+                    )
+                    parts = []
+                    tok = fmt_tokens(usage)
+                    if tok:
+                        parts.append(paint(tok, "accent"))
+                    rate = run_meta.get("cache_hit_rate")
+                    if rate is not None:
+                        parts.append(
+                            paint(
+                                f"缓存 {rate * 100:.0f}%",
+                                "success" if rate >= 0.5 else "warn",
+                            )
+                        )
+                    cost = run_meta.get("estimated_cost_yuan")
+                    if isinstance(cost, (int, float)):
+                        parts.append(paint(f"{cost:.4f} 元", "warn"))
+                    if stats:
+                        pct = context_pct(stats)
+                        parts.append(
+                            paint(
+                                f"上下文 {pct}%",
+                                progress_color(pct, 100),
+                            )
+                        )
+                    if parts:
+                        screen.write(
+                            paint("  ", "")
+                            + paint(" · ", "border").join(parts)
+                        )
+                except Exception:
+                    pass
+                if PENDING_DRAFT.count():
+                    screen.write(
+                        paint(
+                            f"{glyph('draft')} 已暂存 {PENDING_DRAFT.count()} 字"
+                            "到输入框（可直接编辑发送）",
+                            "muted",
+                        )
+                    )
                 # 长任务完成提醒（>10s）：系统通知 + 响铃，切走窗口也能知道
                 if time.time() - t0 > 10:
                     notify("知问", "回答已完成")
@@ -628,7 +816,9 @@ def stream_question(
                     if "connection" in message.lower() or "10013" in message
                     else ""
                 )
-                screen.write(paint(f"✖ {message}{hint}", "red"))
+                screen.write(
+                    paint(f"{glyph('error')} {message}{hint}", "danger")
+                )
     except (GenerationInterrupted, KeyboardInterrupt):
         interrupted = True
     finally:
@@ -655,6 +845,22 @@ def stream_question(
                 round_printed = ""
                 round_text = ""
             screen.newline()
-            screen.write(paint("⏹ 已打断生成" + ("（后端已停止）" if cancelled else "（已断开连接）"), "yellow"))
-            screen.write(paint("   按 ↑ 可找回刚才的问题，回车继续对话。", "dim"))
+            screen.write(
+                paint(
+                    f"{glyph('stop')} 已打断生成"
+                    + ("（后端已停止）" if cancelled else "（已断开连接）"),
+                    "warn",
+                )
+            )
+            screen.write(
+                paint("   按 ↑ 可找回刚才的问题，回车继续对话。", "muted")
+            )
+            if PENDING_DRAFT.count():
+                screen.write(
+                    paint(
+                        f"{glyph('draft')} 已暂存 {PENDING_DRAFT.count()} 字"
+                        "到输入框（可直接编辑发送）",
+                        "muted",
+                    )
+                )
     return conv_id  # type: ignore[return-value]

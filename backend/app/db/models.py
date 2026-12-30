@@ -10,6 +10,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -46,9 +47,25 @@ class Conversation(Base):
     # 不建外键：源会话删除后仍保留溯源 id（前端按 id 查不到时显示"来源已删除"）。
     forked_from_conversation_id = Column(BigInteger, nullable=True)
     forked_from_message_id = Column(BigInteger, nullable=True)
+    # 会话交接（2026-11-26）：父会话 + 任务链 + 回传。与 fork 共用 parent 字段，
+    # 用 handoff_kind 区分；同样不建外键（父删子留，UI 显示来源已删除）。
+    parent_conversation_id = Column(BigInteger, nullable=True)
+    handoff_kind = Column(String(16), nullable=True)  # task | fork
+    handoff_status = Column(String(16), nullable=True)  # queued/running/waiting_approval/...
+    handoff_brief = Column(Text, nullable=True)
+    handoff_recap = Column(Text, nullable=True)
+    # 仅用于展示/遥测，不参与层级限制（用户确认不设深度上限）
+    handoff_depth = Column(Integer, nullable=False, default=0, server_default="0")
+    handoff_call_id = Column(String(64), nullable=True)
+    handoff_run_id = Column(BigInteger, nullable=True)
+    handoff_completed_at = Column(DateTime, nullable=True)
+    handoff_collected_at = Column(DateTime, nullable=True)
     # 会话置顶（P3·2026-11-19）：置顶组排列表最前，组内仍按更新时间；
     # server_default 兼容迁移给存量行补 False
     pinned = Column(Boolean, nullable=False, default=False, server_default=false())
+    # 会话归档（2026-12-18）：软隐藏、不删除，可恢复；归档列表单独查询
+    archived = Column(Boolean, nullable=False, default=False, server_default=false())
+    archived_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.now, nullable=False)
     updated_at = Column(
         DateTime,
@@ -101,11 +118,24 @@ class DocumentMeta(Base):
 
     __tablename__ = "document_meta"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     relative_path = Column(String(500), nullable=False, unique=True, index=True)
     category = Column(String(100), default="", nullable=False)
     tags = Column(String(500), default="", nullable=False)
     notes = Column(Text, nullable=True)
+    # AI 元数据（2026-12-09）：与人工 category/tags/notes 分字段，
+    # 重生成只覆盖 AI 字段，绝不覆盖人工校正。
+    description = Column(Text, nullable=True)  # 一句话简介（约 60 字）
+    auto_tags = Column(String(500), nullable=True)  # AI 标签，逗号串
+    ai_category = Column(String(100), nullable=True)  # 模型选择/建议的分类
+    ai_status = Column(String(16), nullable=True)  # ""=从未生成 / ok / error
+    ai_error = Column(String(500), nullable=True)
+    ai_model = Column(String(120), nullable=True)
+    ai_updated_at = Column(DateTime, nullable=True)
     updated_at = Column(
         DateTime, default=datetime.now, onupdate=datetime.now, nullable=False
     )
@@ -120,7 +150,12 @@ class DocumentVersion(Base):
 
     __tablename__ = "document_versions"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # 与 Conversation.id 同样的 sqlite 变体：BIGINT 主键在 SQLite 下不会自增
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     doc_relative_path = Column(String(500), nullable=False, index=True)
     version_no = Column(String(50), nullable=False)
     file_name = Column(String(255), nullable=False)
@@ -138,7 +173,12 @@ class AgentRun(Base):
 
     __tablename__ = "agent_runs"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # SQLite 下 BIGINT 主键不会自增（NOT NULL constraint failed: agent_runs.id）
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     conversation_id = Column(BigInteger, nullable=True, index=True)
     question = Column(Text, nullable=False)
     plan = Column(Text, nullable=True)          # JSON 数组
@@ -148,7 +188,82 @@ class AgentRun(Base):
     status = Column(String(20), default="ok", nullable=False)  # ok | error | stopped
     error = Column(Text, nullable=True)
     token_usage = Column(Text, nullable=True)   # JSON
+    # 对应的助手消息（2026-12-18）：每轮用量折叠行 / 质量反馈回放用
+    message_id = Column(BigInteger, nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+
+
+class MessageFeedback(Base):
+    """回答质量反馈（2026-12-18）：每条助手消息一条，rating=1 👍 / -1 👎。"""
+
+    __tablename__ = "message_feedback"
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    conversation_id = Column(BigInteger, nullable=False, index=True)
+    message_id = Column(BigInteger, nullable=False, unique=True, index=True)
+    run_id = Column(BigInteger, nullable=True)
+    rating = Column(Integer, nullable=False, default=1)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=datetime.now,
+        onupdate=datetime.now,
+        nullable=False,
+    )
+
+
+class SessionProcess(Base):
+    """会话级进程登记（桌面本地终端 + 后端 bash_background 后台任务）。
+
+    唯一事实来源；输出正文不落库（log_path 指向 meta_dir 下的日志文件，
+    读取时只取尾部拼进 D 块通知）。notify_status 控制是否回传模型：
+    none（不通知）/ pending（待注入）/ delivered（已注入或已被模型读到）/ dismissed。
+    """
+
+    __tablename__ = "session_processes"
+
+    id = Column(String(64), primary_key=True)
+    conv_id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    kind = Column(String(16), nullable=False, default="terminal")  # terminal | bash_bg
+    origin = Column(String(16), nullable=False, default="manual")  # manual | assistant
+    command = Column(Text, nullable=False)
+    cwd = Column(String(1000), nullable=True)
+    pid = Column(Integer, nullable=True)
+    # running | exited | failed | killed | timeout | interrupted
+    status = Column(String(16), nullable=False, default="running", index=True)
+    exit_code = Column(Integer, nullable=True)
+    reason = Column(String(32), nullable=True)
+    error = Column(Text, nullable=True)
+    log_path = Column(String(1000), nullable=True)
+    output_bytes = Column(Integer, nullable=False, default=0, server_default="0")
+    owner_instance = Column(String(64), nullable=True)
+    tab_id = Column(String(64), nullable=True)
+    started_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.now, onupdate=datetime.now, nullable=False
+    )
+    finished_at = Column(DateTime, nullable=True)
+    notify_status = Column(
+        String(16), nullable=False, default="none", server_default="none"
+    )
+    notified_at = Column(DateTime, nullable=True)
+    meta = Column(Text, nullable=True)  # JSON：max_seconds/signal/duration_ms/truncated 等
+
+    __table_args__ = (
+        Index("ix_session_processes_conv_status", "conv_id", "status"),
+        Index("ix_session_processes_notify", "notify_status", "conv_id"),
+        Index("ix_session_processes_kind_owner", "kind", "owner_instance", "status"),
+    )
 
 
 class PromptTemplate(Base):
@@ -295,7 +410,13 @@ class Memory(Base):
 
     __tablename__ = "memories"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # with_variant：SQLite 只有 INTEGER PRIMARY KEY 才自增（测试/空库初始化用），
+    # MySQL 仍编译为 BIGINT，无迁移影响
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     content = Column(Text, nullable=False)
     category = Column(String(50), default="other", nullable=False)
     status = Column(String(20), default="active", nullable=False)
@@ -362,3 +483,123 @@ class AgentType(Base):
         onupdate=datetime.now,
         nullable=False,
     )
+
+
+# ============================================================
+# 认知库与学习闭环 V2（2026-12-25）：DB 只放学习台账/审计与实践账本
+# 正文唯一正本在文件（rag_knowledge_base/data/cognition/），这里不存第二份正文。
+# ============================================================
+
+
+class LearningRecord(Base):
+    """一次学习任务/提议（反馈、追问回答、兜底复盘、工具提议）。"""
+
+    __tablename__ = "learning_records"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    conversation_id = Column(BigInteger, nullable=False, index=True)
+    message_id = Column(BigInteger, nullable=True, index=True)
+    feedback_id = Column(BigInteger, nullable=True)
+    # tool / feedback / feedback_answer / review / manual
+    trigger = Column(String(24), nullable=False, default="feedback")
+    # pending / running / asked / applied / noop / failed / cancelled / expired
+    status = Column(String(16), nullable=False, default="pending", index=True)
+    # 反馈幂等键：sha1(f"{message_id}|{rating}|{normalized_reason}")；其他为 NULL
+    idem_key = Column(String(64), nullable=True, unique=True)
+    input_payload = Column(Text, nullable=True)  # JSON：工具提议候选字段
+    question = Column(String(1000), nullable=True)
+    answer = Column(Text, nullable=True)
+    summary = Column(Text, nullable=True)
+    skip_reason = Column(Text, nullable=True)
+    # 不可变反馈字段（N3/P0-3）：feedback 行被改/删也能还原评分与原因
+    rating = Column(Integer, nullable=True)
+    reason = Column(String(500), nullable=True)
+    epoch = Column(Integer, nullable=False, default=1, server_default="1")
+    attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error = Column(String(500), nullable=True)
+    cooldown_until = Column(DateTime, nullable=True)
+    practice_event_ids = Column(Text, nullable=True)  # JSON int list
+    # P2-13：学习调用观测指标（LLM 调用耗时毫秒 / tokens，可空）
+    llm_ms = Column(Integer, nullable=True)
+    llm_tokens = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+    updated_at = Column(
+        DateTime, default=datetime.now, onupdate=datetime.now, nullable=False
+    )
+    finished_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_learning_records_conv_status", "conversation_id", "status"),
+        Index("ix_learning_records_conv_message", "conversation_id", "message_id"),
+    )
+
+
+class LearningAction(Base):
+    """单个落地动作的审计与 before_snapshot（撤销依据）。"""
+
+    __tablename__ = "learning_actions"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    record_id = Column(BigInteger, nullable=True, index=True)
+    # learning（用户学习）/ digest（技能消化审计，N5/D14）/ migration / manual
+    trigger = Column(String(16), nullable=False, default="learning", server_default="learning")
+    conversation_id = Column(BigInteger, nullable=True, index=True)
+    action_type = Column(String(32), nullable=False)
+    # proposed / applying / applied / reverted / cancelled / failed / partial
+    status = Column(String(16), nullable=False, default="proposed", index=True)
+    target_id = Column(String(100), nullable=True, index=True)
+    payload_after = Column(Text, nullable=True)  # JSON
+    before_snapshot = Column(Text, nullable=True)  # JSON：文件 before/after 全文与 hash 等
+    error = Column(String(500), nullable=True)
+    reason = Column(String(500), nullable=True)
+    orphaned_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+    applied_at = Column(DateTime, nullable=True)
+    reverted_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (Index("ix_learning_actions_record", "record_id"),)
+
+
+class ConversationLearningState(Base):
+    """会话学习台账（确定性，无 LLM；未完成 record 以 learning_records 为单一来源）。"""
+
+    __tablename__ = "conversation_learning_state"
+
+    conversation_id = Column(BigInteger, primary_key=True, autoincrement=False)
+    last_message_id = Column(BigInteger, nullable=True)
+    last_activity_at = Column(DateTime, nullable=True)
+    last_reviewed_message_id = Column(BigInteger, nullable=False, default=0, server_default="0")
+    last_reviewed_at = Column(DateTime, nullable=True)
+    last_learned_at = Column(DateTime, nullable=True)
+    last_failure_at = Column(DateTime, nullable=True)
+    failure_count = Column(Integer, nullable=False, default=0, server_default="0")
+    updated_at = Column(
+        DateTime, default=datetime.now, onupdate=datetime.now, nullable=False
+    )
+
+
+class PracticeEvent(Base):
+    """实践结果账本（N9）：finalize 幂等落账（按 run_id），不调用模型。
+
+    signals 只存结构化计数（todos 完成比/工具错误/验证结果/反馈等），不存
+    模型原始长文/工具全文/密钥；保留期随 learning_retention_days（N14）。
+    """
+
+    __tablename__ = "practice_events"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    conversation_id = Column(BigInteger, nullable=True, index=True)
+    run_id = Column(BigInteger, nullable=True, unique=True)
+    ts = Column(DateTime, default=datetime.now, nullable=False, index=True)
+    task_class = Column(String(64), nullable=False, default="")
+    scope = Column(String(120), nullable=False, default="global")
+    # ok / partial / failed / cancelled
+    outcome = Column(String(16), nullable=False, default="ok")
+    # none / environment / condition / principle（仅 principle 计入 challenge）
+    failure_kind = Column(String(16), nullable=False, default="none", server_default="none")
+    signals = Column(Text, nullable=True)  # JSON
+    injected_ids = Column(Text, nullable=True)  # JSON list[str]
+    read_ids = Column(Text, nullable=True)
+    applied_ids = Column(Text, nullable=True)
+    ref_ids = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)

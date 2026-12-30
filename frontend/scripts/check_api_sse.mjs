@@ -11,7 +11,12 @@
  */
 import * as api from '../src/api/index.js'
 import * as agentApi from '../src/api/agent.js'
+import * as capabilitiesApi from '../src/api/capabilities.js'
+import * as cognitionApi from '../src/api/cognition.js'
 import * as documentsApi from '../src/api/documents.js'
+import * as extensionsApi from '../src/api/extensions.js'
+import * as opsApi from '../src/api/ops.js'
+import * as processesApi from '../src/api/processes.js'
 import * as sessionsApi from '../src/api/sessions.js'
 import * as settingsApi from '../src/api/settings.js'
 import { consumeAgentStream, streamRequest } from '../src/api/sse.js'
@@ -28,38 +33,51 @@ function check(name, cond, extra = '') {
 
 // 2026-10-09 拆分前的导出面快照（只能增，不能减）
 const EXPECTED_EXPORTS = [
-  'abandonRun', 'addMemory', 'applyLatestBatch', 'applyLatestConversationPrompt',
-  'archiveDocumentVersion', 'archiveTemplate', 'auditPrompts', 'browseDirs',
-  'cancelAgentSubtask', 'cloneTemplate', 'compactConversation', 'connectMcpServers', 'consolidateMemories',
+  'listLearningRecords', 'getLearningRecord', 'answerLearningRecord', 'dismissLearningRecord', 'retryLearningRecord', 'applyLearningAction', 'revertLearningAction', 'triggerManualReview', 'getLearningOverview', 'getLearningReport', 'getCognitionOverview', 'getCognitionIndex', 'listCognitionNodes', 'getCognitionNode', 'createCognitionNode', 'updateCognitionNode', 'confirmCognitionNode', 'rebuildCognitionIndex', 'triggerSkillDigest', 'listSkillDigests',
+  'abandonRun', 'applyLatestBatch', 'applyLatestConversationPrompt',
+  'archiveDocumentVersion', 'archiveTemplate', 'attachExistingExtensions', 'auditPrompts', 'browseDirs',
+  'appendSessionProcessOutput', 'cancelAgentSubtask', 'cancelExtension', 'cancelIndexJob', 'clearIndexJobs', 'cloneTemplate', 'compactConversation', 'connectMcpServers', 
   'continueAgentRun', 'createConversation', 'createTemplate', 'deleteAgentAttachment',
+  'deliverSessionProcess', 'dismissSessionProcess',
+  'finishSessionProcess', 'getRunningSessionProcesses', 'interruptSessionProcesses', 'listSessionProcesses',
+  'reconcileSessionProcesses', 'registerSessionProcess',
   'deleteAgentSkill', 'deleteConversation', 'deleteDocument', 'deleteDocumentVersion',
-  'deleteMemory',
-  'deleteTemplate', 'discardPromptFragmentDraft', 'discardTemplateDraft',
-  'executeTool', 'exportProjectMemory', 'exportPrompts', 'exportProviders',
+  'deleteIndexJob',
+  
+  'deleteTemplate', 'discardPromptFragmentDraft', 'discardTemplateDraft', 'discoverExtensions', 'downloadKnowledgeBaseModels',
+  'executeTool', 'exportConversation', 'exportConversations',
+  'exportPrompts', 'exportProviders', 'exportSettings',
   'forkConversation',
   'getAgentContext',
-  'getAgentSkillContent', 'getConversationMessages', 'getConversationPrompt',
-  'getConversationTimeline', 'getDefaultTemplate', 'getDocumentFileUrl',
-  'getDocumentMeta', 'getIndexHealth', 'getIndexStatus', 'getNextSuggestions', 'getPendingApproval',
-  'getPromptFragmentVersion', 'getPromptImpact', 'getProjectMemory',
-  'getProviderPresets', 'getRun', 'getRunStats', 'getRunTrace', 'getSettings',
-  'getSkillCommands', 'getSuggestions', 'getTemplateVersion', 'getTodos',
-  'importPrompts', 'importProviders', 'listChatModels', 'listConversations',
-  'listDocuments', 'listDocumentVersions', 'listMcpServers', 'listMemories',
+  'getAgentSkillContent', 'getAgentStatuses', 'getCapabilities', 'getConversationMessages', 'getConversationPrompt',
+  'getCostSummary',
+  'getConversationTimeline', 'getDefaultTemplate', 'getDoctor', 'getDocumentFileUrl',
+  'getDocumentMeta', 'getDocumentPageText', 'getIndexHealth', 'getIndexStatus', 'getNextSuggestions', 'getNoteOptions', 'getPendingApproval',
+  'getPromptFragmentVersion', 'getPromptImpact', 
+  'getProviderPresets', 'getRun', 'getRunOperations', 'rollbackRun', 'getRunStats', 'getRunTrace', 'getSettings', 'getExtensions', 'getExtensionStatus',
+  'getSkillCommands', 'getStorage', 'getSuggestions', 'getTemplateVersion', 'getTodos',
+  'getWorkspaceInfo', 'getWorkspaceBranches', 'checkoutWorkspaceBranch',
+  'importPrompts', 'importProviders', 'installExtension', 'installExtensionUpload', 'listChatModels', 'listConversations',
+  'listDocuments', 'listDocumentVersions', 'listIndexJobs', 'listMcpServers', 'listMcpTrust', 'trustMcpServer', 'revokeMcpTrust',
   'listPromptFragments', 'listPromptFragmentVersions', 'listPromptTrials',
+  'getOcrStatus', 'controlOcr',
   'listProviderModels', 'listRuns', 'listSkills', 'listTemplates',
+  'listHooks',
+  'getSecretStoreStatus', 'migrateSecretStore', 'revertSecretStore',
   'listTemplateVersions', 'lintPromptFragment', 'lintTemplate', 'normalizePrompt',
   'pinConversationPrompt', 'previewDocument', 'previewPrompt', 'publishPromptFragmentDraft',
   'publishTemplateDraft', 'rebuildIndex', 'refreshIndex', 'renameConversation', 'renameDocument',
+  'reparseIndex',
   'resetPromptFragment', 'resetSkillPrefs', 'resumeAgentChat',
   'restoreDocumentVersion', 'restorePromptFragment', 'restoreTemplateVersion',
   'rewindConversation', 'rollbackConversation', 'runPromptAB', 'runPromptEval',
-  'runSkillCommand', 'saveDocumentMeta', 'saveMcpServers', 'savePromptFragmentDraft',
-  'saveSettings', 'saveSkillPrefs', 'saveTemplateDraft', 'saveTodos', 'searchConversations', 'searchSkills',
-  'setDataDir', 'shareAgentSkill', 'speedtestProviders', 'streamAgentChat',
-  'switchChatProvider', 'switchChatThinking', 'switchToolPermissionMode', 'testMcpServer', 'testProvider', 'unarchiveTemplate',
-  'unshareAgentSkill', 'updateConversation', 'updateMemory', 'updatePromptFragment', 'updateTemplate',
+  'runSkillCommand', 'runStorageCleanup', 'saveDocumentMeta', 'saveHooks', 'saveMcpServers', 'savePromptFragmentDraft',
+  'saveSettings', 'saveSkillPrefs', 'saveTemplateDraft', 'saveTodos', 'searchConversations', 'searchIndex', 'searchSkills',
+  'setCapabilityEnabled', 'setDataDir', 'shareAgentSkill', 'speedtestProviders', 'streamAgentChat',
+  'switchChatProvider', 'switchChatThinking', 'switchToolPermissionMode', 'testMcpServer', 'testProvider', 'testWebSearch', 'unarchiveTemplate',
+  'uninstallExtension', 'unshareAgentSkill', 'updateConversation', 'updatePromptFragment', 'updateTemplate', 'upgradeExtension', 'upgradeExtensionUpload',
   'uploadAgentAttachments', 'uploadDocuments',
+  'fetchDocumentFileBlob', 'fetchDocumentFileBlobUrl', 'fetchImageBlob', 'fetchImageBlobUrl',
 ]
 
 console.log('API 层契约 + SSE 行为检查')
@@ -76,7 +94,12 @@ console.log('API 层契约 + SSE 行为检查')
   const dupes = []
   for (const [label, mod] of [
     ['agent', agentApi],
+    ['capabilities', capabilitiesApi],
+    ['cognition', cognitionApi],
     ['documents', documentsApi],
+    ['extensions', extensionsApi],
+    ['ops', opsApi],
+    ['processes', processesApi],
     ['sessions', sessionsApi],
     ['settings', settingsApi],
   ]) {

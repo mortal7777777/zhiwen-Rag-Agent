@@ -25,16 +25,15 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_workspace(settings, project_dir: str | None = None) -> Path:
-    root = (effective(settings, "tool_workspace") or "").strip()
-    if root:
-        p = Path(root).expanduser().resolve()
-    elif project_dir:
-        # 会话工作目录：CLI 从哪个目录启动，文件/命令工具就在哪个目录工作
-        p = Path(project_dir).expanduser().resolve()
-    else:
-        p = Path(__file__).resolve().parents[2]  # rag_knowledge_base/
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+    """工作区解析：tool_workspace → project_dir → data_dir/agent_workspace（C5）。
+
+    2026-12-22（权限模型 v2 · Phase 0 §5.1）：不再回落到 `backend/` 或冻结解包
+    目录；配置指向盘根/用户目录/系统目录时回退默认工作区。实现见
+    `app.permission.paths.resolve_workspace`。
+    """
+    from ..permission.paths import resolve_workspace
+
+    return resolve_workspace(settings, project_dir)
 
 
 def _safe_path(workspace: Path, path: str) -> Path:
@@ -42,18 +41,84 @@ def _safe_path(workspace: Path, path: str) -> Path:
 
     绝对路径只要落在工作目录内就自动接受（模型经常拿到绝对路径），
     落在外面则给出可操作的错误：工作目录根 + 改用相对路径的建议。
+
+    2026-12-22：用真实路径（realpath + normcase）比较——symlink/junction、
+    `..`、大小写、8.3 短名、UNC/`\\\\?\\`/盘符相对/ADS 一律拦截。
     """
-    p = Path(path or "").expanduser()
+    from ..permission.paths import canonical_path, real_path, unsafe_path_shape
+
+    raw = str(path or "")
+    shape = unsafe_path_shape(raw)
+    if shape:
+        raise ValueError(shape)
+    p = Path(raw).expanduser()
     if not p.is_absolute():
         p = workspace / p
-    target = p.resolve()
-    if workspace != target and workspace not in target.parents:
+    try:
+        target = real_path(p)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"路径无效：{exc}") from exc
+    ws_key = canonical_path(workspace)
+    target_key = canonical_path(target)
+    if target_key != ws_key and not target_key.startswith(
+        ws_key.rstrip("\\/") + os.sep
+    ):
         raise ValueError(
             f"路径超出工作目录（工作目录：{workspace}）。"
             f"请使用工作目录内的相对路径，如 `practice/notes.md`；"
             f"若确实需要在 {p} 等外部位置操作，请先让用户在设置中修改「工作目录」。"
         )
     return target
+
+
+def _resolve_daily_path(workspace: Path, settings, path: str) -> Path:
+    """日常档路径解析：允许工作区外普通路径（调用方再做受保护路径/授权检查）。"""
+    from ..permission.paths import real_path, unsafe_path_shape
+
+    raw = str(path or "").strip()
+    if not raw:
+        raise ValueError("路径不能为空")
+    shape = unsafe_path_shape(raw)
+    if shape:
+        raise ValueError(shape)
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = workspace / p
+    try:
+        return real_path(p)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"路径无效：{exc}") from exc
+
+
+def resolve_agent_read_path(workspace: Path, settings, path: str) -> Path:
+    """Agent 只读工具路径：严格档限制工作区内；日常档允许工作区外普通路径。
+
+    受保护路径（密钥/控制面）由调用方 `_protection_error` / 权限引擎继续拦截。
+    """
+    from ..permission.profile import daily_mode_enabled
+
+    try:
+        return _safe_path(workspace, path)
+    except ValueError:
+        if not daily_mode_enabled(settings):
+            raise
+        return _resolve_daily_path(workspace, settings, path)
+
+
+def resolve_agent_write_path(workspace: Path, settings, path: str) -> Path:
+    """Agent 写类工具路径：严格档限制工作区内；日常档允许工作区外普通路径。
+
+    受保护路径（密钥/控制面）由调用方 `_protection_error` 与权限引擎硬边界继续拦截；
+    系统目录的高风险确认在权限引擎层完成。
+    """
+    from ..permission.profile import daily_mode_enabled
+
+    try:
+        return _safe_path(workspace, path)
+    except ValueError:
+        if not daily_mode_enabled(settings):
+            raise
+        return _resolve_daily_path(workspace, settings, path)
 
 
 def _truncate(text: str, limit: int = 4000) -> str:
@@ -78,39 +143,61 @@ def _atomic_write(target: Path, content: str) -> None:
                 pass
 
 
-def command_allowed(settings, command_line: str) -> tuple[bool, str]:
+def command_allowed(
+    settings,
+    command_line: str,
+    workspace=None,
+) -> tuple[bool, str]:
     """命令自动放行判断：内置只读集合 + 用户白名单前缀。
 
     内置只读集合（command_risk.SAFE_READONLY_COMMANDS）覆盖 echo/pwd/ls/cat/
     git status 等常见低风险命令；含重定向/管道/串联/命令替换、提权包装、
     高危命令与解释器命令一律不自动放行，退回人工确认。
+
+    2026-12-22（权限模型 v2）：内置只读判定走严格 T0 解析器
+    （permission.command_policy）；提供 workspace 时逐参数按真实路径校验
+    （必须仍在工作区内且非密钥/控制面路径）。用户白名单前缀只能覆盖
+    「不在只读命令集合」这类策略性拒绝，不能覆盖路径/变量/环境赋值等判定。
     """
     from ..command_risk import (
         _compound_reason,
+        allowlist_prefix_can_override,
         high_risk_command,
         is_interpreter_command,
         safe_readonly_command,
     )
 
     raw = (effective(settings, "command_allowlist") or "").strip()
-    line = command_line.strip()
-    if not line:
+    if not str(command_line or "").strip():
         return False, "命令为空"
+    if "\r" in command_line or "\n" in command_line:
+        return False, "命令包含多行（不能自动放行）"
+    line = command_line.strip()
     risk_reason = high_risk_command(line)
     if risk_reason:
         return False, f"高危命令（{risk_reason}）：不能自动放行，需人工确认"
     if is_interpreter_command(line):
         return False, "解释器命令不能自动放行（命令体不受白名单前缀约束）"
-    if "\n" in line:
-        return False, "命令包含多行（不能自动放行）"
     compound = _compound_reason(line)
     if compound:
         return False, f"{compound}（只对单条只读命令自动放行）"
-    safe_reason = safe_readonly_command(line)
+    from ..permission.profile import daily_mode_enabled
+
+    safe_reason = safe_readonly_command(
+        line,
+        workspace=workspace,
+        settings=settings,
+        allow_outside=daily_mode_enabled(settings),
+    )
     if safe_reason is None:
         return True, ""
     if not raw:
-        return False, ""
+        return False, safe_reason
+    if not allowlist_prefix_can_override(safe_reason):
+        # 已知危险用法（命令替换、路径越界/敏感文件、环境赋值前缀、sort/tree -o、
+        # git 改写参数等）不允许被用户前缀覆盖，否则一条 `git diff` 就能放行
+        # --output 写文件，`echo` 前缀能放行 `echo $MYSQL_URL`。
+        return False, f"{safe_reason}（白名单前缀不能覆盖该判定，需人工确认）"
     for prefix in [p.strip() for p in raw.split(",") if p.strip()]:
         if line == prefix or line.startswith(prefix + " "):
             return True, ""

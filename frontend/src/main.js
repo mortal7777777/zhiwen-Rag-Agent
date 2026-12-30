@@ -18,4 +18,10 @@ import router from './router'
 const app = createApp(App)
 app.directive('loading', ElLoadingDirective)
 app.use(router)
+// 必须立即挂载，不要 await router.isReady() 再 mount：
+// 路由先就绪会让 ChatView 在 App 首次渲染中同步挂载，单列布局（Claude/Hermes）
+// 或「合并侧栏」下 SessionList 的 <Teleport to="#nav-session-slot"> 后续更新会抛
+// "Cannot read properties of null (reading 'emitsOptions')"，导致会话列表、欢迎页
+// 推荐与设置弹窗全部更新中断。能力守卫在首次导航里 await ensureCapabilities()，
+// ChatView 仍会在能力快照之后挂载，不会闪现知识库导航。
 app.mount('#app')

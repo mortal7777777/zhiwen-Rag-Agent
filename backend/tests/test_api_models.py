@@ -8,8 +8,10 @@ from app.agent.tools import (
     _decode_bing_url,
     _parse_baidu_html,
     _parse_bing_html,
+    _parse_exa_results,
     _search_baidu,
     _search_bing,
+    _search_exa,
     _search_searxng,
     execute_web_search,
 )
@@ -266,7 +268,7 @@ def test_search_searxng_empty_results_reports_dead_engines(monkeypatch):
         assert "未返回结果" in msg
         assert "google cse" in msg
         assert "请求过于频繁" in msg
-        assert "bing,baidu,sogou" in msg  # 给出引擎建议
+        assert "google cse;bing" in msg  # 给出引擎分组建议
 
 
 def test_search_searxng_requires_base_url(monkeypatch):
@@ -292,9 +294,136 @@ def test_execute_web_search_searxng_branch(monkeypatch):
     )
     assert len(result["results"]) == 1
     item = result["results"][0]
-    assert item["credibility"] == "medium"  # 走可信度评估
+    # news.example.com 是未知域名：不再默认 medium，降到 unknown
+    assert item["credibility"] == "unknown"
+    assert item["domain"] == "news.example.com"
     assert "credibility_reason" in item
+    assert "unknown_domain" in item["credibility_signals"]
     assert result["summary"].startswith("联网搜索到")
+
+
+# ---------------- Exa 语义搜索（公共 MCP 端点，mock HTTP） ----------------
+
+
+class _ExaResponse:
+    def __init__(self, text="", status=200, headers=None):
+        self.text = text
+        self.status_code = status
+        self.headers = headers or {}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _ExaClient:
+    """模拟 Exa MCP Streamable HTTP：initialize(SSE) → 通知(202) → tools/call(SSE)。"""
+
+    def __init__(self, result_text, *, include_session=True):
+        self.calls = []
+        self.result_text = result_text
+        self.include_session = include_session
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append((url, json or {}, dict(headers or {})))
+        method = (json or {}).get("method")
+        if method == "initialize":
+            body = {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-03-26"}}
+            headers = {"content-type": "text/event-stream"}
+            if self.include_session:
+                headers["mcp-session-id"] = "sess-1"
+            return _ExaResponse(f"event: message\ndata: {__import__('json').dumps(body)}\n\n", headers=headers)
+        if method == "notifications/initialized":
+            return _ExaResponse("", status=202)
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {"content": [{"type": "text", "text": self.result_text}]},
+        }
+        return _ExaResponse(
+            f"event: message\ndata: {__import__('json').dumps(payload, ensure_ascii=False)}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+
+def test_parse_exa_results_parses_blocks_and_limits():
+    text = (
+        "Title: First\nURL: https://a.example/x\nPublished: N/A\nHighlights:\n"
+        "line one\nline two\n\n---\n\n"
+        "Title: Second\nURL: https://b.example/y\nHighlights:\nbody\n\n---\n\n"
+        "Title: Third\nURL: https://c.example/z\nHighlights:\nthird body"
+    )
+    items = _parse_exa_results(text, 2)
+    assert [i["url"] for i in items] == ["https://a.example/x", "https://b.example/y"]
+    assert items[0]["title"] == "First"
+    assert items[0]["snippet"] == "line one line two"
+    # 非法 URL 块被跳过；缺 Title 时回退 URL
+    items = _parse_exa_results(
+        "Title: Bad\nURL: javascript:alert(1)\nHighlights:\nx\n\n---\n\n"
+        "URL: https://ok.example\nHighlights:\nbody" + "x" * 500,
+        5,
+    )
+    assert len(items) == 1
+    assert items[0]["title"] == "https://ok.example"
+    # 原始摘要上限 800（最终由 process_web_results 按总预算分配 600/250）
+    assert len(items[0]["snippet"]) == 504
+
+
+def test_search_exa_mcp_handshake_and_api_key(monkeypatch):
+    from app import network as network_mod
+
+    client = _ExaClient(
+        "Title: 结果一\nURL: https://news.example/a\nHighlights:\n摘要内容\n\n---\n\n"
+        "Title: 结果二\nURL: https://news.example/b\nHighlights:\n第二条"
+    )
+    monkeypatch.setattr(network_mod, "make_httpx_client", lambda **kw: client)
+    results = _search_exa("今日新闻", 2, exa_api_key="exa-secret")
+    assert [r["title"] for r in results] == ["结果一", "结果二"]
+    assert results[0]["url"] == "https://news.example/a"
+    assert len(client.calls) == 3
+    url, init_body, init_headers = client.calls[0]
+    assert url == "https://mcp.exa.ai/mcp"
+    assert init_body["method"] == "initialize"
+    assert init_headers["x-api-key"] == "exa-secret"
+    call_body = client.calls[2][1]
+    assert call_body["method"] == "tools/call"
+    assert call_body["params"]["name"] == "web_search_exa"
+    assert call_body["params"]["arguments"] == {"query": "今日新闻", "numResults": 2}
+    assert client.calls[2][2]["Mcp-Session-Id"] == "sess-1"
+
+
+def test_search_exa_without_key_omits_header(monkeypatch):
+    from app import network as network_mod
+
+    client = _ExaClient("Title: T\nURL: https://x.example\nHighlights:\nC")
+    monkeypatch.setattr(network_mod, "make_httpx_client", lambda **kw: client)
+    assert _search_exa("q", 1)[0]["url"] == "https://x.example"
+    assert "x-api-key" not in client.calls[0][2]
+
+
+def test_execute_web_search_exa_branch_adds_credibility(monkeypatch):
+    from app.agent.tools import web_search as tools_mod
+
+    seen = {}
+
+    def fake_exa(query, max_results, exa_api_key=""):
+        seen["args"] = (query, max_results, exa_api_key)
+        return [{"title": "T", "url": "https://www.gov.cn/x", "snippet": "S"}]
+
+    monkeypatch.setattr(tools_mod, "_search_exa", fake_exa)
+    result = execute_web_search(
+        "政策", "exa", api_key="", max_results=3, exa_api_key="exa-k"
+    )
+    assert seen["args"] == ("政策", 3, "exa-k")
+    assert result["results"][0]["credibility"] == "high"
+    assert "credibility_reason" in result["results"][0]
+    assert result["summary"].startswith("联网搜索到 1 条结果")
 
 
 def test_search_searxng_403_gives_actionable_hint(monkeypatch):
@@ -535,7 +664,7 @@ def test_schema_to_model_honors_default_in_required():
 def test_tools_prefix_hash_stable_and_sensitive():
     from langchain_core.tools import tool
 
-    from app.agent.utils import _tools_prefix_hash
+    from app.agent.utils import _tools_prefix_hash, canonical_tools_hash
 
     @tool
     def add(a: int, b: int) -> int:
@@ -548,8 +677,11 @@ def test_tools_prefix_hash_stable_and_sensitive():
         return "hi " + name
 
     h1 = _tools_prefix_hash([add, hello])
-    assert h1 == _tools_prefix_hash([hello, add])  # 顺序无关
     assert len(h1) == 12
+    # P1-11：缓存前缀哈希顺序敏感（bind_tools 数组顺序参与缓存键）；
+    # 语义比对用 canonical_tools_hash（按名称排序，忽略顺序）
+    assert h1 != _tools_prefix_hash([hello, add])
+    assert canonical_tools_hash([add, hello]) == canonical_tools_hash([hello, add])
 
     @tool
     def add2(a: int, b: int, c: int = 0) -> int:
@@ -792,7 +924,7 @@ def test_execute_web_search_falls_back_to_bing(monkeypatch):
     )
     result = execute_web_search("今日新闻", "duckduckgo", api_key="", max_results=3)
     assert len(result["results"]) == 1
-    assert result["results"][0]["credibility"] == "medium"
+    assert result["results"][0]["credibility"] == "unknown"
     assert result["summary"].startswith("联网搜索到")
 
 

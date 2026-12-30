@@ -4,6 +4,18 @@
       <el-empty :description="error" />
     </div>
     <template v-else-if="data">
+      <div class="tv-toolbar">
+        <span class="tv-progress" :title="activeTitle">
+          {{ activeTitle || '正文' }}
+          <template v-if="chapterTotal">
+            · 第 {{ chapterIndex }} / {{ chapterTotal }} 章 · {{ progressPercent }}%
+          </template>
+          <template v-else> · {{ progressPercent }}%</template>
+        </span>
+        <span v-if="outlineHintText" class="tv-outline-hint">{{ outlineHintText }}</span>
+        <span class="tv-flex" />
+        <ReaderControls mode="text" />
+      </div>
       <div v-if="isLegacyDoc" class="tv-banner">
         <el-icon><InfoFilled /></el-icon>
         旧版 .doc（Word 97-2003）以提取文本方式预览，不含图片与排版；
@@ -14,19 +26,38 @@
         文档共 {{ data.char_count?.toLocaleString() }} 字符，预览仅前
         {{ (data.content || '').length.toLocaleString() }} 字符，定位可能超出范围
       </div>
-      <div ref="scrollEl" class="tv-scroll" @scroll="onScroll">
-        <div class="tv-column">
-          <div
-            v-for="sec in sections"
-            :key="sec.id"
-            :id="sec.id"
-            class="doc-section"
-            :data-sec-title="sec.title"
-          >
-            <MarkdownContent v-if="isMarkdown" :content="sec.source" />
-            <pre v-else class="tv-plain">{{ sec.source }}</pre>
+      <div class="tv-body">
+        <div
+          ref="scrollEl"
+          class="tv-scroll"
+          :class="{ 'tv-code-mode': isCode }"
+          :style="surfaceStyle"
+          @scroll="onScroll"
+        >
+          <div class="tv-column" :style="columnStyle">
+            <div
+              v-for="(sec, secIndex) in sections"
+              :key="sec.id"
+              :id="sec.id"
+              class="doc-section"
+              :data-sec-title="sec.title"
+            >
+              <MarkdownContent v-if="isMarkdown" :content="sec.source" :base-dir="baseDir" />
+              <div
+                v-else-if="isCode"
+                class="doc-code"
+                v-html="codeSectionHtmls[secIndex]"
+              />
+              <pre v-else class="tv-plain">{{ sec.source }}</pre>
+            </div>
           </div>
         </div>
+        <ScrollRail
+          :ratio="scrollRatio"
+          :thumb-ratio="scrollThumb"
+          @seek="seekScrollRatio"
+          @wheel="onRailWheel"
+        />
       </div>
     </template>
   </div>
@@ -38,22 +69,36 @@
 // - 目录 = 各节标题锚点；
 // - 位置记忆 = 当前节 id + 节内滚动比例；
 // - 引用定位 = 压平文本在渲染 DOM 里检索（见 textSearch.js）。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { InfoFilled, WarningFilled } from '@element-plus/icons-vue'
 import MarkdownContent from '../MarkdownContent.vue'
+import ReaderControls from './ReaderControls.vue'
+import ScrollRail from './ScrollRail.vue'
+import { readerPalette, useReaderPrefs } from '../../composables/useReaderPrefs'
 import { previewDocument } from '../../api'
 import {
   buildTextIndex,
   charIndexAtViewportTop,
-  findTextInElement,
+  findElementById,
+  findTextRangeInElement,
   flashElement,
+  highlightTextRange,
   legacyApplyPosition,
   scrollTargetOfIndex,
-  scrollToAndFlash,
 } from './textSearch'
+import { buildTxtOutline, outlineHint, tocFromSections } from './txtOutline'
+import {
+  escapeCodeHtml,
+  highlightCodeHtml,
+  languageFromPath,
+} from '../../utils/codeHighlight.js'
 
 const props = defineProps({
   relativePath: { type: String, required: true },
+  // 桌面端本地文本等无后端场景：直接传与 previewDocument 同构的数据
+  previewData: { type: Object, default: null },
+  // Markdown 本地文件链接的相对路径基准目录（桌面端预览）
+  baseDir: { type: String, default: '' },
 })
 
 const emit = defineEmits(['ready', 'error', 'position', 'active-change'])
@@ -63,156 +108,114 @@ const error = ref('')
 const data = ref(null)
 const scrollEl = ref(null)
 
+const prefs = useReaderPrefs()
+const progressPercent = ref(0)
+const activeTitle = ref('')
+// 悬浮滚动导轨状态（位置 0~1 / 可视占比 0~1）
+const scrollRatio = ref(0)
+const scrollThumb = ref(0.2)
+const palette = computed(() => readerPalette(prefs.theme))
+const surfaceStyle = computed(() => ({ background: palette.value.bg }))
+const columnStyle = computed(() => ({
+  '--reader-width': `${prefs.maxWidth}px`,
+  '--reader-font-size': `${prefs.fontSize}px`,
+  '--reader-line-height': String(prefs.lineHeight),
+  '--reader-fg': palette.value.fg,
+}))
+
 const isMarkdown = computed(() => data.value?.kind === 'markdown')
 const isLegacyDoc = computed(() =>
   props.relativePath.toLowerCase().endsWith('.doc'),
 )
+// 代码文件（.py/.js/.ts/.json/.vue/.sql/...）：按源码语言着色 + 行号，不按章节切
+const codeLang = computed(() => {
+  if (!data.value || isMarkdown.value) return ''
+  const lang = languageFromPath(props.relativePath)
+  return lang !== 'text' ? lang : ''
+})
+const isCode = computed(() => Boolean(codeLang.value))
 
-// ---------------- 分节（跳过代码围栏内的伪标题） ----------------
+// ---------------- 分节（启发式纯函数见 txtOutline.js） ----------------
 
-const MD_HEADING = /^(#{1,6})\s+(.+?)\s*#*\s*$/
-// 纯文书的章节标题：第X章/节/回、序言/附录等独立成行（允许冒号后缀如"第一章：xxx"）
-const TXT_HEADING =
-  /^\s*(第[一二三四五六七八九十百千万零〇0-9]+[章节篇卷部回][:：\s][^。！？；，]{0,24}|第[一二三四五六七八九十百千万零〇0-9]+[章节篇卷部回]|序章|序言|前言|引言|绪论|后记|结语|目录|附录[^。！？；，]{0,20}|Chapter\s+\d+.*|CHAPTER\s+\d+.*)\s*$/
-
-// 无标题的纯文本节最多容纳行数：超限强制开新节——
-// 防止整本书挤进一个巨型 pre（命中后无法精确定位 + 渲染卡顿）
-const MAX_PLAIN_LINES = 120
-
-// 章节标记："第X章/节/篇/卷/回/部"
-const CHAP_MARK_RE = /第[一二三四五六七八九十百千万零〇0-9]+[章节篇卷部回]/g
-
-// 章尾/章首导航词（网页转书籍的常见标记）
-const NAV_TITLES = new Set([
-  '上一章', '下一章', '本章', '目录', '返回目录', '章节列表', '回到目录', '更多',
-])
-
-// 导航式行：含导航词（防"目录 下一章"、"**第X章完***"、"（第二卷结束）"式
-// 章尾标记）：这类行在书里是页眉/页脚元素而非章节标题，一律不建节
-const NAV_LINE_RE = /(目录|上一章|下一章|本章完|返回目录|章节列表)/
-const MARKED_END_RE =
-  /^[*#_\s]*第[^。！？]*章?完[*#_\s]*$|^[*#_]{2,}|[（(]?第[一二三四五六七八九十百千万〇0-9]+[卷篇章部][^）)\n]{0,8}[（(]?(完|结束)[）)]?$/
-const ENDMARK_LIMIT = 18
-
-// 目录清单行：短行、含章节标记或导航词（章尾按钮/目录条目）。
-// 目录条目可能含逗号/问号（"第二章：A，以及B 第十九章：C"），不以句读结尾过滤。
-function isTocListingLine(trimmed) {
-  if (!trimmed || trimmed.length > 52) return false
-  if ((trimmed.match(CHAP_MARK_RE) || []).length >= 1) return true
-  return NAV_TITLES.has(trimmed.replace(/[：:·.—–]+/g, '').trim())
-}
-
-// 预扫描：
-// 1) 连续 ≥3 行的目录/导航清单行 → 整段不建节（目录条目被当成章节标题是
-//    书本 TOC 乱入的主因——节标题会完整复刻书的目录，"第一章：A 第十八章：B"
-//    这类一行两列、以及"上一章/目录/下一章"按钮行都该归属正文而非章节）；
-// 2) 统计短行文本出现次数：封面书名/栏目名重复出现多为版式而非章节标题。
-function prescanRawText(lines, markdown) {
-  const bad = new Set()
-  const textCount = new Map()
-  if (markdown) return { bad, textCount }
-  let run = []
-  const flush = () => {
-    if (run.length >= 3) {
-      const hasChap = run.some((i) => (lines[i].match(CHAP_MARK_RE) || []).length >= 1)
-      const hasNav = run.some((i) =>
-        NAV_TITLES.has(lines[i].trim().replace(/[：:·.—–]+/g, '').trim()),
-      )
-      if (hasChap || hasNav) run.forEach((i) => bad.add(i))
-    }
-    run = []
+const CODE_SECTION_LINES = 400
+const codeSections = computed(() => {
+  if (!isCode.value || !data.value) return []
+  const lines = String(data.value.content || '').replace(/\r\n?/g, '\n').split('\n')
+  const chunks = []
+  for (let start = 0; start < lines.length; start += CODE_SECTION_LINES) {
+    chunks.push({
+      id: `sec-code-${start}`,
+      title: data.value.name || '代码',
+      level: 1,
+      kind: 'code',
+      startLine: start + 1,
+      source: lines.slice(start, start + CODE_SECTION_LINES).join('\n'),
+    })
   }
-  lines.forEach((line, i) => {
-    const t = line.trim()
-    if (isTocListingLine(t)) run.push(i)
-    else flush()
-    if (t && t.length <= 24) textCount.set(t, (textCount.get(t) || 0) + 1)
-  })
-  flush()
-  return { bad, textCount }
-}
-
-// 章节标记型短行（无冒号式章节标题，如"第一章赤裸的真里""第 3 讲"）：
-// 可带标点尾（"…对吗？""「嗡」"）、可含西文词（Brahmacharya 等），只限总长；
-// 一行内 ≥2 个章节标记（目录页一列两行式）与不含章节标记的普通短行
-// （目录页单行条目、引文、书名行"瑜伽始末　第二卷"）都不建节。
-function isChapterMarkedShortLine(trimmed) {
-  const chap = (trimmed.match(CHAP_MARK_RE) || []).length
-  if (chap < 1 || chap >= 2) return false
-  return trimmed.length <= 40
-}
-
-function splitSections(content, markdown) {
-  const lines = (content || '').split('\n')
-  const { bad, textCount } = prescanRawText(lines, markdown)
-  const sections = []
-  let inFence = false
-  let current = null
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence
-    let heading = null
-    if (!inFence) {
-      if (markdown) {
-        const m = line.match(MD_HEADING)
-        if (m) heading = { level: m[1].length, title: m[2].trim(), line }
-      } else {
-        const trimmed = line.trim()
-        const chapMarks = (trimmed.match(CHAP_MARK_RE) || []).length
-        const isNavLine =
-          NAV_TITLES.has(trimmed) ||
-          (trimmed.length <= 14 && NAV_LINE_RE.test(trimmed)) ||
-          (trimmed.length <= ENDMARK_LIMIT && MARKED_END_RE.test(trimmed))
-        // 章节式标题（第X章：…/绪论/附录…）；一行内 ≥2 个章节标记
-        // （书的目录常一列排两个标题）、导航式行（"目录""上一章""***第X章完***"）
-        // 与目录清单行都不是章节标题
-        if (
-          !bad.has(i) &&
-          !isNavLine &&
-          chapMarks < 2 &&
-          TXT_HEADING.test(line) &&
-          trimmed.length <= 60
-        ) {
-          heading = { level: 1, title: trimmed, line }
-        } else if (
-          !bad.has(i) &&
-          !isNavLine &&
-          // 无冒号式章节标题只在含章节标记时建节；普通短行/引文/书名行
-          // 一律归入正文（段落式书长文按行数强制分段，见 MAX_PLAIN_LINES）
-          isChapterMarkedShortLine(trimmed)
-        ) {
-          heading = { level: 1, title: trimmed, line }
-        }
-      }
-    }
-    if (heading) {
-      current = { heading, body: [] }
-      sections.push(current)
-      continue
-    }
-    if (!current) {
-      current = { heading: null, body: [] }
-      sections.push(current)
-    }
-    // 纯文本节行数超限：开新节（无标题时用"第 N 段"标记，避免多个匿名"正文"节）
-    if (!markdown && !current.heading && current.body.length >= MAX_PLAIN_LINES) {
-      const segNo = sections.length
-      current = { heading: { level: 1, title: `第 ${segNo} 段`, line: '' }, body: [] }
-      sections.push(current)
-    }
-    current.body.push(line)
+  if (!chunks.length) {
+    chunks.push({
+      id: 'sec-code-0',
+      title: data.value.name || '代码',
+      level: 1,
+      kind: 'code',
+      startLine: 1,
+      source: '',
+    })
   }
-  return sections.map((s, idx) => ({
-    id: `sec-${idx}`,
-    title: s.heading?.title || '正文',
-    level: s.heading?.level || 1,
-    source: (s.heading?.line ? s.heading.line + '\n' : '') + s.body.join('\n'),
-  }))
-}
-
-const sections = computed(() =>
-  data.value ? splitSections(data.value.content, isMarkdown.value) : [],
+  return chunks
+})
+const outline = computed(() => {
+  if (!data.value) return { sections: [], diagnostics: null }
+  if (isCode.value) {
+    return {
+      sections: codeSections.value,
+      diagnostics: {
+        markdown: false,
+        code: true,
+        headingCount: 0,
+        segmented: false,
+        segmentLines: CODE_SECTION_LINES,
+        fallbackSegments: 0,
+        tocListingLines: 0,
+        headerLines: 0,
+        markerKinds: {},
+        modes: {},
+      },
+    }
+  }
+  return buildTxtOutline(data.value.content, isMarkdown.value)
+})
+const sections = computed(() => outline.value.sections)
+const codeSectionHtmls = computed(() => {
+  if (!isCode.value) return []
+  const lang = codeLang.value
+  const label = escapeCodeHtml(lang)
+  return sections.value.map(
+    (sec) =>
+      '<div class="code-block reader-code">' +
+      '<div class="code-head">' +
+      `<span class="code-lang">${label}</span>` +
+      '</div>' +
+      `<pre><code class="language-${label}">${highlightCodeHtml(sec.source, lang, sec.startLine || 1)}</code></pre>` +
+      '</div>',
+  )
+})
+const outlineHintText = computed(() =>
+  outlineHint(outline.value.diagnostics),
 )
+// 章节序号（"第 x / y 章"）：检测到标题结构时才显示，分段兜底/代码文件不算章节
+const chapterIndex = ref(1)
+// Markdown 的前言/正文块（无标题节）不计入章节总数与序号
+const chapterSections = computed(() =>
+  isMarkdown.value
+    ? sections.value.filter((sec) => sec.kind === 'markdown')
+    : sections.value,
+)
+const chapterTotal = computed(() => {
+  const diagnostics = outline.value.diagnostics
+  const hasHeadings = Number(diagnostics?.headingCount || 0) > 0
+  return hasHeadings ? chapterSections.value.length : 0
+})
 
 // ---------------- 加载 ----------------
 
@@ -222,8 +225,9 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    data.value = await previewDocument(props.relativePath)
+    data.value = props.previewData || (await previewDocument(props.relativePath))
     await nextTick()
+    reportScroll({ emitPosition: false })
     emit('ready')
   } catch (e) {
     error.value = e?.response?.data?.detail || e?.message || '文档加载失败'
@@ -236,41 +240,66 @@ async function load() {
 // ---------------- 目录 / 跳转 ----------------
 
 function getToc() {
-  const seen = new Set()
-  const toc = []
-  for (const s of sections.value) {
-    // 无标题节的占位标题（"正文""第 N 段"）不是章节，不出现在目录里
-    if (s.title === '正文' || /^第 ?\d+ ?段$/.test(s.title)) continue
-    if (seen.has(s.title)) continue
-    seen.add(s.title)
-    toc.push({
-      id: s.id,
-      label: s.title,
-      indent: Math.max(0, s.level - 1),
-    })
-  }
-  return toc
+  if (isCode.value) return []
+  return tocFromSections(sections.value, { markdown: isMarkdown.value })
 }
 
 function jumpTo(entry) {
-  const el = document.getElementById(entry.id)
   const sc = scrollEl.value
+  const el = entry?.id ? findElementById(sc, entry.id) : null
   if (!el || !sc) return
-  sc.scrollTo({
-    top: sc.scrollTop + el.getBoundingClientRect().top -
-      sc.getBoundingClientRect().top - 12,
-    behavior: 'smooth',
-  })
+  // 标题行才是落点：节本身带 border-top + padding-top（约 22px），
+  // 直接对节 offsetTop 会让标题停在视口下方一截
+  const anchor = el.querySelector('h1,h2,h3,h4,h5,h6') || el.querySelector('.tv-plain') || el
+  const seq = ++jumpSeq
+  sc.scrollTo({ top: Math.max(0, anchor.offsetTop - 12), behavior: 'smooth' })
   // 主动高亮（等滚动节报告会把上一节列为 active，目录高亮差一节）
   activeId = entry.id
   emit('active-change', entry.id)
-  scrollToAndFlash(el.querySelector('h1,h2,h3,h4,h5,h6') || el)
+  flashElement(anchor)
+  settleJump(anchor, sc, 12, seq)
+}
+
+// 平滑滚动结束（含字体/布局在滚动途中定型）后按 rect 精校，误差 <=2px。
+// 用户一旦自己滚动（滚轮/触摸/拖滚动条）就放弃校正，避免和用户抢位置。
+async function settleJump(anchor, sc, offset, seq) {
+  const cancel = () => {
+    if (seq === jumpSeq) jumpSeq += 1
+  }
+  sc.addEventListener('wheel', cancel, { passive: true })
+  sc.addEventListener('touchstart', cancel, { passive: true })
+  sc.addEventListener('pointerdown', cancel, { passive: true })
+  try {
+    let last = -1
+    let still = 0
+    for (let i = 0; i < 48; i++) {
+      await new Promise((r) => requestAnimationFrame(() => r()))
+      if (seq !== jumpSeq) return
+      if (Math.abs(sc.scrollTop - last) < 0.5) still += 1
+      else still = 0
+      last = sc.scrollTop
+      if (still >= 3) break
+    }
+    if (seq !== jumpSeq) return
+    for (let i = 0; i < 3; i++) {
+      const delta = anchor.getBoundingClientRect().top - sc.getBoundingClientRect().top - offset
+      if (Math.abs(delta) <= 2) return
+      sc.scrollTop += delta
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+      if (seq !== jumpSeq) return
+    }
+  } finally {
+    sc.removeEventListener('wheel', cancel)
+    sc.removeEventListener('touchstart', cancel)
+    sc.removeEventListener('pointerdown', cancel)
+  }
 }
 
 // ---------------- 滚动：当前节高亮 + 位置记忆 ----------------
 
 let scrollTimer = null
 let activeId = ''
+let jumpSeq = 0
 // 文本字符索引缓存（内容不变则索引不变；key 含 content 长度防错配）
 let textIndexCache = { key: '', index: null }
 
@@ -298,28 +327,80 @@ function visibleSection() {
   const top = sc.scrollTop + 80
   let hit = null
   for (const sec of sections.value) {
-    const el = document.getElementById(sec.id)
+    const el = findElementById(sc, sec.id)
     if (!el) continue
     if (el.offsetTop <= top) hit = { sec, el }
     else break
   }
   return hit || (sections.value[0]
-    ? { sec: sections.value[0], el: document.getElementById(sections.value[0].id) }
+    ? { sec: sections.value[0], el: findElementById(sc, sections.value[0].id) }
     : null)
 }
 
-function reportScroll() {
+function reportScroll({ emitPosition = true } = {}) {
   const hit = visibleSection()
   if (!hit) return
   if (hit.sec.id !== activeId) {
     activeId = hit.sec.id
     emit('active-change', activeId)
   }
+  const index = chapterSections.value.findIndex((s) => s.id === hit.sec.id)
+  if (index >= 0) chapterIndex.value = index + 1
+  activeTitle.value = String(hit.sec.title || '').trim()
   const sc = scrollEl.value
+  const textIndex = sc ? getTextIndex() : null
+  const ci = sc ? charIndexAtViewportTop(sc, textIndex) : null
+  if (sc) {
+    const max = sc.scrollHeight - sc.clientHeight
+    // 进度按字符位置算：行距/字号/版心重排时百分比不会跟着乱跳
+    const total = textIndex?.total?.length || 0
+    progressPercent.value =
+      ci != null && total > 0
+        ? Math.min(100, Math.round((ci / total) * 100))
+        : max > 0
+          ? Math.round((sc.scrollTop / max) * 100)
+          : 100
+    scrollRatio.value = max > 0 ? sc.scrollTop / max : 0
+    scrollThumb.value = sc.scrollHeight > 0 ? sc.clientHeight / sc.scrollHeight : 1
+  }
   // 位置记忆 = 视口顶部文本的平坦字符偏移（布局无关；几何方案在
   // 字体/分节变化后回放会错位两个屏以上）
-  const ci = charIndexAtViewportTop(sc, getTextIndex())
-  if (ci != null) emit('position', { char: ci })
+  if (!emitPosition || ci == null) return
+  emit('position', { char: ci })
+}
+
+// 行距/字号/版心变化会重排正文：先锚定视口顶部的字符，重排后滚回原位，
+// 否则阅读位置会随重排漂移，工具栏那行的章节/进度也跟着跳
+watch(
+  () => [prefs.fontSize, prefs.lineHeight, prefs.maxWidth],
+  async () => {
+    const sc = scrollEl.value
+    if (!sc || !data.value) return
+    const textIndex = getTextIndex()
+    const anchor = charIndexAtViewportTop(sc, textIndex)
+    const aligned = anchor != null ? scrollTargetOfIndex(sc, textIndex, anchor) : null
+    const delta = aligned != null ? sc.scrollTop - aligned : 0
+    await nextTick()
+    await new Promise((r) => requestAnimationFrame(() => r()))
+    if (anchor != null) {
+      const target = scrollTargetOfIndex(sc, textIndex, anchor)
+      if (target != null) sc.scrollTop = Math.max(0, target + delta)
+    }
+    reportScroll({ emitPosition: false })
+  },
+)
+
+/** 导轨拖动/点击：按比例定位 */
+function seekScrollRatio(ratio) {
+  const sc = scrollEl.value
+  if (!sc) return
+  const max = sc.scrollHeight - sc.clientHeight
+  sc.scrollTop = Math.min(1, Math.max(0, ratio)) * max
+}
+
+/** 导轨上滚轮：转给正文滚动容器 */
+function onRailWheel(deltaY) {
+  scrollEl.value?.scrollBy({ top: deltaY })
 }
 
 // ---------------- 定位：引用锚点 → 上次位置 ----------------
@@ -330,29 +411,32 @@ function reportScroll() {
 async function applyLocator(locator) {
   const sc = scrollEl.value
   if (!sc || !locator?.anchorText) return false
-  const hit = findTextInElement(sc, locator.anchorText)
-  if (!hit?.node) return false
-  // Range 字符级定位：取命中字符的真实渲染坐标（pre-wrap 软折行由浏览器计算，
+  const hit = findTextRangeInElement(sc, locator.anchorText)
+  if (!hit?.range) return false
+  // Range 字符级定位：取命中片段的真实渲染坐标（pre-wrap 软折行由浏览器计算，
   // 行号估算在软折行场景必错——以 Range rect 为准，全量布局后同步准确）
+  let rects
   try {
-    const range = document.createRange()
-    const node = hit.node
-    const start = Math.max(0, hit.offset)
-    const nodeLen = (node.nodeValue || '').length
-    range.setStart(node, start)
-    range.setEnd(node, Math.min(start + 1, nodeLen))
-    const r = range.getBoundingClientRect()
-    const cRect = sc.getBoundingClientRect()
-    if (r.height > 0) {
-      sc.scrollTo({
-        top: Math.max(0, sc.scrollTop + r.top - cRect.top - cRect.height * 0.3),
-        behavior: 'smooth',
-      })
-    }
+    rects = Array.from(hit.range.getClientRects()).filter((r) => r.height > 0)
   } catch {
-    return false
+    rects = []
   }
-  flashElement(hit.element)
+  const first = rects[0]
+  if (first) {
+    const cRect = sc.getBoundingClientRect()
+    sc.scrollTo({
+      top: Math.max(0, sc.scrollTop + first.top - cRect.top - cRect.height * 0.3),
+      behavior: 'smooth',
+    })
+  } else {
+    hit.element?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  }
+  // 命中片段覆盖层高亮（逐行方框 + 脉冲）；纯文本整节是一个 <pre>，块级背景
+  // 会把整章都染黄，所以这里用 Range 精确到引用内容本身
+  const column = sc.querySelector('.tv-column')
+  if (!highlightTextRange(hit.range, column || hit.element)) {
+    flashElement(hit.element)
+  }
   return true
 }
 
@@ -372,11 +456,21 @@ function applyPosition(pos) {
   if (legacyApplyPosition(sc, pos)) reportScroll()
 }
 
+function prev() {
+  const sc = scrollEl.value
+  if (sc) sc.scrollBy({ top: -sc.clientHeight * 0.9, behavior: 'smooth' })
+}
+
+function next() {
+  const sc = scrollEl.value
+  if (sc) sc.scrollBy({ top: sc.clientHeight * 0.9, behavior: 'smooth' })
+}
+
 onBeforeUnmount(() => {
   if (scrollTimer) clearTimeout(scrollTimer)
 })
 
-defineExpose({ getToc, jumpTo, applyLocator, applyPosition })
+defineExpose({ getToc, jumpTo, applyLocator, applyPosition, prev, next })
 </script>
 
 <style scoped>
@@ -384,7 +478,46 @@ defineExpose({ getToc, jumpTo, applyLocator, applyPosition })
   height: 100%;
   display: flex;
   flex-direction: column;
-  min-height: 200px;
+  min-height: 0;
+}
+
+.tv-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex: none;
+}
+
+.tv-progress {
+  min-width: 0;
+  max-width: 52%;
+  font-size: var(--font-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-flex {
+  flex: 1;
+}
+
+.tv-outline-hint {
+  min-width: 0;
+  max-width: 44%;
+  font-size: var(--font-2xs);
+  color: var(--text-3);
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 1px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tv-error {
@@ -408,23 +541,53 @@ defineExpose({ getToc, jumpTo, applyLocator, applyPosition })
   border: 1px solid var(--border);
 }
 
+.tv-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
 .tv-scroll {
   flex: 1;
   position: relative; /* offsetTop 相对本容器计算 */
   overflow-y: auto;
   padding: 18px 24px 60px;
+  /* 竖滚动条由悬浮导轨（ScrollRail）代替，避免双轨 */
+  scrollbar-width: none;
 }
 
-/* 阅读栏：限宽居中，收起目录后不会满屏拉宽 */
+.tv-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+/* 阅读栏：限宽居中，收起目录后不会满屏拉宽；relative 供引用高亮覆盖层定位 */
 .tv-column {
-  max-width: 880px;
+  position: relative;
+  max-width: var(--reader-width, 880px);
   margin: 0 auto;
 }
 
 .doc-section {
-  font-size: var(--font-lg);
-  line-height: 1.85;
-  color: var(--text-1);
+  font-size: var(--reader-font-size, var(--font-lg));
+  line-height: var(--reader-line-height, 1.85);
+  color: var(--reader-fg, var(--text-1));
+}
+
+/* Markdown 正文跟随纸张主题，代码块保留自身的深色配色 */
+.doc-section :deep(h1),
+.doc-section :deep(h2),
+.doc-section :deep(h3),
+.doc-section :deep(h4),
+.doc-section :deep(h5),
+.doc-section :deep(h6),
+.doc-section :deep(p),
+.doc-section :deep(li),
+.doc-section :deep(blockquote),
+.doc-section :deep(td),
+.doc-section :deep(th) {
+  color: var(--reader-fg, var(--text-1));
 }
 
 .doc-section + .doc-section {
@@ -443,17 +606,47 @@ defineExpose({ getToc, jumpTo, applyLocator, applyPosition })
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: var(--font-base);
-  line-height: 1.85;
+  font-size: var(--reader-font-size, var(--font-base));
+  line-height: var(--reader-line-height, 1.85);
   text-align: justify;
   font-family: var(--font-mono);
-  color: var(--text-1);
+  color: var(--reader-fg, var(--text-1));
 }
 
-/* 引用定位高亮 */
+/* 代码文件：编译器风格代码块（行号 + 语法着色），分块之间不画章节分隔线 */
+.doc-code :deep(.code-block) {
+  margin: 0;
+}
+
+.tv-code-mode .doc-section + .doc-section {
+  margin-top: 12px;
+  border-top: none;
+  padding-top: 0;
+}
+
+/* 跳转高亮（目录跳转等块级提示；引用定位用 textSearch.js 的覆盖层） */
 .doc-section :deep(.viewer-flash) {
-  background: rgba(255, 213, 79, 0.55);
-  border-radius: var(--radius-xs);
-  transition: background 1.2s ease;
+  background-color: rgba(255, 205, 64, 0.45);
+  border-radius: 3px;
+  box-shadow:
+    0 0 0 2px rgba(255, 179, 0, 0.85),
+    0 0 14px rgba(255, 193, 7, 0.45);
+  animation: viewer-flash-pulse 0.9s ease-in-out 2;
+}
+
+@keyframes viewer-flash-pulse {
+  0%,
+  100% {
+    background-color: rgba(255, 205, 64, 0.38);
+    box-shadow:
+      0 0 0 2px rgba(255, 179, 0, 0.7),
+      0 0 10px rgba(255, 193, 7, 0.3);
+  }
+  50% {
+    background-color: rgba(255, 205, 64, 0.65);
+    box-shadow:
+      0 0 0 3px rgba(255, 153, 0, 0.95),
+      0 0 20px rgba(255, 193, 7, 0.6);
+  }
 }
 </style>

@@ -2,7 +2,7 @@
   <div class="settings-pane">
     <div class="pane-head">
       <div class="pane-title">模型与供应商</div>
-      <div class="pane-sub">集中管理对话、视觉、检索与文档解析模型，切换立即生效</div>
+      <div class="pane-sub">对话 / 视觉 / 子代理模型的供应商与高级设置（嵌入重排与文档解析已归入「知识库」）</div>
     </div>
 
     <!-- 分组导航：单页不再从头堆到尾，一次只看一类设置 -->
@@ -13,10 +13,19 @@
       label="模型设置分组"
     />
 
-    <div class="settings-section" v-show="activeModelTab === 'chat'">
+    <div class="settings-section" v-show="activeModelTab === 'chat'" data-subtab="chat">
       <div class="section-head">
         <span class="settings-label">对话模型</span>
         <div class="section-actions">
+          <el-button
+            size="small"
+            :loading="chatTesting"
+            :disabled="!activeChatProvider"
+            title="对当前使用的对话供应商做一次真实对话探测（关思考、短超时）"
+            @click="testActiveChatConnection"
+          >
+            测试连接
+          </el-button>
           <el-dropdown trigger="click" :disabled="ioBusy" @command="onProviderMenu">
             <el-button size="small">
               更多
@@ -187,6 +196,26 @@
             />
           </div>
           <div class="field">
+            <label>上下文窗口（tokens，0=自动推断）</label>
+            <el-input-number
+              v-model="p.context_window"
+              :min="0"
+              :max="10000000"
+              :step="1024"
+              size="small"
+              controls-position="right"
+            />
+          </div>
+          <div class="field wide">
+            <label>按模型指定窗口（每行：模型通配符: tokens）</label>
+            <el-input
+              v-model="p._modelWindowsText"
+              type="textarea"
+              :rows="2"
+              placeholder="deepseek-v4*: 128000"
+            />
+          </div>
+          <div class="field">
             <label>API Key</label>
             <el-input
               v-model="p._keyInput"
@@ -254,7 +283,66 @@
       </div>
     </div>
 
-    <div class="settings-section" v-show="activeModelTab === 'vision'">
+    <div class="settings-section" v-show="activeModelTab === 'chat'" data-subtab="chat">
+      <div class="section-head">
+        <span class="settings-label">通用</span>
+      </div>
+      <div class="generic-form">
+        <div class="generic-row">
+          <span class="generic-label">回答温度</span>
+          <el-input-number v-model="temperature" :min="0" :max="2" :step="0.1" size="small" />
+          <span class="generic-hint">推荐 0.6（日常对话自然、工具调用稳定）；0 更稳定、越高越发散；供应商卡片里单独填了温度的以那里为准</span>
+        </div>
+      </div>
+    </div>
+    <div class="settings-section" v-show="activeModelTab === 'tasks'" data-subtab="tasks">
+      <div class="section-head">
+        <span class="settings-label">辅助任务模型（全部模型调用点）</span>
+        <span class="provider-flex"></span>
+        <el-tag size="small" effect="plain">默认 / 推荐：跟随主对话模型</el-tag>
+      </div>
+      <div class="settings-tip">
+        以下每个模型调用点都可单独指定模型；留空（默认，也是推荐值）会跟随当前主对话供应商的默认模型
+        <template v-if="activeChatProviderForModels">（{{ activeChatProviderForModels.name }} · {{ activeChatProviderForModels.model || '未设默认模型' }}）</template>。
+        切换供应商后若旧模型不在当前供应商模型列表中，后端会自动回退主模型，不再因模型不存在而整批 400。
+      </div>
+      <div class="generic-form">
+        <div v-for="row in taskModelRows" :key="row.key" class="generic-row">
+          <span class="generic-label">{{ row.label }}</span>
+          <el-select
+            :model-value="row.value"
+            clearable
+            filterable
+            size="small"
+            class="generic-select"
+            placeholder="跟随主对话模型（推荐）"
+            @update:model-value="row.set"
+          >
+            <el-option
+              v-for="m in activeChatModelOptions"
+              :key="m"
+              :label="m"
+              :value="m"
+            />
+          </el-select>
+          <span class="generic-hint">默认：跟随主对话模型 · 推荐：跟随主对话模型</span>
+          <el-tag
+            v-if="taskModelUnsafe(row.value)"
+            size="small"
+            type="warning"
+            effect="plain"
+          >
+            当前供应商无此模型，将回退主模型
+          </el-tag>
+        </div>
+      </div>
+      <div class="settings-tip">
+        其它模型调用点（均已可配置）：主对话模型见「对话模型」；子代理见「子代理」；视觉识别与 OCR VLM 兜底见「视觉」；
+        嵌入 / 重排模型与文档解析见「知识库」；提示词 A/B 试跑沿用主对话模型。
+      </div>
+    </div>
+
+    <div class="settings-section" v-show="activeModelTab === 'vision'" data-subtab="vision">
       <div class="section-head">
         <span class="settings-label">视觉模型（识图 / OCR）</span>
         <el-button size="small" type="primary" plain @click="openProviderDialog('vision')">
@@ -352,7 +440,7 @@
       </div>
     </div>
 
-    <div class="settings-section" v-show="activeModelTab === 'agents'">
+    <div class="settings-section" v-show="activeModelTab === 'agents'" data-subtab="agents">
       <div class="section-head">
         <span class="settings-label">子代理类型（提示词 / 工具 / 模型 / 预算）</span>
         <span class="provider-flex"></span>
@@ -582,163 +670,7 @@
       </template>
     </el-dialog>
 
-    <div class="settings-section" v-show="activeModelTab === 'retrieval'">
-      <div class="section-head">
-        <span class="settings-label">嵌入模型（Embedding）</span>
-      </div>
-      <div class="generic-form">
-        <div class="generic-row">
-          <span class="generic-label">提供方式</span>
-          <el-radio-group v-model="embeddingProvider" size="small">
-            <el-radio-button value="local">本地 BGE</el-radio-button>
-            <el-radio-button value="api">API</el-radio-button>
-          </el-radio-group>
-        </div>
-        <template v-if="embeddingProvider === 'api'">
-          <div class="generic-row">
-            <span class="generic-label">Base URL</span>
-            <el-input
-              v-model="embeddingApi.base_url"
-              size="small"
-              placeholder="https://api.siliconflow.cn/v1"
-              class="generic-select"
-            />
-          </div>
-          <div class="generic-row">
-            <span class="generic-label">模型</span>
-            <el-input
-              v-model="embeddingApi.model"
-              size="small"
-              placeholder="BAAI/bge-m3（留空用供应商默认）"
-              class="generic-select"
-            />
-          </div>
-          <div class="generic-row">
-            <span class="generic-label">API Key</span>
-            <el-input
-              v-model="embeddingApi.api_key"
-              type="password"
-              show-password
-              size="small"
-              :placeholder="embeddingApi._masked ? `已设置 ${embeddingApi._masked}（留空保持不变）` : '未设置'"
-              class="generic-select"
-            />
-          </div>
-        </template>
-        <div v-else class="settings-tip">
-          使用本地 BGE 模型（bge-base-zh-v1.5，768 维），无需网络与密钥；
-          切换为 API 后需点击下方「保存」并重建索引。
-        </div>
-      </div>
-    </div>
-
-    <div class="settings-section" v-show="activeModelTab === 'retrieval'">
-      <div class="section-head">
-        <span class="settings-label">重排序模型（Reranker）</span>
-      </div>
-      <div class="generic-form">
-        <div class="generic-row">
-          <span class="generic-label">提供方式</span>
-          <el-radio-group v-model="rerankerProvider" size="small">
-            <el-radio-button value="local">本地 BGE</el-radio-button>
-            <el-radio-button value="api">API</el-radio-button>
-          </el-radio-group>
-        </div>
-        <template v-if="rerankerProvider === 'api'">
-          <div class="generic-row">
-            <span class="generic-label">Base URL</span>
-            <el-input
-              v-model="rerankerApi.base_url"
-              size="small"
-              placeholder="https://api.siliconflow.cn/v1"
-              class="generic-select"
-            />
-          </div>
-          <div class="generic-row">
-            <span class="generic-label">模型</span>
-            <el-input
-              v-model="rerankerApi.model"
-              size="small"
-              placeholder="BAAI/bge-reranker-v2-m3（留空用供应商默认）"
-              class="generic-select"
-            />
-          </div>
-          <div class="generic-row">
-            <span class="generic-label">API Key</span>
-            <el-input
-              v-model="rerankerApi.api_key"
-              type="password"
-              show-password
-              size="small"
-              :placeholder="rerankerApi._masked ? `已设置 ${rerankerApi._masked}（留空保持不变）` : '未设置'"
-              class="generic-select"
-            />
-          </div>
-        </template>
-        <div v-else class="settings-tip">
-          使用本地 BGE 重排序模型（bge-reranker-v2-m3），无需网络与密钥。
-        </div>
-      </div>
-    </div>
-
-    <div class="settings-section" v-show="activeModelTab === 'docs'">
-      <div class="section-head">
-        <span class="settings-label">文档解析</span>
-      </div>
-      <div class="generic-form">
-        <div class="generic-row">
-          <span class="generic-label">PDF 解析模式</span>
-          <el-select v-model="pdfParseBackend" size="small" class="generic-select">
-            <el-option label="自动（按文件画像）" value="auto" />
-            <el-option label="仅原生文本解析" value="pymupdf" />
-            <el-option label="复杂文档走 PP-StructureV3" value="paddle" />
-          </el-select>
-        </div>
-        <div class="generic-row">
-          <span class="generic-label">OCR Worker 懒启动</span>
-          <el-switch v-model="paddleLazyStart" />
-        </div>
-        <div class="generic-row">
-          <span class="generic-label">Worker 空闲退出（秒，0=不退出）</span>
-          <el-input-number
-            v-model="paddleIdleSeconds"
-            :min="0"
-            :max="7200"
-            :step="60"
-            size="small"
-          />
-        </div>
-        <div class="generic-row">
-          <span class="generic-label">Worker 单进程页数上限（0=不限）</span>
-          <el-input-number
-            v-model="paddlePagesPerProcess"
-            :min="0"
-            :max="5000"
-            :step="50"
-            size="small"
-          />
-        </div>
-        <div class="generic-row">
-          <span class="generic-label">低置信/空页 VLM 兜底</span>
-          <el-switch v-model="vlmFallback" />
-        </div>
-        <div class="generic-row">
-          <span class="generic-label">知识库图片问答（视觉辅助）</span>
-          <el-switch v-model="kbVisionEnabled" />
-        </div>
-        <div v-if="kbVisionEnabled" class="generic-row">
-          <span class="generic-label">单次最多送图数</span>
-          <el-input-number v-model="kbVisionMaxImages" :min="1" :max="6" size="small" />
-        </div>
-        <div class="settings-tip">
-          Worker 默认 CPU；懒启动后首次复杂解析需 20–40 秒预热，空闲到点自动退出释放内存。
-          VLM 兜底需要配置视觉模型，仅对 OCR 置信度低或近空页调用。
-          知识库图片问答仅对图形/图表类问题触发，最多送设定张数给视觉模型。
-        </div>
-      </div>
-    </div>
-
-    <div class="settings-section" v-show="activeModelTab === 'advanced'">
+    <div class="settings-section" v-show="activeModelTab === 'advanced'" data-subtab="advanced">
       <div class="section-head">
         <span class="settings-label">GPU 模型生命周期</span>
       </div>
@@ -759,16 +691,6 @@
         </div>
         <div class="settings-tip">
           释放后下次检索/记忆召回自动重载（首次可能增加 1–10 秒）；记忆与检索共用 BGE，建议不少于 30 分钟。
-        </div>
-      </div>
-    </div>
-
-    <div class="settings-section" v-show="activeModelTab === 'advanced'">
-      <div class="settings-label">通用</div>
-      <div class="generic-form">
-        <div class="generic-row">
-          <span class="generic-label">回答温度</span>
-          <el-input-number v-model="temperature" :min="0" :max="2" :step="0.1" size="small" />
         </div>
       </div>
     </div>
@@ -835,6 +757,24 @@
             <el-input
               v-model="providerForm.visionModelsText"
               placeholder="deepseek-v4.1-flash, *-vl-*"
+            />
+          </el-form-item>
+          <el-form-item label="上下文窗口（tokens，0=自动推断）">
+            <el-input-number
+              v-model="providerForm.contextWindow"
+              :min="0"
+              :max="10000000"
+              :step="1024"
+              controls-position="right"
+              style="width: 100%"
+            />
+          </el-form-item>
+          <el-form-item label="按模型指定窗口（每行：模型通配符: tokens）">
+            <el-input
+              v-model="providerForm.modelWindowsText"
+              type="textarea"
+              :rows="2"
+              placeholder="deepseek-v4*: 128000"
             />
           </el-form-item>
           <el-form-item label="思考模式（DeepSeek V4 等支持）">
@@ -904,6 +844,7 @@
 <script setup>
 /**
  * 设置页 · 模型与供应商面板（从 App.vue 抽出，2026-10-09 设置页拆分）。
+ * 2026-12-21 按信息架构拆分：嵌入/重排模型与文档解析移入 KnowledgePane（知识库 Tab）。
  * 全部状态与操作来自 useModelSettings（App.vue provide）；
  * 供应商新增对话框随本面板走（append-to-body 已传送，不受 v-show 影响）。
  */
@@ -914,10 +855,8 @@ import {
   ChatDotRound,
   Connection,
   Delete,
-  Document,
   Picture,
   Plus,
-  Search,
   Setting,
 } from '@element-plus/icons-vue'
 import {
@@ -938,18 +877,15 @@ const {
   activeVisionId,
   chatProviders,
   visionProviders,
+  activeChatModelOptions,
+  activeChatProviderForModels,
+  agentTitleModel,
+  agentSummaryModel,
+  agentSuggestionModel,
+  ragRewriteModel,
+  permissionClassifierModel,
+  kbAutoMetaModel,
   temperature,
-  embeddingProvider,
-  embeddingApi,
-  rerankerProvider,
-  rerankerApi,
-  pdfParseBackend,
-  paddleLazyStart,
-  paddleIdleSeconds,
-  paddlePagesPerProcess,
-  vlmFallback,
-  kbVisionEnabled,
-  kbVisionMaxImages,
   gpuIdleEnabled,
   gpuIdleMinutes,
   modelSaving,
@@ -981,10 +917,100 @@ function onProviderImportFile(event) {
   event.target.value = '' // 允许重复选择同一文件
 }
 
+// ---------------- 当前供应商连接测试（真实对话 ping） ----------------
+
+const chatTesting = ref(false)
+const activeChatProvider = computed(
+  () =>
+    chatProviders.value.find((p) => p.id === activeChatId.value) ||
+    chatProviders.value.find((p) => p.enabled),
+)
+
+async function testActiveChatConnection() {
+  const provider = activeChatProvider.value
+  if (!provider) {
+    ElMessage.warning('请先添加并启用一个对话供应商')
+    return
+  }
+  chatTesting.value = true
+  try {
+    await testProviderCard(provider)
+    const result = provider._testResult || {}
+    if (result.ok) {
+      const models = result.models_count
+        ? `，可用模型 ${result.models_count} 个`
+        : ''
+      ElMessage.success(`连接正常：${result.latency_ms} ms${models}`)
+    } else {
+      ElMessage.error(`连接失败：${result.error || '未知错误'}`)
+    }
+  } finally {
+    chatTesting.value = false
+  }
+}
+
 // ---------------- 分组导航 / 供应商卡片 ----------------
 
 /** 当前展示的设置分组（记住上次选择由 SettingsSubnav 负责） */
 const activeModelTab = ref('chat')
+
+/** 任务模型行：每项独立模型，空 = 跟随主对话模型（默认/推荐） */
+const taskModelRows = computed(() => [
+  {
+    key: 'agent_title_model',
+    label: '会话标题',
+    value: agentTitleModel.value,
+    set: (value) => {
+      agentTitleModel.value = String(value || '').trim()
+    },
+  },
+  {
+    key: 'agent_summary_model',
+    label: '上下文摘要 / 压缩',
+    value: agentSummaryModel.value,
+    set: (value) => {
+      agentSummaryModel.value = String(value || '').trim()
+    },
+  },
+  {
+    key: 'agent_suggestion_model',
+    label: '欢迎页 / 下一步建议',
+    value: agentSuggestionModel.value,
+    set: (value) => {
+      agentSuggestionModel.value = String(value || '').trim()
+    },
+  },
+  {
+    key: 'rag_rewrite_model',
+    label: '知识库查询扩展 / 改写',
+    value: ragRewriteModel.value,
+    set: (value) => {
+      ragRewriteModel.value = String(value || '').trim()
+    },
+  },
+  {
+    key: 'kb_auto_meta_model',
+    label: '文档 AI 元数据',
+    value: kbAutoMetaModel.value,
+    set: (value) => {
+      kbAutoMetaModel.value = String(value || '').trim()
+    },
+  },
+  {
+    key: 'permission_classifier_model',
+    label: '权限分类器（auto 辅助）',
+    value: permissionClassifierModel.value,
+    set: (value) => {
+      permissionClassifierModel.value = String(value || '').trim()
+    },
+  },
+])
+
+function taskModelUnsafe(value) {
+  const model = String(value || '').trim()
+  if (!model || !activeChatModelOptions.value.length) return false
+  return !activeChatModelOptions.value.includes(model)
+}
 
 /** 供应商卡片：默认收起，只看摘要；点卡片/编辑展开全部字段 */
 function toggleProvider(p) {
@@ -1024,6 +1050,12 @@ const modelTabs = computed(() => [
     badge: chatProviders.value.length || '',
   },
   {
+    key: 'tasks',
+    label: '任务模型',
+    icon: ChatDotRound,
+    badge: '',
+  },
+  {
     key: 'vision',
     label: '视觉',
     icon: Picture,
@@ -1035,8 +1067,6 @@ const modelTabs = computed(() => [
     icon: Connection,
     badge: agentTypes.value.length || '',
   },
-  { key: 'retrieval', label: '检索', icon: Search, badge: '' },
-  { key: 'docs', label: '文档解析', icon: Document, badge: '' },
   { key: 'advanced', label: '高级', icon: Setting, badge: '' },
 ])
 const agentMeta = ref({

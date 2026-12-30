@@ -54,6 +54,51 @@ _BG_MAX_POLL_BYTES = 16000
 _BG_MAX_WAIT_MS = 30000
 
 
+# 进程退出中：watcher 不再把终态写成 killed（交给下次启动对账标 interrupted/backend_restart）
+_BG_SHUTTING_DOWN = False
+
+
+def _proc_svc():
+    from .. import session_processes
+
+    return session_processes
+
+
+def _start_watcher(job_id: str, proc: subprocess.Popen) -> None:
+    """等待进程结束并同步终态到 session_processes（模型之后读 bash_output 再转 delivered）。"""
+
+    def _watch() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            return
+        if _BG_SHUTTING_DOWN:
+            return
+        with _BG_LOCK:
+            job = _BG_JOBS.get(job_id)
+            if job is None or job.proc is not proc:
+                return
+            status = job.status
+            rc = proc.poll()
+            duration_ms = int(max(0.0, time.time() - job.started) * 1000)
+        if status == "running":
+            return
+        try:
+            _proc_svc().sync_bash_bg_terminal(
+                job_id,
+                tool_status=status,
+                exit_code=rc,
+                delivered=False,
+                duration_ms=duration_ms,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("后台任务 watcher 落表失败：%s", exc)
+
+    threading.Thread(
+        target=_watch, daemon=True, name=f"bg-watch-{job_id}"
+    ).start()
+
+
 @dataclass
 class _BgJob:
     id: str
@@ -66,6 +111,7 @@ class _BgJob:
     offset: int = 0
     killed: bool = False
     timed_out: bool = False
+    cwd: str = ""
 
     @property
     def status(self) -> str:
@@ -96,9 +142,14 @@ def _bg_cleanup_locked() -> None:
             _kill_process_tree(job.proc)
         if job.proc.poll() is not None and age > _BG_RETAIN_S:
             try:
-                job.log_path.unlink()
-            except OSError:
-                pass
+                keep_pending = _BG_SHUTTING_DOWN is False and _proc_svc().bg_log_still_needed(jid)
+            except Exception:
+                keep_pending = False
+            if not keep_pending:
+                try:
+                    job.log_path.unlink()
+                except OSError:
+                    pass
             _BG_JOBS.pop(jid, None)
 
 
@@ -108,6 +159,108 @@ def _bg_clamp_seconds(value) -> int:
     except (TypeError, ValueError):
         seconds = _BG_DEFAULT_MAX_S
     return max(1, min(_BG_MAX_ALLOWED_S, seconds))
+
+
+def _bg_permission_check(
+    settings,
+    command: str,
+    cwd: str,
+    project_dir: str | None,
+    conv_id: int | None,
+) -> dict | None:
+    """后台任务启动前的统一权限判定（权限模型 v2 · Phase 2）。
+
+    与主 tools 节点共用同一 PermissionEngine / 策略快照：能力（exec）、模式
+    （readonly/plan_only 拦截）、规则、工作区信任、T0/T2/T3 与策略快照继承。
+    经 tools 节点审批/放行的调用（当前线程已授权上下文匹配）直接放行；
+    未经审批的直接调用遇到 ask/deny 一律拒绝（后台任务不弹卡，不静默执行）。
+    返回 None = 允许；否则返回拒绝结果 dict。
+    """
+    from ..permission.audit import record_decision
+    from ..permission.engine import (
+        PermissionEngine,
+        PolicyContext,
+        build_policy_snapshot,
+        get_current_snapshot,
+        is_call_authorized,
+    )
+
+    workspace = _resolve_workspace(settings, project_dir)
+    snapshot = get_current_snapshot()
+    if not isinstance(snapshot, dict) or not snapshot.get("mode"):
+        snapshot = build_policy_snapshot(
+            settings,
+            workspace=workspace,
+            conversation_id=conv_id,
+            plan_only=bool(getattr(settings, "plan_only", False)),
+        )
+    else:
+        snapshot = dict(snapshot)
+    plan_only = bool(snapshot.get("plan_only"))
+    engine = PermissionEngine(settings, snapshot)
+    try:
+        decision = engine.evaluate(
+            PolicyContext(
+                tool="bash_background",
+                args={"command": command, "cwd": cwd},
+                settings=settings,
+                workspace=workspace,
+                snapshot=snapshot,
+                plan_only=plan_only,
+                conversation_id=conv_id,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - 判定失败按拒绝处理（fail-closed）
+        logger.warning("后台任务权限判定失败：%s", exc)
+        return {
+            "error": f"后台任务未启动：权限判定失败（{exc}）",
+            "summary": "后台任务被权限策略拦截",
+            "permission": "denied",
+        }
+    if decision.outcome == "allow":
+        return None
+    if decision.outcome == "ask" and is_call_authorized(
+        "bash_background", {"command": command, "cwd": cwd}
+    ):
+        return None
+    reason = decision.reason or (
+        "需要人工确认后才能启动后台任务"
+        if decision.outcome == "ask"
+        else "该后台命令被权限策略拒绝"
+    )
+    try:
+        record_decision(
+            settings,
+            tool="bash_background",
+            decision="deny" if decision.outcome == "deny" else "ask",
+            policy_source=decision.policy_source,
+            risk=decision.risk,
+            reason=reason,
+            conversation_id=conv_id,
+            args={"command": command, "cwd": cwd},
+            extra={
+                "capability": decision.capability,
+                "reason_code": decision.reason_code,
+            },
+        )
+    except Exception:  # noqa: BLE001 - 审计失败不影响拒绝
+        pass
+    permission = (
+        "readonly_denied"
+        if decision.policy_source == "readonly_mode"
+        else "plan_only"
+        if decision.policy_source == "plan_only"
+        else "denied"
+        if decision.outcome == "deny"
+        else "needs_approval"
+    )
+    return {
+        "error": f"后台任务未启动：{reason}",
+        "summary": "后台任务被权限策略拦截",
+        "permission": permission,
+        "policy_source": decision.policy_source,
+        "reason_code": decision.reason_code,
+    }
 
 
 def _bg_start(
@@ -125,6 +278,9 @@ def _bg_start(
         return {"error": "命令不能为空", "summary": "后台命令不能为空"}
     if conv_id is None:
         return {"error": "后台任务需要已有会话", "summary": "后台任务需要已有会话"}
+    blocked = _bg_permission_check(settings, command, cwd, project_dir, conv_id)
+    if blocked is not None:
+        return blocked
     sandbox = str(
         sandbox_override
         if sandbox_override is not None
@@ -173,10 +329,13 @@ def _bg_start(
         argv = _bash_argv(command, settings)
         log = open(log_path, "wb")
         try:
+            from ..permission.env import build_subprocess_env
+
             proc = subprocess.Popen(
                 argv if argv else command,
                 shell=argv is None,
                 cwd=workdir,
+                env=build_subprocess_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -195,15 +354,31 @@ def _bg_start(
             return {"error": str(exc), "summary": f"后台任务启动失败：{exc}"}
         finally:
             log.close()
+        started_at = time.time()
         _BG_JOBS[jid] = _BgJob(
             id=jid,
             conv_id=conv_id,
             command=command,
             proc=proc,
             log_path=log_path,
-            started=time.time(),
+            started=started_at,
+            max_seconds=max_seconds,
+            cwd=str(workdir),
+        )
+    try:
+        _proc_svc().sync_bash_bg_start(
+            job_id=jid,
+            conv_id=conv_id,
+            command=command,
+            cwd=str(workdir),
+            pid=proc.pid,
+            log_path=log_path,
+            started_at=started_at,
             max_seconds=max_seconds,
         )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("后台任务登记落表失败：%s", exc)
+    _start_watcher(jid, proc)
     timer = threading.Timer(max_seconds, _bg_expire, args=(jid,))
     timer.daemon = True
     timer.start()
@@ -230,6 +405,7 @@ def _bg_register_existing(
     started: float,
     offset: int = 0,
     max_seconds: int = _BG_DEFAULT_MAX_S,
+    cwd: str = "",
 ) -> str | None:
     """把已存在的进程（前台超时）登记为后台任务；超限返回 None。"""
     if conv_id is None:
@@ -255,7 +431,22 @@ def _bg_register_existing(
             started=started,
             max_seconds=max_seconds,
             offset=max(0, int(offset or 0)),
+            cwd=str(cwd or ""),
         )
+    try:
+        _proc_svc().sync_bash_bg_start(
+            job_id=job_id,
+            conv_id=conv_id,
+            command=command,
+            cwd=str(cwd or ""),
+            pid=proc.pid,
+            log_path=log_path,
+            started_at=started,
+            max_seconds=max_seconds,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("后台任务登记落表失败：%s", exc)
+    _start_watcher(job_id, proc)
     timer = threading.Timer(max_seconds, _bg_expire, args=(job_id,))
     timer.daemon = True
     timer.start()
@@ -294,10 +485,24 @@ def _bg_read(conv_id: int | None, job_id: str, wait_ms: int = 0) -> dict:
         if size > _BG_MAX_LOG_BYTES:
             job.timed_out = True
             _kill_process_tree(job.proc)
+            oversized_error = (
+                f"后台任务输出超过 {_BG_MAX_LOG_BYTES // (1024 * 1024)}MB，已终止"
+            )
+            try:
+                _proc_svc().sync_bash_bg_terminal(
+                    job_id,
+                    tool_status="timeout",
+                    exit_code=job.proc.poll(),
+                    error=oversized_error,
+                    delivered=True,
+                    duration_ms=int(max(0.0, time.time() - job.started) * 1000),
+                )
+            except Exception:
+                pass
             return {
                 "job_id": job_id,
                 "status": "timeout",
-                "error": f"后台任务输出超过 {_BG_MAX_LOG_BYTES // (1024 * 1024)}MB，已终止",
+                "error": oversized_error,
                 "summary": "后台任务输出过大已终止",
             }
         output = ""
@@ -314,6 +519,19 @@ def _bg_read(conv_id: int | None, job_id: str, wait_ms: int = 0) -> dict:
         rc = job.proc.poll()
         has_more = size > job.offset
         elapsed = round(time.time() - job.started, 1)
+        exact_duration_ms = int(max(0.0, time.time() - job.started) * 1000)
+    if status != "running":
+        # 模型已从 bash_output 读到终态 → 通知标记 delivered，不再进 D 块
+        try:
+            _proc_svc().sync_bash_bg_terminal(
+                job_id,
+                tool_status=status,
+                exit_code=rc,
+                delivered=True,
+                duration_ms=exact_duration_ms,
+            )
+        except Exception:
+            pass
     if status == "running":
         summary = f"后台任务运行中（已 {elapsed}s）"
         if not output:
@@ -349,6 +567,18 @@ def _bg_kill(conv_id: int | None, job_id: str) -> dict:
         rc = job.proc.poll()
         status = job.status
         elapsed = round(time.time() - job.started, 1)
+        duration_ms = int(max(0.0, time.time() - job.started) * 1000)
+    if status != "running":
+        try:
+            _proc_svc().sync_bash_bg_terminal(
+                job_id,
+                tool_status=status,
+                exit_code=rc,
+                delivered=False,
+                duration_ms=duration_ms,
+            )
+        except Exception:
+            pass
     return {
         "job_id": job_id,
         "status": status,
@@ -360,14 +590,34 @@ def _bg_kill(conv_id: int | None, job_id: str) -> dict:
 
 def _bg_expire(job_id: str) -> None:
     """单任务寿命兜底：即使模型不再轮询，也按时杀掉防孤儿。"""
+    status = None
+    rc = None
+    duration_ms = 0
     with _BG_LOCK:
         job = _BG_JOBS.get(job_id)
-        if job is not None and job.proc.poll() is None:
-            job.timed_out = True
-            _kill_process_tree(job.proc)
+        if job is not None:
+            if job.proc.poll() is None:
+                job.timed_out = True
+                _kill_process_tree(job.proc)
+            status = job.status
+            rc = job.proc.poll()
+            duration_ms = int(max(0.0, time.time() - job.started) * 1000)
+    if status and status != "running" and not _BG_SHUTTING_DOWN:
+        try:
+            _proc_svc().sync_bash_bg_terminal(
+                job_id,
+                tool_status=status,
+                exit_code=rc,
+                delivered=False,
+                duration_ms=duration_ms,
+            )
+        except Exception:
+            pass
 
 
 def _bg_kill_all() -> None:
+    global _BG_SHUTTING_DOWN
+    _BG_SHUTTING_DOWN = True
     with _BG_LOCK:
         jobs = list(_BG_JOBS.values())
     for job in jobs:

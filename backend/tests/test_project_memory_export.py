@@ -9,14 +9,20 @@ class FakeSettings:
     project_memory_file = ""
 
 
-def _mem(i: int, category: str, content: str, updated: str = "2026-09-21T10:00:00"):
+def _mem(
+    i: int,
+    category: str,
+    content: str,
+    updated: str = "2026-09-21T10:00:00",
+    created: str | None = None,
+):
     return {
         "id": i,
         "content": content,
         "category": category,
         "status": "active",
         "source_conversation_id": None,
-        "created_at": updated,
+        "created_at": created or updated,
         "updated_at": updated,
     }
 
@@ -129,3 +135,31 @@ def test_export_unchanged_content_not_rewritten(tmp_path, monkeypatch):
     res = pm.export_project_memory(FakeSettings(), None)
     assert res.get("unchanged") is True
     assert path.read_text(encoding="utf-8") == first
+
+
+def test_export_section_fairness_across_categories(tmp_path, monkeypatch):
+    """偏好/项目条目再多，也不能把同节的 profile/decision 挤光。"""
+    memories = [_mem(i, "preference", f"偏好 {i}") for i in range(1, 16)]
+    memories.append(_mem(100, "profile", "画像是学生", created="2026-01-01T10:00:00"))
+    memories += [_mem(200 + i, "project", f"项目 {i}") for i in range(1, 17)]
+    memories.append(_mem(300, "decision", "决定用 Vue", created="2026-01-01T10:00:00"))
+    path = _prepare(tmp_path, monkeypatch, memories)
+    pm.export_project_memory(FakeSettings(), None)
+    text = path.read_text(encoding="utf-8")
+
+    pref_section = text[text.index("## 偏好与习惯") : text.index("## 经验与教训")]
+    assert "偏好 15" in pref_section and "画像是学生" in pref_section
+    proj_section = text[text.index("## 项目与工作") : text.index("## 偏好与习惯")]
+    assert "项目 16" in proj_section and "决定用 Vue" in proj_section
+
+
+def test_export_orders_within_category_by_created_at(tmp_path, monkeypatch):
+    """按录入时间倒序（不是 updated_at 编辑时间）。"""
+    memories = [
+        _mem(1, "project", "旧事实", created="2026-01-01T10:00:00", updated="2026-12-01T10:00:00"),
+        _mem(2, "project", "新事实", created="2026-06-01T10:00:00", updated="2026-06-01T10:00:00"),
+    ]
+    path = _prepare(tmp_path, monkeypatch, memories)
+    pm.export_project_memory(FakeSettings(), None)
+    text = path.read_text(encoding="utf-8")
+    assert text.index("新事实") < text.index("旧事实")

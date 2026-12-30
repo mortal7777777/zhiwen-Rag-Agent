@@ -39,10 +39,11 @@ def _check_opensearch(timeout: float = 2.0) -> dict:
     settings = get_settings()
     started = time.perf_counter()
     try:
-        from ..network import make_httpx_client
+        from ..extensions import resolve_opensearch_url
+        from ..network import make_local_client
 
-        url = settings.opensearch_url.rstrip("/") + "/_cluster/health"
-        with make_httpx_client(timeout=timeout) as client:
+        url = resolve_opensearch_url(settings).rstrip("/") + "/_cluster/health"
+        with make_local_client(timeout=timeout) as client:
             response = client.get(url)
             response.raise_for_status()
             data = response.json()
@@ -56,7 +57,19 @@ def _check_opensearch(timeout: float = 2.0) -> dict:
 
 
 def _dependencies() -> dict:
-    return {"mysql": _check_mysql(), "opensearch": _check_opensearch()}
+    from ..capabilities import capability_enabled
+
+    checks = {"mysql": _check_mysql()}
+    if capability_enabled("knowledge_base", get_settings()):
+        checks["opensearch"] = _check_opensearch()
+    else:
+        # 知识库扩展关闭时 OpenSearch 不再是核心依赖；保留键便于前端/运维识别
+        checks["opensearch"] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "knowledge_base_disabled",
+        }
+    return checks
 
 
 @router.get("/livez")
@@ -67,7 +80,7 @@ def livez() -> dict:
 
 @router.get("/readyz")
 def readyz():
-    """就绪探针：MySQL + OpenSearch 都可用才 200；否则 503。"""
+    """就绪探针：MySQL 必查；知识库启用时还需 OpenSearch。"""
     checks = _dependencies()
     ready = all(item.get("ok") for item in checks.values())
     payload = {"status": "ok" if ready else "degraded", "checks": checks}

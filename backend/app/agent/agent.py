@@ -31,6 +31,7 @@ from ..runtime_config import (
     chat_provider_config,
     effective,
     get_providers,
+    resolve_task_model_name,
     thinking_extra_body,
     thinking_param,
 )
@@ -49,6 +50,8 @@ class AgentService:
         self._chat: BaseChatModel | None = None
         self._chat_plain: BaseChatModel | None = None
         self._title_chat: BaseChatModel | None = None
+        self._summary_chat: BaseChatModel | None = None
+        self._suggestion_chat: BaseChatModel | None = None
         self._subagent_models: dict[tuple, BaseChatModel] = {}
         self._context: ContextService | None = None
         self._vision = None
@@ -106,23 +109,40 @@ class AgentService:
             )
         return self._chat_plain
 
+    def _build_task_chat(self, setting_key: str) -> BaseChatModel:
+        """构建辅助任务模型：空设置跟随主对话供应商默认模型；非法模型回退默认。"""
+        cfg = chat_provider_config(self.settings) or {}
+        model = resolve_task_model_name(self.settings, setting_key, cfg)
+        return build_chat_model(
+            cfg,
+            model=model or None,
+            temperature=0.0,
+            timeout=60,
+            # 标题/摘要/记忆/建议等辅助调用关闭思考：更快更省，且不影响主循环
+            thinking={"type": "disabled"},
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+
     @property
     def title_chat(self) -> BaseChatModel:
         """会话标题生成模型（低温，结果稳定）。"""
         if self._title_chat is None:
-            cfg = chat_provider_config(self.settings) or {}
-            self._title_chat = build_chat_model(
-                cfg,
-                model=effective(self.settings, "agent_title_model")
-                or cfg.get("model")
-                or "deepseek-v4-flash",
-                temperature=0.0,
-                timeout=60,
-                # 标题/摘要等辅助调用关闭思考：更快更省，且不影响主循环
-                thinking={"type": "disabled"},
-                extra_body={"thinking": {"type": "disabled"}},
-            )
+            self._title_chat = self._build_task_chat("agent_title_model")
         return self._title_chat
+
+    @property
+    def summary_chat(self) -> BaseChatModel:
+        """上下文摘要 / 轨迹压缩模型（独立设置，默认跟随主模型）。"""
+        if self._summary_chat is None:
+            self._summary_chat = self._build_task_chat("agent_summary_model")
+        return self._summary_chat
+
+    @property
+    def suggestion_chat(self) -> BaseChatModel:
+        """欢迎页 / 下一步建议生成模型（独立设置，默认跟随主模型）。"""
+        if self._suggestion_chat is None:
+            self._suggestion_chat = self._build_task_chat("agent_suggestion_model")
+        return self._suggestion_chat
 
     def subagent_chat_model(
         self,
@@ -197,6 +217,8 @@ class AgentService:
         self._chat = None
         self._chat_plain = None
         self._title_chat = None
+        self._summary_chat = None
+        self._suggestion_chat = None
         self._subagent_models = {}
         self._context = None
         self._vision = None
@@ -206,14 +228,18 @@ class AgentService:
         self._chat = None
         self._chat_plain = None
         self._title_chat = None
+        self._summary_chat = None
+        self._suggestion_chat = None
         self._subagent_models = {}
         self._context = None
 
     @property
     def context(self) -> ContextService:
-        """上下文工程服务：摘要 / 记忆 / 规划（使用低温模型保证稳定）。"""
+        """上下文工程服务：摘要（summary_chat）；旧记忆模型链路已停用（D10）。"""
         if self._context is None:
-            self._context = ContextService(self.settings, self.title_chat)
+            self._context = ContextService(
+                self.settings, self.summary_chat, memory_chat=None
+            )
         return self._context
 
     @property

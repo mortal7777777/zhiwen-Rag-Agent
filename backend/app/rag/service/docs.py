@@ -20,6 +20,7 @@ from langchain_core.documents import Document
 from ...config import Settings
 from ...monitoring import metrics
 from ..embeddings import LocalBGEEmbeddings
+from ..index_compat import evaluate_index_compat
 from ..loader import SUPPORTED_SUFFIXES, list_data_files, load_documents
 from ..llm import DeepSeekChat
 from ..query_expander import QueryExpander
@@ -42,13 +43,19 @@ from ..splitter import build_parent_child_splitters
 from ..store import IDX_SCHEMA_VERSION, OpenSearchStore, slugify
 from ..dedup import DedupChecker
 from ..versioning import archive_file, validate_version_no
-from ...runtime_config import chat_provider_config, effective
+from ...runtime_config import (
+    active_embedding_entry,
+    chat_provider_config,
+    effective,
+    embedding_entry_alias,
+    embedding_model_entries,
+)
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
-from .base import UploadOutcome
+from .base import IndexRebuildInProgress, UploadOutcome
 
 class DocsMixin:
     def ask(self, question: str, history: list[dict] | None = None) -> dict:
@@ -137,6 +144,7 @@ class DocsMixin:
           旧文件移到 data_versions/ 归档（archived 元数据交 API 层落库）；
         - defer_index=True：只落盘不做增量索引（大 PDF 解析+嵌入可达分钟级，
           HTTP 请求不该挂住；调用方随后调 start_background_ingest 后台执行）。
+          该路径不参与 index_lock 串行（只抢上传短锁），后台入库进行中也能继续上传。
         """
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         # 先读字节 + 校验（路径穿越/格式）
@@ -156,64 +164,101 @@ class DocsMixin:
         if len(set(names)) != len(names):
             raise ValueError("批量上传中包含同名文件，请逐个上传")
 
-        with self.index_lock():
-            # 冲突检测（锁内执行，消 TOCTOU）
-            checks: list[dict] = []
-            for filename, raw in items:
-                conflicts = self.dedup.check(filename, raw)
-                checks.append({"file_name": filename, "conflicts": conflicts})
-
-            if dry_run:
-                return UploadOutcome(mode="dry_run", conflicts=checks)
-
-            same_name_checks = [
-                c
-                for c in checks
-                if any(x["kind"] == "same_name" for x in c["conflicts"])
-            ]
-            has_any = any(c["conflicts"] for c in checks)
-            if has_any and conflict_policy != "proceed":
-                return UploadOutcome(mode="conflict", conflicts=checks)
-            if len(same_name_checks) >= 2:
-                raise ValueError("批量上传包含多个同名文件，请逐个上传")
-            if same_name_checks and not (archive_version_no or "").strip():
-                raise ValueError("同名文件重传需要指定归档版本号")
-
-            archived: list[dict] = []
-            for filename, raw in items:
-                target = self.settings.data_dir / filename
-                same_name = any(
-                    x["kind"] == "same_name"
-                    for c in checks
-                    if c["file_name"] == filename
-                    for x in c["conflicts"]
+        # 延迟入库（async_ingest）与 dry_run 只写文件、不碰索引：用上传短锁。
+        # 后台入库线程会把 index_lock 持满整本书的解析+嵌入（可达数十分钟），
+        # 上传若排队等锁只有「5 秒超时 → 409 索引维护繁忙」，批量上传会全军覆没。
+        # 全量重建期间仍快速失败：重建的目录扫描看不到中途落盘的文件。
+        if defer_index or dry_run:
+            if self._rebuild_state.get("running"):
+                raise IndexRebuildInProgress("索引正在后台重建，请等待完成后再操作")
+            with self._upload_lock:
+                return self._commit_uploads(
+                    items,
+                    dry_run=dry_run,
+                    conflict_policy=conflict_policy,
+                    archive_version_no=archive_version_no,
+                    archive_note=archive_note,
+                    defer_index=defer_index,
                 )
-                if same_name and target.exists():
-                    version_no = validate_version_no(archive_version_no or "")
-                    size = target.stat().st_size
-                    path = archive_file(self.settings, filename, target, version_no)
-                    archived.append(
-                        {
-                            "doc_relative_path": filename,
-                            "version_no": version_no,
-                            "file_name": path.name,
-                            "original_name": filename,
-                            "size": size,
-                            "note": (archive_note or "").strip(),
-                        }
-                    )
-                    logger.info("同名重传：旧文件已归档为 %s", path)
-                target.write_bytes(raw)
-                logger.info("已保存文件：%s", filename)
-            if not defer_index:
-                self.ensure_index()
-            return UploadOutcome(
-                mode="committed",
-                documents=self.list_documents(),
-                archived=archived,
-                index_pending=self.parse_upgrade_pending(),
-                index_deferred=defer_index,
+        with self.index_lock():
+            return self._commit_uploads(
+                items,
+                dry_run=dry_run,
+                conflict_policy=conflict_policy,
+                archive_version_no=archive_version_no,
+                archive_note=archive_note,
+                defer_index=defer_index,
             )
+
+
+    def _commit_uploads(
+        self,
+        items: list[tuple[str, bytes]],
+        *,
+        dry_run: bool,
+        conflict_policy: str,
+        archive_version_no: str | None,
+        archive_note: str,
+        defer_index: bool,
+    ) -> UploadOutcome:
+        """落盘主体；调用方按是否碰索引选择 index_lock / _upload_lock。"""
+        # 冲突检测（锁内执行，消 TOCTOU）
+        checks: list[dict] = []
+        for filename, raw in items:
+            conflicts = self.dedup.check(filename, raw)
+            checks.append({"file_name": filename, "conflicts": conflicts})
+
+        if dry_run:
+            return UploadOutcome(mode="dry_run", conflicts=checks)
+
+        same_name_checks = [
+            c
+            for c in checks
+            if any(x["kind"] == "same_name" for x in c["conflicts"])
+        ]
+        has_any = any(c["conflicts"] for c in checks)
+        if has_any and conflict_policy != "proceed":
+            return UploadOutcome(mode="conflict", conflicts=checks)
+        if len(same_name_checks) >= 2:
+            raise ValueError("批量上传包含多个同名文件，请逐个上传")
+        if same_name_checks and not (archive_version_no or "").strip():
+            raise ValueError("同名文件重传需要指定归档版本号")
+
+        archived: list[dict] = []
+        for filename, raw in items:
+            target = self.settings.data_dir / filename
+            same_name = any(
+                x["kind"] == "same_name"
+                for c in checks
+                if c["file_name"] == filename
+                for x in c["conflicts"]
+            )
+            if same_name and target.exists():
+                version_no = validate_version_no(archive_version_no or "")
+                size = target.stat().st_size
+                path = archive_file(self.settings, filename, target, version_no)
+                archived.append(
+                    {
+                        "doc_relative_path": filename,
+                        "version_no": version_no,
+                        "file_name": path.name,
+                        "original_name": filename,
+                        "size": size,
+                        "note": (archive_note or "").strip(),
+                    }
+                )
+                logger.info("同名重传：旧文件已归档为 %s", path)
+            target.write_bytes(raw)
+            logger.info("已保存文件：%s", filename)
+        if not defer_index:
+            self.ensure_index()
+        return UploadOutcome(
+            mode="committed",
+            documents=self.list_documents(),
+            archived=archived,
+            index_pending=self.parse_upgrade_pending(),
+            index_deferred=defer_index,
+        )
 
 
     def delete_document(self, relative_path: str) -> None:
@@ -251,6 +296,9 @@ class DocsMixin:
             error = str(exc)
         return {
             "index_name": self.settings.opensearch_index,
+            "alias": self.serving_embedding_alias(),
+            "active_embedding_model": active_embedding_entry(self.settings).get("id"),
+            "serving_embedding_model": self.serving_embedding_entry().get("id"),
             "physical_index": physical,
             "doc_count": doc_count,
             "chunk_count": manifest.get("child_count", 0),
@@ -258,6 +306,18 @@ class DocsMixin:
             "data_dir": str(self.settings.data_dir),
             "error": error,
         }
+
+    def index_stats(self, top: int = 20) -> dict:
+        """OpenSearch 原生聚合：按文档块数分布 + 解析后端分布（只读）。"""
+        return self.store.stats(top_docs=top)
+
+    def document_related(self, relative_path: str, limit: int = 5) -> dict:
+        """more_like_this 相关文档（同库相似块按文档折叠取最佳块）。"""
+        return self.store.related_documents(relative_path, limit=limit)
+
+    def document_tag_suggestions(self, relative_path: str, size: int = 10) -> dict:
+        """significant_text 提取显著词作为标签候选。"""
+        return self.store.tag_suggestions(relative_path, size=size)
 
 
     def index_health(self) -> dict:
@@ -277,8 +337,17 @@ class DocsMixin:
         )
         missing = sorted(k for k in old if k not in current)
         parse_version = manifest.get("parse_version") or ""
-        parse_upgrade_required = bool(manifest) and (
-            parse_version != PARSE_SCHEMA_VERSION
+        status = self.index_status()
+        # 只读已加载实例：健康检查（含前端轮询）绝不能触发 BGE 懒加载，
+        # 否则空闲释放后每 2 秒一次的轮询会把模型重新拉回显存。
+        embeddings = getattr(self, "_embeddings", None)
+        model_dimension = getattr(embeddings, "cached_dimension", None)
+        compat = evaluate_index_compat(
+            manifest,
+            status.get("physical_index"),
+            model_dimension,
+            PARSE_SCHEMA_VERSION,
+            IDX_SCHEMA_VERSION,
         )
         manifest_path = self._manifest_file()
         last_built = None
@@ -302,7 +371,13 @@ class DocsMixin:
             except Exception as exc:  # 健康检查失败不能拖垮索引面板
                 paddle_status = {"available": False, "error": str(exc)[:200]}
         return {
-            **self.index_status(),
+            **status,
+            # 精简宿主（测试替身）只需实现指纹 diff 部分，不强制多模型探针
+            **(
+                self._embedding_models_health()
+                if hasattr(self, "_embedding_models_health")
+                else {}
+            ),
             "tracked_files": len(old),
             "current_files": len(current),
             "added_count": len(added),
@@ -312,12 +387,71 @@ class DocsMixin:
             "added_files": added[:50],
             "changed_files": changed[:50],
             "missing_files": missing[:50],
-            "stale": bool(added or changed or missing) or parse_upgrade_required,
+            "stale": bool(added or changed or missing) or compat["rebuild_required"],
             "last_built_at": last_built,
             "parse_version": parse_version,
-            "parse_upgrade_required": parse_upgrade_required,
+            **compat,
             "parse_reports": manifest.get("parse_reports") or {},
             "rebuild": self.rebuild_state(),
             "ingest": self.ingest_state(),
+            "ai_meta": (
+                self.ai_meta_state() if hasattr(self, "ai_meta_state") else {}
+            ),
             "paddle_ocr": paddle_status,
+            "last_job": self.latest_job() if hasattr(self, "latest_job") else None,
+            "jobs": self.list_jobs(limit=10) if hasattr(self, "list_jobs") else [],
+        }
+
+    def _embedding_models_health(self) -> dict:
+        """多模型索引状态：每个模型条目的别名/物理索引/文档数/就绪与否。"""
+        active = active_embedding_entry(self.settings)
+        serving = self.serving_embedding_entry()
+        models: list[dict] = []
+        for entry in embedding_model_entries(self.settings):
+            alias = embedding_entry_alias(self.settings, entry)
+            info: dict = {
+                "id": entry.get("id"),
+                "name": entry.get("name") or entry.get("id"),
+                "provider": entry.get("provider") or "local",
+                "model": entry.get("model")
+                or Path(str(entry.get("model_dir") or "")).name,
+                "alias": alias,
+                "active": str(entry.get("id")) == str(active.get("id")),
+                "serving": str(entry.get("id")) == str(serving.get("id")),
+                "physical": None,
+                "doc_count": 0,
+                "ready": False,
+                "last_built_at": None,
+            }
+            try:
+                probe = OpenSearchStore(
+                    url=self._opensearch_url(), index_name=alias, dimension=1
+                )
+                physical, via_alias = probe.resolve()
+                if physical and via_alias:
+                    info["physical"] = physical
+                    info["ready"] = True
+                    info["doc_count"] = probe.doc_count(alias)
+            except Exception as exc:  # noqa: BLE001 - 单个模型探测失败不影响整体
+                info["error"] = str(exc)[:200]
+            manifest_path = self.settings.meta_dir / alias / "manifest.json"
+            legacy_path = (
+                self.settings.meta_dir
+                / self.settings.opensearch_index
+                / "manifest.json"
+            )
+            path = manifest_path if manifest_path.exists() else legacy_path
+            if path.exists():
+                try:
+                    info["last_built_at"] = datetime.fromtimestamp(
+                        path.stat().st_mtime
+                    ).isoformat(timespec="seconds")
+                except OSError:
+                    pass
+            models.append(info)
+        return {
+            "embedding_models": models,
+            "active_embedding_model": active.get("id"),
+            "serving_embedding_model": serving.get("id"),
+            "embedding_switch_pending": str(active.get("id")) != str(serving.get("id")),
         }

@@ -9,7 +9,8 @@ import logging
 import threading
 from sqlalchemy.orm import Session
 from ...db import repository as repo
-from ...runtime_config import effective_or
+from ...runtime_config import effective, effective_or
+from ...tool_output import DEFAULT_MCP_OUTPUT_CHARS
 
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,17 @@ class McpMixin:
     def _mcp_cache_dir(self):
         """MCP 工具 schema 缓存目录（连接失败时靠它保持工具定义字节稳定）。"""
         return self.settings.data_dir / "mcp_schema"
+
+    def _mcp_output_limit(self) -> int:
+        """MCP 单次输出字符上限（设置页可调，默认 2500）。"""
+        try:
+            value = int(
+                effective(self.settings, "mcp_output_max_chars")
+                or DEFAULT_MCP_OUTPUT_CHARS
+            )
+        except (TypeError, ValueError):
+            value = DEFAULT_MCP_OUTPUT_CHARS
+        return max(1, min(value, 20000))
 
     def mcp_tools(self, db: Session | None) -> list:
         """加载启用中的 MCP 服务器工具（连接失败自动降级跳过）。"""
@@ -38,7 +50,7 @@ class McpMixin:
         if not servers:
             return []
         try:
-            return self._mcp.configure(servers)
+            return self._mcp.configure(servers, output_limit=self._mcp_output_limit())
         except Exception as exc:
             logger.warning("MCP 工具配置失败：%s", exc)
             return []
@@ -51,6 +63,23 @@ class McpMixin:
             return self._mcp.status()
         except Exception:
             return {}
+
+    def mcp_hints(self, db: Session | None) -> str:
+        """已启用 MCP 服务器的「模型提示」：注入 D 块尾部，不作为用户可见文案。
+
+        MCP 工具描述由服务器提供、无法原地补充；部署方在这里写调用约定
+        （如 Playwright 的 ref 失效/点击不等待网络空闲），模型每轮都能看到。
+        """
+        if db is None or not effective_or(self.settings, "mcp_enabled", True):
+            return ""
+        parts: list[str] = []
+        for server in self._load_mcp_servers(db):
+            hint = str(server.get("hint") or "").strip()
+            if not hint or not server.get("enabled", True):
+                continue
+            name = str(server.get("name") or server.get("id") or "MCP").strip()
+            parts.append(f"[MCP: {name}]\n{hint}")
+        return "\n\n".join(parts)
 
     def connect_mcp_servers(self, db: Session | None, ids: list[str] | None = None) -> dict:
         """立即创建/连接 MCP 会话（面板「启动」按钮、保存配置后调用）。
@@ -69,7 +98,7 @@ class McpMixin:
                     self._mcp = MCPManager(cache_dir=self._mcp_cache_dir())
         servers = self._load_mcp_servers(db)
         try:
-            self._mcp.configure(servers)
+            self._mcp.configure(servers, output_limit=self._mcp_output_limit())
             started = self._mcp.warm(ids)
         except Exception as exc:
             logger.warning("MCP 手动连接失败：%s", exc)
@@ -95,7 +124,11 @@ class McpMixin:
             if raw:
                 data = json.loads(raw)
                 if isinstance(data, list):
-                    return data
+                    # credential_store_mode=os 时 DB 里存的是 __os_secret__ 引用，
+                    # 连接 MCP 前透明解回明文（明文仅驻留进程内）。
+                    from ... import secret_store
+
+                    return secret_store.decode_mcp_servers(db, data)
         except Exception:
             pass
         return []

@@ -8,19 +8,63 @@ const client = axios.create({
   timeout: 600000, // 大文档解析/长工具轮可能较慢，给足超时时间
 })
 
-// ---- 全局 API Token（后端设置 ZHIWEN_API_TOKEN 时启用）----
+// ---- 全局 API Token（C3：默认开启，中间件保护全部 /api/*，探针除外）----
+// 桌面端：令牌由 Electron 主进程每次启动随机生成（仅内存），经 preload/IPC
+// 同步提供（window.zhiwenShell.getApiToken），不再写入 localStorage / config.json。
+// 网页版：部署方配置 ZHIWEN_API_TOKEN 或后端自动生成 data_dir/.api_token 后，
+// 用户首次访问通过 401 弹窗输入一次并保存在 localStorage。
 
 const API_TOKEN_KEY = 'zhiwen_api_token'
 
-/** 给请求加 Authorization 头（sse.js 的 fetch 与本实例共用；未存令牌则空）。 */
-export function apiTokenHeaders() {
+/** 读取桌面壳注入的运行时令牌（仅桌面端有；网页版返回空串）。 */
+function readRuntimeApiToken() {
   try {
-    const token = localStorage.getItem(API_TOKEN_KEY)
-    if (token) return { Authorization: `Bearer ${token}` }
+    if (
+      typeof window !== 'undefined' &&
+      window.zhiwenShell &&
+      typeof window.zhiwenShell.getApiToken === 'function'
+    ) {
+      const value = window.zhiwenShell.getApiToken()
+      return value ? String(value).trim() : ''
+    }
+  } catch {
+    // preload/IPC 不可用时回退 localStorage（网页版）
+  }
+  return ''
+}
+
+/** 读取当前令牌（桌面端 IPC 优先；网页版读 localStorage）。 */
+export function getStoredApiToken() {
+  const runtime = readRuntimeApiToken()
+  if (runtime) return runtime
+  try {
+    return localStorage.getItem(API_TOKEN_KEY) || ''
   } catch {
     // 非浏览器环境（Node 逻辑检查）忽略
+    return ''
   }
-  return {}
+}
+
+/** 保存令牌（空串等同清除）。桌面端令牌由 IPC 提供，不落 localStorage。 */
+export function setStoredApiToken(token) {
+  if (readRuntimeApiToken()) return
+  try {
+    const value = String(token || '').trim()
+    if (value) localStorage.setItem(API_TOKEN_KEY, value)
+    else localStorage.removeItem(API_TOKEN_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+export function clearStoredApiToken() {
+  setStoredApiToken('')
+}
+
+/** 给请求加 Authorization 头（sse.js 的 fetch 与本实例共用；未存令牌则空）。 */
+export function apiTokenHeaders() {
+  const token = getStoredApiToken()
+  return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
 /** 弹窗索取一次全局令牌并保存（并发 401 共用同一次弹窗；取消则抛错）。 */
@@ -39,14 +83,10 @@ export function ensureApiToken() {
         'API Token',
         { confirmButtonText: '保存', cancelButtonText: '取消', closeOnClickModal: false },
       )
-      const token = String(value || '').trim()
-      if (!token) throw new Error('未输入令牌')
-      try {
-        localStorage.setItem(API_TOKEN_KEY, token)
-      } catch {
-        // 存储不可用时只影响下次仍要输入，不阻断本次
-      }
-      return token
+      const target = String(value || '').trim()
+      if (!target) throw new Error('未输入令牌')
+      setStoredApiToken(target)
+      return target
     })().finally(() => {
       tokenPrompting = null
     })
@@ -81,11 +121,7 @@ client.interceptors.response.use(undefined, async (error) => {
     }
   } else if (status === 401 && marked) {
     // 重试仍是 401：令牌不对，清掉避免后续请求被坏令牌卡死（下次会重新弹窗）
-    try {
-      localStorage.removeItem(API_TOKEN_KEY)
-    } catch {
-      // ignore
-    }
+    clearStoredApiToken()
   }
   return Promise.reject(error)
 })

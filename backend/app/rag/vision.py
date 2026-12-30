@@ -23,7 +23,11 @@ import mimetypes
 from pathlib import Path
 from typing import Any
 
-from ..runtime_config import effective_or, vision_provider_config
+from ..runtime_config import (
+    effective_or,
+    provider_extra_headers,
+    vision_provider_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,17 +55,23 @@ class SenseNovaVision:
         return bool(self.provider.get("api_key"))
 
     def _headers(self) -> dict[str, str]:
-        return {
+        provider = self.provider
+        base = provider.get("base_url") or "https://token.sensenova.cn/v1"
+        headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.provider.get('api_key')}",
+            "Authorization": f"Bearer {provider.get('api_key')}",
         }
+        # OpenCode Zen/Go 网关强制 x-opencode-session；聊天模型由 build_chat_model
+        # 注入，视觉客户端之前漏了，导致 VLM 兜底每页都 400 MissingSessionID。
+        headers.update(provider_extra_headers(provider, base))
+        return headers
 
     def chat(
         self,
         messages: list[dict],
         *,
         max_new_tokens: int = 1024,
-        temperature: float = 0.3,
+        temperature: float = 0.2,
         timeout: int | None = None,
     ) -> str:
         """调用 SenseNova chat-completions，返回助手文本。兼容两种响应结构。"""

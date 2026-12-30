@@ -1,0 +1,56 @@
+# PP-StructureV3 OCR sidecar（CPU）：
+#   docker compose -f docker-compose.yml -f docker-compose.ocr.yml --profile ocr up -d --build
+#
+# 设计：
+# - 只装 FastAPI/PyMuPDF/Pillow + paddleocr，不装 torch/langchain；
+# - 模型不烘进镜像，挂 paddlex-models 卷，首次 OCR 时下载（2–4GB）；
+# - Worker 接口是路径制，必须与 backend 以相同路径挂载 /data、/meta；
+# - 仅 CPU 版（x86_64）。GPU 版需换 paddlepaddle-gpu 基础，未包含在默认镜像。
+FROM python:3.11-slim AS ocr
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# OpenCV / Paddle 运行库（headless 依赖也覆盖）
+# APT_MIRROR 可换成国内镜像（只填主机名，如 mirrors.tuna.tsinghua.edu.cn）
+ARG APT_MIRROR=deb.debian.org
+RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+            if [ -f "$f" ]; then \
+                sed -i -e "s|deb.debian.org|$APT_MIRROR|g" \
+                       -e "s|security.debian.org|$APT_MIRROR|g" "$f"; \
+            fi; \
+        done; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        libgomp1 libgfortran5 libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libxfixes3 \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG PIP_INDEX_URL=
+ARG PADDLE_WHEEL_INDEX=https://www.paddlepaddle.org.cn/packages/stable/cpu/
+
+COPY backend/requirements-ocr-service.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PIP_NO_CACHE_DIR pip install paddlepaddle==3.2.2 \
+        -i "$PADDLE_WHEEL_INDEX" \
+        --extra-index-url "${PIP_INDEX_URL:-https://pypi.org/simple}" \
+    && env -u PIP_NO_CACHE_DIR pip install -r requirements-ocr-service.txt \
+        ${PIP_INDEX_URL:+--index-url "$PIP_INDEX_URL"}
+
+# Worker + 它唯一用到的 app 模块（ir.py 只依赖标准库）
+COPY backend/scripts/dev/paddle_ocr_worker.py ./scripts/dev/paddle_ocr_worker.py
+COPY backend/app/__init__.py ./app/__init__.py
+COPY backend/app/rag/__init__.py ./app/rag/__init__.py
+COPY backend/app/rag/ir.py ./app/rag/ir.py
+
+ENV PYTHONPATH=/app \
+    PADDLE_OCR_HOST=0.0.0.0 \
+    PADDLE_OCR_PORT=8090 \
+    PADDLE_OCR_DEVICE=cpu \
+    PADDLE_PDX_MODEL_SOURCE=bos
+
+EXPOSE 8090
+CMD ["python", "-u", "scripts/dev/paddle_ocr_worker.py"]

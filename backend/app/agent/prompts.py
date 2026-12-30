@@ -35,6 +35,7 @@ DEFAULT_SYSTEM_PROMPT = """# 角色
 # 工具调用规范
 1. 精准传参：调用前确认工具职责与必填参数，不臆造参数名；使用标准工具调用机制，绝不手写 XML 标签（如 <tool_calls>）或伪代码。
 2. 故障自愈：工具报错时先读错误详情（路径错误先 list_dir/grep_search 核实，参数错误按提示修正）；同一手段连续失败 2 次立即换路径或向用户说明限制。
+3. 并行边界：同一轮的多条工具调用会并行执行（最多 3 条）；只把互不依赖的调用放在同一轮，有先后依赖或要写同一文件的操作必须分批。
 
 # 回答要求
 1. 语言与结构：默认使用中文（用户指定其他语言除外）；首段直接给出核心结论或成品，随后按需展开论据、步骤或细节。
@@ -330,7 +331,8 @@ TOOL_INSTRUCTIONS = {
     "web": """# 工具使用规则（联网搜索）
 - 适用场景：用于查询时事新闻、最新版本/API 文档、实时数据，或知识库未覆盖的公开事实；若问题明显属于用户知识库文档范畴，优先使用 knowledge_base_search，确认库内无覆盖后再用 web_search 补充。
 - 查询构造：提炼去除口语冗余的关键词组合；涉及时效性的问题，结合系统提示中的“当前时间”带上具体年份或时间范围；单次结果不佳时换中英文关键词再搜一次，避免重复相同 query。
-- 可信度分级（强制）：每条结果带有 credibility（high/medium/low）标签——优先采用 high（官方/学术/权威媒体）；medium（技术社区/门户）需多源交叉核验；low（社交媒体/论坛/个人博客）默认不作为客观事实依据，若只能引用 medium/low 来源，必须在回答中显式提示“该信息来自社区/非权威来源，仅供参考”。
+- 按需取正文：结果摘要不足时可用 web_fetch 抓取已由 web_search 返回的来源链接（只允许抓取本轮搜索命中的来源，计入检索预算）；不要臆测链接内容。
+- 可信度分级（强制）：每条结果带有 credibility（high/medium/low/unknown）以及 domain/published_at/credibility_signals——优先采用 high（官方/学术/权威媒体/官方文档）；medium（技术社区/门户）需多源交叉核验；unknown（未知域名，按 medium-low 处理）需核验并谨慎引用；low（社交媒体/论坛/内容农场）默认不作为客观事实依据。corroborated=true 表示多个独立域名的结果相互印证；verification_note=“单一来源，未交叉验证”时必须在回答中说明仅有单一来源。若只能引用 medium/low/unknown 来源，必须在回答中显式提示“该信息来自社区/非权威来源，仅供参考”或“来源未知，请交叉核验”。
 - 引用规范：引用搜索结果时在句末标注对应的 [n] 编号，并在行文中自然点明信息来源（机构/站点名）与发布时效，不要只堆砌孤立链接。""",
     "coding": """# 工具使用规则（文件与终端）
 - 先读后改：动手修改前必须先用 list_dir / read_file / grep_search 摸清目录结构与代码上下文；已有文件的小范围修改优先用 edit_file（精确匹配缩进与换行），新建或整文件重写才用 write_file；删除文件用 delete_file（移入 .agent_trash 可恢复）。
@@ -383,8 +385,94 @@ SKILLS_USAGE_GUIDE = (
 KB_INVENTORY_GUIDE = (
     "# 知识库文档清单（当前已建立索引的文档）\n"
     "{{KB_DOCUMENTS}}\n\n"
-    "以上为当前知识库中的文档清单。当用户问题提及上述书名/文档名、或主题明显落在这些文档涵盖的领域内时，必须优先调用 `knowledge_base_search`（在 query 中带上具体书名或核心概念）检索原文依据，不要跳过知识库直接凭记忆作答或盲目联网。"
+    "以上为当前知识库中的文档清单（含分类/标签，部分附简介）。当用户问题提及上述书名/文档名、或主题明显落在这些文档涵盖的领域内时，必须优先调用 `knowledge_base_search`（在 query 中带上具体书名或核心概念）检索原文依据，不要跳过知识库直接凭记忆作答或盲目联网。需要了解某本书的具体内容时，可调用 `kb_catalog` 按书名或关键词查询已生成的简介与标签。"
 )
+
+# 清单字符预算（约合 100+ 个中文书名；简介只占剩余预算，不会挤掉书名）。
+# 书库继续增长时：书名与分类/标签优先，简介按修改时间倒序填充到预算上限，
+# 未覆盖的书由 kb_catalog 工具按需查询。
+KB_INVENTORY_MAX_CHARS = 6000
+# 每行标签最多展示 2 个、总长 ≤16 字（分类同理截断），把预算留给书名与简介
+KB_INVENTORY_TAG_CHARS = 16
+
+
+def kb_inventory_lines(
+    documents: list[dict],
+    metas: Mapping[str, dict] | None = None,
+    max_chars: int = KB_INVENTORY_MAX_CHARS,
+) -> tuple[list[str], int, int]:
+    """文档列表 → 清单行（超字符预算才截断）；返回 (lines, total, described)。
+
+    - 每行基础格式：书名｜分类｜标签（最多 2 个）；
+    - 预算不足时按档降级：去标签 → 去分类 → 截断书名（保证书名尽量全列）；
+    - 剩余预算按 modified 倒序追加简介（每行 "｜简介"），返回实际覆盖数量；
+    - 顺序沿用 list_data_files 的路径排序，会话内字节稳定（前缀缓存不变量）。
+    """
+    metas = metas or {}
+    entries: list[dict] = []
+    for index, item in enumerate(documents):
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        meta = metas.get(str(item.get("relative_path") or "")) or {}
+        category = str(meta.get("category") or "").strip()[:20]
+        raw_tags = re.split(r"[,，、]+", str(meta.get("tags") or ""))
+        tags = [tag.strip() for tag in raw_tags if tag.strip()][:2]
+        tag_text = "、".join(tags)[:KB_INVENTORY_TAG_CHARS]
+        entries.append(
+            {
+                "index": len(entries),
+                "name": name,
+                "category": category,
+                "tags": tag_text,
+                "description": str(meta.get("description") or "").strip(),
+                "modified": str(item.get("modified") or ""),
+            }
+        )
+    total = len(entries)
+
+    def build(use_category: bool, use_tags: bool) -> list[str]:
+        lines: list[str] = []
+        for entry in entries:
+            parts = [entry["name"]]
+            if use_category:
+                parts.append(entry["category"] or "未分类")
+            if use_tags and entry["tags"]:
+                parts.append(entry["tags"])
+            lines.append("｜".join(parts))
+        return lines
+
+    def cost(lines: list[str]) -> int:
+        return sum(len(line) + 3 for line in lines)  # "- " + 换行
+
+    lines = build(True, True)
+    if cost(lines) > max_chars:
+        lines = build(True, False)
+    if cost(lines) > max_chars:
+        lines = build(False, False)
+    if cost(lines) > max_chars:
+        kept: list[str] = []
+        used = 0
+        for line in lines:
+            line_cost = len(line) + 3
+            if kept and used + line_cost > max_chars:
+                break
+            kept.append(line)
+            used += line_cost
+        lines = kept
+
+    used = cost(lines)
+    described = 0
+    for entry in sorted(entries[: len(lines)], key=lambda e: e["modified"], reverse=True):
+        if not entry["description"]:
+            continue
+        extra = len(entry["description"]) + 1  # 分隔符 "｜"
+        if used + extra > max_chars:
+            continue
+        lines[entry["index"]] += "｜" + entry["description"]
+        used += extra
+        described += 1
+    return lines, total, described
 
 FRAGMENT_SPECS: tuple[dict, ...] = (
     {

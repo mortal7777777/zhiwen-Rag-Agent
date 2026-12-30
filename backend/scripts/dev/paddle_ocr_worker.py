@@ -3,7 +3,8 @@
 为什么独立进程：
 - PaddlePaddle 的 CUDA/cuDNN 依赖与主后端 torch 环境在 Windows 上会冲突
   （paddle 先加载后 torch 的 shm.dll 报 WinError 127），因此 Worker 里
-  必须先 import torch 再 import paddle/paddleocr；
+  必须先 import torch 再 import paddle/paddleocr；Linux Docker 镜像不装
+  torch（OCR 与本地 BGE 分容器），该导入仅在 Windows 生效；
 - 模型加载慢（CPU 初始化约 20s），常驻进程只加载一次。
 
 默认 CPU：RTX 4060 8GB 与后端 BGE 模型共存时 GPU 峰值会超过显存
@@ -13,6 +14,7 @@
   python scripts/dev/paddle_ocr_worker.py
 环境变量：
   PADDLE_OCR_DEVICE=cpu|gpu   （默认 cpu）
+  PADDLE_OCR_HOST=127.0.0.1   （默认仅本机；Docker sidecar 设 0.0.0.0）
   PADDLE_OCR_PORT=8090
   PADDLE_PDX_MODEL_SOURCE=bos|modelscope|huggingface （默认 bos）
 """
@@ -32,7 +34,9 @@ from pathlib import Path
 os.environ.setdefault("PADDLE_PDX_MODEL_SOURCE", "bos")
 
 # Windows DLL 顺序：必须先 torch 再 paddle/paddleocr（见模块 docstring）。
-import torch  # noqa: F401,E402
+# Linux OCR 镜像不安装 torch（模型与后端 BGE 分容器），因此仅在 Windows 导入。
+if os.name == "nt":
+    import torch  # noqa: F401,E402
 
 # 脚本以 backend 为 cwd 但 sys.path[0] 是脚本目录，显式补后端根以便复用 IR 工具
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -44,7 +48,41 @@ from fastapi import Depends, FastAPI, Header, HTTPException  # noqa: E402
 from PIL import Image  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from app.rag.ir import insert_image_markers  # noqa: E402
+try:  # noqa: E402
+    from app.rag.ir import insert_image_markers  # noqa: E402
+except ImportError:
+    # 独立扩展包运行（未带上后端 app 包）时使用与 app.rag.ir 相同规则的内置实现
+    _HTML_IMG_RE = re.compile(r"<div[^>]*>\s*<img[^>]*>\s*</div>", re.S | re.I)
+    _IMG_TAG_RE = re.compile(r"<img[^>]*>", re.I)
+    _MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+
+    def insert_image_markers(
+        markdown: str,
+        slots: list[str | None],
+        ocr_texts: dict[str, str] | None = None,
+    ) -> tuple[str, list[str]]:
+        ocr_texts = ocr_texts or {}
+        placed: list[str] = []
+        slot_iter = iter(slots)
+
+        def _snippet(image_id: str) -> str:
+            placed.append(image_id)
+            text = (ocr_texts.get(image_id) or "").strip()
+            return f"[[IMG:{image_id}]]" + (f"\n{text}" if text else "")
+
+        def _replace(match: re.Match) -> str:
+            if "formula" in match.group(0).lower():
+                return ""
+            try:
+                image_id = next(slot_iter)
+            except StopIteration:
+                return ""
+            return "" if image_id is None else _snippet(image_id)
+
+        markdown = _HTML_IMG_RE.sub(_replace, markdown)
+        markdown = _IMG_TAG_RE.sub(_replace, markdown)
+        markdown = _MD_IMG_RE.sub("", markdown)
+        return markdown, placed
 
 LOG = logging.getLogger("paddle_ocr_worker")
 logging.basicConfig(
@@ -53,6 +91,7 @@ logging.basicConfig(
 )
 
 DEVICE = os.environ.get("PADDLE_OCR_DEVICE", "cpu").strip().lower() or "cpu"
+HOST = os.environ.get("PADDLE_OCR_HOST", "127.0.0.1").strip() or "127.0.0.1"
 PORT = int(os.environ.get("PADDLE_OCR_PORT", "8090"))
 IDLE_TIMEOUT_S = int(os.environ.get("PADDLE_OCR_IDLE_TIMEOUT_S", "600") or 0)
 MAX_PAGES = int(os.environ.get("PADDLE_OCR_PAGES_PER_PROCESS", "300") or 0)
@@ -67,6 +106,7 @@ def _check_token(x_ocr_token: str | None = Header(default=None)) -> None:
 
 _engine = None
 _ocr = None
+_model_lock = threading.Lock()
 _activity_lock = threading.Lock()
 _active_requests = 0
 _last_ocr_at = time.monotonic()
@@ -75,23 +115,26 @@ _rotate_started = False
 
 
 def _ensure_models() -> None:
-    """加载版面解析产线与通用 OCR（单图块文字识别）模型。"""
+    """加载版面解析产线与通用 OCR（单图块文字识别）模型（幂等，线程安全）。"""
     global _engine, _ocr
-    if _engine is None:
-        from paddleocr import PPStructureV3
+    if _engine is not None and _ocr is not None:
+        return
+    with _model_lock:
+        if _engine is None:
+            from paddleocr import PPStructureV3
 
-        LOG.info("初始化 PP-StructureV3（device=%s）", DEVICE)
-        _engine = PPStructureV3(device=DEVICE)
-    if _ocr is None:
-        from paddleocr import PaddleOCR
+            LOG.info("初始化 PP-StructureV3（device=%s）", DEVICE)
+            _engine = PPStructureV3(device=DEVICE)
+        if _ocr is None:
+            from paddleocr import PaddleOCR
 
-        LOG.info("初始化 PaddleOCR（device=%s）", DEVICE)
-        _ocr = PaddleOCR(
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-            device=DEVICE,
-        )
+            LOG.info("初始化 PaddleOCR（device=%s）", DEVICE)
+            _ocr = PaddleOCR(
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+                device=DEVICE,
+            )
 
 
 app = FastAPI(title="ZhiWen Paddle OCR Worker")
@@ -115,6 +158,61 @@ def _result_json(res) -> dict:
     except Exception:
         return {}
     return data.get("res", data)
+
+
+def _ocr_lines(data: dict, width: int, height: int) -> list[dict]:
+    """从 overall_ocr_res 提取行级文字与像素框，供前端生成可划选文字层。"""
+    ocr = data.get("overall_ocr_res") or {}
+    if not isinstance(ocr, dict):
+        return []
+    texts = list(ocr.get("rec_texts") or [])
+    scores = list(ocr.get("rec_scores") or [])
+    boxes = ocr.get("rec_boxes")
+    polys = ocr.get("rec_polys") or []
+    lines: list[dict] = []
+    for idx, raw in enumerate(texts):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        bbox: list[float] | None = None
+        if boxes is not None and idx < len(boxes):
+            try:
+                vals = [float(v) for v in boxes[idx][:4]]
+                if len(vals) == 4:
+                    bbox = vals
+            except (TypeError, ValueError):
+                bbox = None
+        if bbox is None and idx < len(polys):
+            try:
+                pts = polys[idx]
+                xs = [float(p[0]) for p in pts]
+                ys = [float(p[1]) for p in pts]
+                bbox = [min(xs), min(ys), max(xs), max(ys)]
+            except (TypeError, ValueError, IndexError):
+                bbox = None
+        if bbox is None:
+            continue
+        x0, y0, x1, y1 = bbox
+        if width > 0:
+            x0, x1 = max(0.0, min(width, x0)), max(0.0, min(width, x1))
+        if height > 0:
+            y0, y1 = max(0.0, min(height, y0)), max(0.0, min(height, y1))
+        if x1 - x0 <= 1 or y1 - y0 <= 1:
+            continue
+        score = None
+        if idx < len(scores):
+            try:
+                score = round(float(scores[idx]), 4)
+            except (TypeError, ValueError):
+                score = None
+        item = {
+            "text": text,
+            "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)],
+        }
+        if score is not None:
+            item["score"] = score
+        lines.append(item)
+    return lines
 
 
 def _result_markdown(res, md_dir: Path) -> str:
@@ -166,6 +264,21 @@ def health() -> dict:
         "active_requests": active,
         "pages_since_start": _pages_since_start,
         "max_pages_per_process": MAX_PAGES,
+    }
+
+
+@app.post("/warmup", dependencies=[Depends(_check_token)])
+def warmup() -> dict:
+    """显式预热模型（启动即加载，幂等；维护页「预热模型」调用）。"""
+    _ensure_models()
+    with _activity_lock:
+        _last_ocr_at = time.monotonic()
+    return {
+        "ok": True,
+        "status": "ok",
+        "model_ready": _engine is not None and _ocr is not None,
+        "device": DEVICE,
+        "pid": os.getpid(),
     }
 
 
@@ -269,6 +382,7 @@ def _ocr_page_impl(req: PageRequest) -> dict:
         slots: list[str | None] = []
         ocr_texts: dict[str, str] = {}
         with Image.open(png) as im:
+            img_w, img_h = int(im.width), int(im.height)
             for idx, block in enumerate(blocks):
                 if block.get("block_label") not in ("image", "figure", "chart"):
                     continue
@@ -315,6 +429,7 @@ def _ocr_page_impl(req: PageRequest) -> dict:
 
         plain = _IMG_MARK_RE.sub("", md)
         text_chars = len(re.sub(r"\s", "", plain))
+        lines = _ocr_lines(data, img_w, img_h)
         conf = None
         if rec_scores:
             vals = [float(s) for s in rec_scores if isinstance(s, (int, float))]
@@ -328,6 +443,9 @@ def _ocr_page_impl(req: PageRequest) -> dict:
             "native_chars": native_chars,
             "markdown": md.strip(),
             "text_chars": text_chars,
+            "width": img_w,
+            "height": img_h,
+            "lines": lines,
             "blocks": [
                 {
                     "label": b.get("block_label"),
@@ -370,6 +488,11 @@ def main() -> None:
 
     global _last_ocr_at
 
+    # 非本机绑定必须带共享令牌：Worker 能读 PDF、写 meta，裸奔到局域网不可接受。
+    if HOST not in ("127.0.0.1", "::1", "localhost") and not TOKEN:
+        raise SystemExit(
+            f"PADDLE_OCR_HOST={HOST} 但未设置 PADDLE_OCR_TOKEN，拒绝启动"
+        )
     LOG.info("预热模型（首次启动需下载/加载，约 20–60s）")
     _ensure_models()
     # 空闲计时从“模型就绪”开始，否则预热 40s > 短超时阈值会在启动瞬间退出
@@ -380,9 +503,9 @@ def main() -> None:
             target=_idle_monitor, name="ocr-idle-monitor", daemon=True
         ).start()
     LOG.info(
-        "模型就绪，监听 127.0.0.1:%s（idle_timeout=%ss）", PORT, IDLE_TIMEOUT_S
+        "模型就绪，监听 %s:%s（idle_timeout=%ss）", HOST, PORT, IDLE_TIMEOUT_S
     )
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="info")
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info")
 
 
 if __name__ == "__main__":

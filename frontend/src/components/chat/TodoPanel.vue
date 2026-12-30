@@ -86,7 +86,7 @@ function todoDone(t) {
   gap: 6px;
   font-size: var(--font-sm);
   font-weight: 600;
-  color: var(--primary);
+  color: var(--primary-text);
   margin-bottom: 6px;
 }
 
@@ -99,6 +99,10 @@ function todoDone(t) {
 .plan-head.clickable:focus-visible {
   color: var(--primary-text);
   outline: none;
+}
+
+.plan-head.clickable:focus-visible {
+  box-shadow: var(--focus-ring);
 }
 
 .plan-open-icon {

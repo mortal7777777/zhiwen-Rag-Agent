@@ -1,5 +1,12 @@
 <template>
   <div :class="['runs-page', viewClass]">
+    <h1 class="sr-only">运行记录</h1>
+    <AsyncErrorBar
+      v-if="statsError"
+      :message="statsError"
+      :loading="statsLoading"
+      @retry="loadStats()"
+    />
     <!-- 用量统计卡：时间筛选 + 指标卡 + 图表（类 DeepSeek platform 用量页） -->
     <el-card v-if="stats" shadow="never" class="stats-card">
       <template #header>
@@ -62,10 +69,19 @@
       <template #header>
         <div class="header-row">
           <span class="card-title">Agent 运行记录</span>
-          <el-button v-if="!stats" size="small" @click="load">刷新</el-button>
+          <el-button size="small" :loading="loading" @click="load">刷新</el-button>
         </div>
       </template>
-      <el-table v-loading="loading" :data="runs" stripe>
+      <AsyncErrorBar
+        v-if="runsError"
+        :message="runsError"
+        :loading="loading"
+        @retry="load"
+      />
+      <div v-if="loading && !runs.length" class="runs-skeleton" aria-label="加载运行记录">
+        <el-skeleton :rows="6" animated />
+      </div>
+      <el-table v-else v-loading="loading && runs.length > 0" :data="runs" stripe>
         <el-table-column prop="id" label="ID" width="70" />
         <el-table-column label="会话" width="160" show-overflow-tooltip>
           <template #default="{ row }">{{ convLabel(row) }}</template>
@@ -90,6 +106,24 @@
         <el-table-column label="tokens" width="110">
           <template #default="{ row }">
             {{ (row.token_usage && row.token_usage.total_tokens) ?? '-' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="反馈" width="100">
+          <template #default="{ row }">
+            <el-tooltip
+              v-if="row.feedback && row.feedback.rating"
+              :content="row.feedback.reason || (row.feedback.rating === 1 ? '回答有帮助' : '回答待改进（未填原因）')"
+              placement="top"
+            >
+              <el-tag
+                size="small"
+                :type="row.feedback.rating === 1 ? 'success' : 'danger'"
+                effect="plain"
+              >
+                {{ row.feedback.rating === 1 ? '👍 有用' : '👎 待改进' }}
+              </el-tag>
+            </el-tooltip>
+            <span v-else class="feedback-none">—</span>
           </template>
         </el-table-column>
         <el-table-column prop="created_at" label="时间" width="170" />
@@ -133,6 +167,7 @@ echarts.use([
 ])
 import { getRunStats, listConversations, listRuns } from '../api'
 import RunReplayDrawer from '../components/runs/RunReplayDrawer.vue'
+import AsyncErrorBar from '../components/AsyncErrorBar.vue'
 import { Grid, List, TrendCharts } from '@element-plus/icons-vue'
 import ViewLayoutSwitch from '../components/ViewLayoutSwitch.vue'
 import { usePageLayout } from '../composables/usePageLayout'
@@ -145,6 +180,10 @@ let lastLoadedAt = Date.now()
 
 const loading = ref(false)
 const stats = ref(null)
+const statsLoading = ref(false)
+// 持久错误条（刷新失败保留旧数据并在页面上给出重试入口，不再只靠 toast）
+const runsError = ref('')
+const statsError = ref('')
 
 // 页面布局变体（卡片 / 紧凑 / 图表优先），差异见 styles/view-variants.css
 const runsViewOptions = [
@@ -405,18 +444,22 @@ async function loadStats() {
   // 不因 stats 为空而跳过：首次拉取失败后统计卡不渲染，再也不能从
   // 时间筛选里重试（只有整页刷新才能恢复）。
   const seq = ++statsSeq
+  statsLoading.value = true
   try {
     const runStats = await getRunStats(7, period.value)
     // 连点筛选时先发的请求可能后到：晚到的旧响应既不能覆盖 stats，
     // 也不能再触发一次 setOption（那会用旧区间把新图表盖掉）
     if (seq !== statsSeq) return
     stats.value = runStats
+    statsError.value = ''
     lastLoadedAt = Date.now()
     await nextTick()
     renderCharts()
   } catch (error) {
     if (seq !== statsSeq) return
-    ElMessage.error(error.response?.data?.detail || '统计加载失败')
+    statsError.value = error.response?.data?.detail || '统计加载失败'
+  } finally {
+    if (seq === statsSeq) statsLoading.value = false
   }
 }
 
@@ -426,11 +469,21 @@ async function fetchAll({ silent = false } = {}) {
     const [runList, convList, runStats] = await Promise.all([
       listRuns({ limit: 200 }),
       listConversations().catch(() => []),
-      getRunStats(7, period.value).catch(() => null),
+      // 统计失败单独报错（持久错误条），不拖垮运行记录列表
+      getRunStats(7, period.value).then(
+        (value) => ({ ok: true, value }),
+        (error) => ({ ok: false, error }),
+      ),
     ])
     runs.value = runList
-    // 统计拉取失败（runStats=null）保留上次数据，别把统计卡整块撤掉
-    if (runStats) stats.value = runStats
+    runsError.value = ''
+    if (runStats.ok) {
+      if (runStats.value) stats.value = runStats.value
+      statsError.value = ''
+    } else {
+      statsError.value =
+        runStats.error?.response?.data?.detail || '统计加载失败'
+    }
     const map = {}
     for (const c of convList || []) {
       map[c.id] = c.title || `会话 ${c.id}`
@@ -440,7 +493,9 @@ async function fetchAll({ silent = false } = {}) {
     await nextTick()
     renderCharts()
   } catch (error) {
-    if (!silent) ElMessage.error(error.response?.data?.detail || '加载失败')
+    const detail = error.response?.data?.detail || '加载失败'
+    runsError.value = detail
+    if (!silent) ElMessage.error(detail)
   } finally {
     if (!silent) loading.value = false
   }
@@ -503,7 +558,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .runs-page {
-  height: calc(100vh - var(--titlebar-h, 0px) - 32px);
+  height: 100%;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -603,6 +658,14 @@ onBeforeUnmount(() => {
   color: var(--text-1);
 }
 
+
+.runs-skeleton {
+  padding: 8px 4px;
+}
+
+.feedback-none {
+  color: var(--text-3);
+}
 
 /* 入场动效由路由过渡统一提供（App.vue 的 page 过渡），避免双重动画 */
 </style>

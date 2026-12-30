@@ -25,16 +25,19 @@
 .settings-card {
   display: flex;
   flex-direction: column;
-  height: 640px;
+  /* 窗口矮时随视口收缩，避免弹窗上下溢出且内容区不可滚动 */
+  height: min(640px, calc(100vh - 48px));
+  min-height: 360px;
 }
 
 /* ---- 顶部横向导航 ---- */
 .settings-topbar {
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
-  padding: 12px 20px;
+  gap: 8px 12px;
+  padding: 12px 16px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-card-2);
 }
@@ -64,14 +67,36 @@
   color: var(--text-1);
 }
 
+/* 部署形态徽标：桌面端 / 网页版（能力差异提示） */
+.settings-env-badge {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-card);
+  color: var(--text-3);
+  font-size: var(--font-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: help;
+}
+
 .settings-tabs {
-  flex: 1;
+  /* flex-basis 0：顶栏允许换行时，标签页留在第一行收缩滚动，
+     只让 search 工具栏（flex-basis 100%）单独换到下一行 */
+  flex: 1 1 0%;
+  min-width: 0;
   display: flex;
-  gap: 6px;
-  justify-content: center;
+  gap: 4px;
+  justify-content: flex-start;
+  /* 标签变多/弹窗变窄时横向滚动，关闭按钮始终固定在滚动区外 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0 4px;
+  overscroll-behavior-x: contain;
 }
 
 .settings-tab {
+  flex: 0 0 auto;
   padding: 0;
   border: none;
   background: transparent;
@@ -79,15 +104,37 @@
   border-radius: var(--radius-md);
 }
 
+.settings-tabs::-webkit-scrollbar {
+  height: 4px;
+  width: 4px;
+}
+
+.settings-tabs::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 2px;
+}
+
+.settings-tabs::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.settings-tab:focus-visible {
+  outline: none;
+}
+
+.settings-tab:focus-visible .settings-tab-inner {
+  box-shadow: var(--focus-ring);
+}
+
 .settings-tab-inner {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 16px;
+  padding: 8px 12px;
   border-radius: var(--radius-md);
   font-size: var(--font-base);
   color: var(--text-2);
-  transition: all 0.2s;
+  transition: background 0.2s, color 0.2s, box-shadow 0.2s;
   user-select: none;
   white-space: nowrap;
 }
@@ -104,8 +151,22 @@
   box-shadow: var(--shadow-pop);
 }
 
+/* 标签上的未保存圆点：仅实际有改动字段的页签亮起 */
+.settings-tab-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+
+.settings-tab.active .settings-tab-dot {
+  background: var(--text-on-brand);
+}
+
 .settings-close {
   flex-shrink: 0;
+  margin-left: 4px;
   color: var(--text-3);
 }
 
@@ -228,6 +289,163 @@
   line-height: 1.7;
 }
 
+/* 设置 · 快捷键速查（应用设置面板，复用全局 SHORTCUT_GROUPS） */
+.shortcut-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.shortcut-settings-group {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+}
+
+.shortcut-settings-group-title {
+  margin-bottom: 6px;
+  font-size: var(--font-2xs);
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+.shortcut-settings-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  font-size: var(--font-xs);
+}
+
+.shortcut-settings-keys {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.shortcut-settings-keys kbd,
+.settings-tip kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-card-2);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--font-2xs);
+  line-height: 1.5;
+}
+
+.shortcut-settings-plus {
+  color: var(--text-3);
+  font-size: var(--font-2xs);
+}
+
+.shortcut-settings-desc {
+  color: var(--text-2);
+  text-align: right;
+  line-height: 1.5;
+}
+
+.settings-tip code {
+  font-family: var(--font-mono);
+  font-size: var(--font-2xs);
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-card-2);
+  color: var(--text-2);
+}
+
+/* ---- 多模型（嵌入 / 重排）列表 ---- */
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  transition: border-color 0.15s ease;
+}
+
+.model-row:hover {
+  border-color: var(--accent);
+}
+
+.model-row.is-active {
+  border-color: var(--accent);
+  background: var(--primary-soft);
+}
+
+.model-radio {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  margin-right: 0;
+}
+
+.model-radio :deep(.el-radio__label) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.model-name {
+  font-size: var(--font-sm);
+  font-weight: 600;
+  color: var(--text-1);
+  flex-shrink: 0;
+}
+
+.model-desc {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--font-xs);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.model-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.model-switch-alert {
+  margin-top: 10px;
+}
+
+.model-build-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.model-build-progress {
+  font-size: var(--font-xs);
+  color: var(--text-3);
+}
+
 .settings-save-row {
   padding-top: 4px;
 }
@@ -245,6 +463,146 @@
   word-break: break-all;
 }
 
+/* 设置页 · 技能消化进度与摘要健康 */
+.digest-job-card,
+.digest-health {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  background: var(--bg-card-2);
+}
+
+.digest-job-card.is-failed {
+  border-color: var(--danger-border);
+}
+
+.digest-job-card.is-warning,
+.digest-health.is-warning {
+  border-color: var(--warning-border);
+}
+
+.digest-job-head,
+.digest-health-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.digest-job-title,
+.digest-health-title {
+  font-size: var(--font-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.digest-job-time {
+  margin-left: auto;
+  font-size: var(--font-xs);
+  color: var(--text-3);
+}
+
+.digest-job-card .el-progress {
+  margin: 10px 0 8px;
+}
+
+.digest-job-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 6px;
+  font-size: var(--font-xs);
+  color: var(--text-2);
+}
+
+.digest-job-current {
+  color: var(--primary-text);
+  font-weight: 600;
+}
+
+.digest-job-error {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: var(--font-xs);
+  word-break: break-word;
+}
+
+.digest-meta-bad {
+  color: var(--danger-text);
+  font-weight: 600;
+}
+
+.digest-health-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 8px;
+  font-size: var(--font-xs);
+  color: var(--text-2);
+}
+
+.digest-health-grid strong {
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.digest-health-notes {
+  margin-top: 8px;
+  font-size: var(--font-xs);
+  color: var(--text-2);
+  line-height: 1.65;
+}
+
+.digest-failures {
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  background: var(--danger-bg);
+}
+
+.digest-failures-title {
+  font-size: var(--font-xs);
+  font-weight: 600;
+  color: var(--danger-text);
+  margin-bottom: 6px;
+}
+
+.digest-failure-row {
+  display: flex;
+  gap: 8px;
+  font-size: var(--font-xs);
+  color: var(--text-2);
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.digest-failure-name {
+  color: var(--text-1);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.digest-failure-err {
+  color: var(--danger-text);
+}
+
+.digest-last-tip {
+  margin-bottom: 10px;
+}
+
+.memory-export-head {
+  margin-top: 18px;
+}
+
+.memory-index-head {
+  margin-top: 18px;
+}
+
 .memory-textarea :deep(.el-textarea__inner) {
   font-family: var(--font-mono);
   font-size: var(--font-sm);
@@ -254,17 +612,31 @@
 /* ---- 外观 ---- */
 .theme-options {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
 .theme-card {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  appearance: none;
+  -webkit-appearance: none;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 10px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
   cursor: pointer;
   background: var(--bg-card-2);
-  transition: all 0.2s;
+  transition: border-color 0.2s, background 0.2s, box-shadow 0.2s;
+}
+
+.theme-card:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
 }
 
 .theme-card:hover {
@@ -343,10 +715,11 @@
 .theme-name {
   font-size: var(--font-sm);
   color: var(--text-1);
+  overflow-wrap: anywhere;
 }
 
 .theme-check {
-  color: var(--primary);
+  color: var(--primary-text);
   font-size: var(--font-lg);
 }
 
@@ -406,7 +779,7 @@
   padding: 12px;
   margin-bottom: 10px;
   background: var(--bg-card-2);
-  transition: all 0.2s;
+  transition: border-color 0.2s, background-color 0.2s, box-shadow 0.2s;
 }
 
 .provider-card:hover {
@@ -536,13 +909,13 @@
 }
 
 .probe-badge.ok {
-  color: var(--success);
+  color: var(--success-text);
   border-color: var(--success);
   background: color-mix(in srgb, var(--success) 12%, transparent);
 }
 
 .probe-badge.fail {
-  color: var(--danger);
+  color: var(--danger-text);
   border-color: var(--danger);
   background: var(--danger-bg);
 }
@@ -615,6 +988,10 @@
 
 .generic-select {
   width: 210px;
+}
+
+.token-input {
+  width: 320px;
 }
 
 /* ---------- 子代理类型 ---------- */
@@ -696,7 +1073,7 @@
   background: var(--bg-card-2);
   border: 1px solid var(--border);
   cursor: pointer;
-  transition: all 0.2s;
+  transition: color 0.2s, border-color 0.2s, background-color 0.2s;
 }
 
 .source-chip:hover {
@@ -734,14 +1111,14 @@
   border-radius: 8px;
   background: var(--el-color-warning-light-9);
   color: var(--el-color-warning-dark-2);
-  font-size: 13px;
+  font-size: var(--font-sm);
   cursor: pointer;
 }
 .agent-banner:hover {
   border-color: var(--el-color-warning-light-3);
 }
 .skill-date {
-  font-size: 11px;
+  font-size: var(--font-2xs);
   color: var(--text-3);
 }
 .agent-preview {
@@ -752,7 +1129,7 @@
   border-radius: 8px;
   background: var(--el-fill-color-light);
   color: var(--el-text-color-primary);
-  font-size: 12.5px;
+  font-size: var(--font-xs);
   line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
@@ -798,7 +1175,7 @@
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-md);
-  color: var(--primary);
+  color: var(--primary-text);
   background: var(--bg-active);
 }
 
@@ -844,7 +1221,7 @@
 }
 
 .skill-remove:hover {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .hidden-head {
@@ -1223,7 +1600,7 @@
 }
 
 .font-sample {
-  font-size: 19px;
+  font-size: var(--font-xl);
   line-height: 1.25;
   color: var(--text-1);
   white-space: nowrap;
@@ -1525,4 +1902,367 @@
   font-size: var(--font-sm);
   line-height: var(--lh-base);
   color: var(--text-3);
+}
+
+/* ==================== 设置 · 诊断与存储（2026-11-25） ==================== */
+.settings-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.settings-label-row .settings-label {
+  margin-bottom: 0;
+}
+
+.doctor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.doctor-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.doctor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.doctor-title {
+  font-size: var(--font-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.doctor-detail {
+  font-size: var(--font-xs);
+  line-height: 1.6;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.doctor-hint {
+  font-size: var(--font-xs);
+  line-height: 1.6;
+  color: var(--el-color-warning, #b88230);
+}
+
+.storage-disk {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.storage-disk-text {
+  font-size: var(--font-xs);
+  color: var(--text-2);
+}
+
+.storage-size {
+  min-width: 84px;
+  font-size: var(--font-sm);
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.storage-meta {
+  margin-left: 10px;
+  white-space: nowrap;
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.cleanup-result {
+  margin-top: 10px;
+  font-size: var(--font-xs);
+  line-height: 1.8;
+  color: var(--text-2);
+}
+
+/* 维护 · 成本护栏状态行 */
+.cost-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: var(--font-xs);
+  color: var(--text-2);
+}
+
+.cost-summary b {
+  color: var(--text-1);
+}
+
+/* ==================== 设置搜索 + 基础/全部级别（B2） ====================
+   搜索栏在导航块（.settings-topbar）内：
+   - 横向导航（默认布局）下换行排在标签页下方，占满一整行；
+   - Claude/Hermes 竖排导航（layout.css）下贴在导航列最底部，不再挤进内容区。 */
+.settings-toolbar {
+  order: 10;
+  flex: 1 0 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0 0;
+  border-top: 1px dashed var(--border);
+  background: transparent;
+}
+
+.settings-search-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 380px;
+}
+
+.settings-search-input {
+  width: 100%;
+}
+
+.settings-search-results {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 30;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-pop);
+}
+
+.settings-search-hit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-search-hit:hover,
+.settings-search-hit:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.settings-search-pane {
+  font-size: var(--font-2xs);
+  color: var(--primary-text);
+}
+
+.settings-search-label {
+  font-size: var(--font-sm);
+  font-weight: 600;
+}
+
+.settings-search-snippet {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-2xs);
+  color: var(--text-3);
+}
+
+.settings-search-empty {
+  padding: 10px 8px;
+  font-size: var(--font-xs);
+  color: var(--text-3);
+}
+
+/* 搜索结果定位闪烁 */
+.settings-section.settings-hit-flash {
+  border-radius: var(--radius-md);
+  animation: settings-hit-flash 1.8s ease-out;
+}
+
+@keyframes settings-hit-flash {
+  0% {
+    background: var(--primary-soft);
+  }
+  100% {
+    background: transparent;
+  }
+}
+
+/* 维护：体检修复按钮与诊断包 */
+.doctor-fix-row {
+  margin-top: 6px;
+}
+
+.doctor-fix-tag {
+  margin-left: 6px;
+}
+
+.doctor-item-fix {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.import-file-input {
+  display: none;
+}
+
+.settings-link-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--text-2);
+  font-size: var(--font-xs);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.settings-link-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary-text);
+}
+
+.settings-link-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (max-width: 520px) {
+  .theme-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ==================== 窄屏设置弹窗 ==================== */
+@media (max-width: 720px) {
+  html .settings-dialog,
+  html[data-layout] .settings-dialog {
+    width: calc(100vw - 16px) !important;
+    max-width: calc(100vw - 16px);
+  }
+
+  html .settings-card,
+  html[data-layout] .settings-card {
+    flex-direction: column;
+    height: calc(100vh - 24px);
+    height: calc(100dvh - 24px);
+    max-height: calc(100vh - 24px);
+    min-height: 0;
+  }
+
+  html .settings-topbar,
+  html[data-layout] .settings-topbar {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    width: auto;
+    padding: 10px 10px 8px;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
+  html .settings-toolbar,
+  html[data-layout] .settings-toolbar {
+    order: 10;
+    flex: 1 0 100%;
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 0 0;
+    border-top: 1px dashed var(--border);
+  }
+
+  html .settings-search-wrap,
+  html[data-layout] .settings-search-wrap {
+    flex: 1 1 auto;
+    width: auto;
+    max-width: none;
+  }
+
+  html .settings-search-results,
+  html[data-layout] .settings-search-results {
+    top: calc(100% + 4px);
+    bottom: auto;
+    left: 0;
+    right: 0;
+    width: auto;
+  }
+
+  html .settings-brand .brand-title {
+    display: none;
+  }
+
+  html .settings-tabs,
+  html[data-layout] .settings-tabs {
+    flex: 1 1 0%;
+    flex-direction: row;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    min-width: 0;
+    padding: 2px 0;
+  }
+
+  html .settings-tab,
+  html[data-layout] .settings-tab {
+    width: auto;
+  }
+
+  html .settings-tab-inner,
+  html[data-layout] .settings-tab-inner {
+    width: auto;
+    justify-content: center;
+    padding: 7px 10px;
+    font-size: var(--font-sm);
+  }
+
+  html .settings-close,
+  html[data-layout] .settings-close {
+    position: static;
+    margin-left: 0;
+  }
+
+  html .settings-content,
+  html[data-layout] .settings-content {
+    padding: 16px 14px 20px;
+  }
 }

@@ -48,7 +48,7 @@ MODE_READ_ONLY = {
     MODE_EXECUTE: False,
 }
 READ_FS_TOOLS = ("list_dir", "read_file", "grep_search", "skill_view")
-RESEARCH_TOOLS = ("knowledge_base_search", "web_search", *READ_FS_TOOLS)
+RESEARCH_TOOLS = ("knowledge_base_search", "web_search", "web_fetch", *READ_FS_TOOLS)
 EXECUTE_TOOLS = (
     *RESEARCH_TOOLS,
     "write_file",
@@ -80,6 +80,7 @@ MODE_SHORT_LABELS = {
 TOOL_LABELS = {
     "knowledge_base_search": "知识库检索",
     "web_search": "联网搜索",
+    "web_fetch": "抓取网页正文",
     "list_dir": "列目录",
     "read_file": "读取文件",
     "grep_search": "搜索内容",

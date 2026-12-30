@@ -17,6 +17,10 @@ export function pushSuspendedCards(msg, ops) {
       reason: '',
       risk: op.risk === 'high' ? 'high' : '',
       risk_reason: op.risk_reason || '',
+      // 权限模型 v2：审批卡展示能力/来源/原因（decision_reason 与用户备注 p.reason 区分）
+      capability: op.capability || '',
+      policy_source: op.policy_source || '',
+      decision_reason: op.reason || '',
       // 服务端已按「命令类且非高危」给出 rememberable；旧服务回退到名称判断
       rememberable:
         op.rememberable !== undefined
@@ -50,7 +54,10 @@ export function hasPendingSuspension(messages) {
         m.planApproval.state === 'pending') ||
       (m.questionRequest &&
         m.questionRequest._suspended &&
-        m.questionRequest.state === 'pending'),
+        m.questionRequest.state === 'pending') ||
+      (m.mcpTrustRequest &&
+        m.mcpTrustRequest._suspended &&
+        m.mcpTrustRequest.state === 'pending'),
   )
 }
 
@@ -96,6 +103,11 @@ export function markSuspendedCardsStale(messages, reason) {
       request.state = 'cancelled'
       request._suspended = false
     }
+    const trust = msg.mcpTrustRequest
+    if (trust && trust._suspended && trust.state === 'pending') {
+      trust.state = 'cancelled'
+      trust._suspended = false
+    }
   }
 }
 
@@ -120,6 +132,11 @@ export function resetSuspendedCards(messages) {
     const request = msg.questionRequest
     if (request && request._suspended && request.state === 'answered') {
       request.state = 'pending'
+    }
+    const trust = msg.mcpTrustRequest
+    if (trust && trust._suspended && trust.state === 'decided') {
+      trust.state = 'pending'
+      trust.decisions = {}
     }
   }
 }

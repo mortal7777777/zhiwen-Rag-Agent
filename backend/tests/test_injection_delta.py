@@ -56,6 +56,27 @@ def test_context_window_defaults_and_variants():
     assert context_window_for(s) == 32_000  # 显式配置优先
 
 
+def test_context_window_declared_by_provider():
+    """供应商声明窗口：模型通配符 > 接口级默认；显式 MODEL_CONTEXT_WINDOW 仍最高。"""
+    s = FakeSettings()
+    s.providers = [
+        {"id": "p1", "model": "deepseek-v4.1-flash", "context_window": 64000}
+    ]
+    s.active_chat_provider = "p1"
+    assert context_window_for(s) == 64_000
+    s.providers = [
+        {
+            "id": "p1",
+            "model": "deepseek-v4.1-flash",
+            "context_window": 64000,
+            "model_context_windows": {"deepseek-v4*": 256_000},
+        }
+    ]
+    assert context_window_for(s) == 256_000
+    s.model_context_window = 32_000
+    assert context_window_for(s) == 32_000
+
+
 def test_budget_clamped_to_window():
     s = FakeSettings()
     s.model_context_window = 128_000
@@ -64,6 +85,6 @@ def test_budget_clamped_to_window():
 
     assert service._clamp_to_context_window(96_000) == 96_000      # 未超窗
     assert service._clamp_to_context_window(200_000) == 96_000     # 夹到 128K−32K
-    # 极小窗口也不至于把预算夹到不可用
+    # 极小窗口：预留夹到半窗（10K），预算 10K——8K 下限 + 32K 预留会超窗
     s.model_context_window = 20_000
-    assert service._clamp_to_context_window(96_000) == 8_000
+    assert service._clamp_to_context_window(96_000) == 10_000

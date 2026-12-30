@@ -5,18 +5,22 @@
  */
 import { computed, inject, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import {
   getSettings,
   switchChatProvider,
   switchChatThinking,
   switchToolPermissionMode,
 } from '../api'
+import {
+  normalizePermissionMode,
+  permissionEnvLabel,
+  permissionModeLabel,
+  permissionTooltip,
+} from '../utils/permissionModes.js'
 
-const PERMISSION_LABELS = {
-  ask: '每次确认',
-  acceptedits: '自动接受编辑',
-  allow: '自动批准',
-}
+// C4：旧 allow 迁移到 bypass 后首次「使用」时也需强警告（每页面会话一次）
+let bypassHostAlerted = false
 const THINKING_LABELS = { low: '低', medium: '中', high: '高', max: '最高' }
 const THINKING_OPTIONS = [
   { value: 'low', label: '低' },
@@ -30,7 +34,10 @@ export function useQuickSwitch() {
   const quickActiveId = ref('')
   const quickModel = ref('')
   const quickBusy = ref(false)
-  const quickPermissionMode = ref('ask')
+  // 首次 getSettings 成功后才为 true（首次上手引导据此避免首帧误显示）
+  const quickLoaded = ref(false)
+  const quickPermissionMode = ref('manual')
+  const permissionSummary = ref(null)
   const quickThinkingEnabled = ref(true)
   const quickThinkingEffort = ref('high')
   const modeBusy = ref(false)
@@ -40,8 +47,14 @@ export function useQuickSwitch() {
   const quickActiveName = computed(
     () => quickProviders.value.find((p) => p.id === quickActiveId.value)?.name || '',
   )
-  const quickPermissionLabel = computed(
-    () => PERMISSION_LABELS[quickPermissionMode.value] || PERMISSION_LABELS.ask,
+  const quickPermissionLabel = computed(() =>
+    permissionModeLabel(quickPermissionMode.value),
+  )
+  const quickPermissionEnvLabel = computed(() =>
+    permissionEnvLabel((permissionSummary.value || {}).execution_env || 'host'),
+  )
+  const permissionChipTooltip = computed(() =>
+    permissionTooltip(quickPermissionMode.value, permissionSummary.value),
   )
   const quickThinkingLabel = computed(() => {
     if (!quickThinkingEnabled.value) return '关闭'
@@ -56,9 +69,24 @@ export function useQuickSwitch() {
       )
       quickActiveId.value =
         snapshot.active_chat_provider || quickProviders.value[0]?.id || ''
-      quickPermissionMode.value =
-        (snapshot.editable || {}).tool_permission_mode || 'ask'
+      quickPermissionMode.value = normalizePermissionMode(
+        (snapshot.editable || {}).tool_permission_mode || 'manual',
+      )
+      permissionSummary.value = snapshot.permission_summary || null
+      if (
+        quickPermissionMode.value === 'bypass' &&
+        (permissionSummary.value || {}).bypass_host_warning &&
+        !bypassHostAlerted
+      ) {
+        bypassHostAlerted = true
+        ElMessageBox.alert(
+          '当前为 Bypass（高级）模式 · 本机执行：等价于本机用户权限，可读写任意文件、访问任意服务，不只是跳过确认。高危命令（T3）与控制面/密钥路径仍会被拒绝或要求确认。',
+          'Bypass 模式强警告',
+          { confirmButtonText: '知道了', type: 'warning' },
+        ).catch(() => {})
+      }
       syncQuickModel()
+      quickLoaded.value = true
     } catch {
       /* 后端未就绪时静默，不影响对话主流程 */
     }
@@ -94,15 +122,58 @@ export function useQuickSwitch() {
     }
   }
 
+  async function applyPermissionSwitch(mode, options = {}) {
+    const res = await switchToolPermissionMode(mode, options)
+    quickPermissionMode.value = normalizePermissionMode(
+      res.tool_permission_mode || mode,
+    )
+    if (res.permission_summary) {
+      permissionSummary.value = res.permission_summary
+    } else if (permissionSummary.value) {
+      permissionSummary.value = {
+        ...permissionSummary.value,
+        mode: quickPermissionMode.value,
+      }
+    }
+    ElMessage.success(
+      `权限模式：${permissionModeLabel(quickPermissionMode.value)}（对后续消息生效）`,
+    )
+  }
+
   async function onPermissionModeSwitch(mode) {
-    if (!mode || modeBusy.value || mode === quickPermissionMode.value) return
+    if (!mode) return
+    if (mode === '__manage__') {
+      openSettingsTab?.('approval')
+      return
+    }
+    if (modeBusy.value || normalizePermissionMode(mode) === quickPermissionMode.value) {
+      return
+    }
     modeBusy.value = true
     try {
-      const res = await switchToolPermissionMode(mode)
-      quickPermissionMode.value = res.tool_permission_mode || mode
-      ElMessage.success(
-        `权限模式：${PERMISSION_LABELS[quickPermissionMode.value] || mode}（对后续消息生效）`,
-      )
+      try {
+        await applyPermissionSwitch(mode)
+      } catch (error) {
+        // C4：host 模式下切到 bypass 需强警告确认（后端 409）
+        if (error.response?.status === 409) {
+          try {
+            await ElMessageBox.confirm(
+              'Bypass（高级）在 host 模式下等价于本机用户权限：可读写任意文件、访问任意服务，不只是跳过确认。确定启用吗？',
+              '启用 Bypass 模式',
+              {
+                confirmButtonText: '仍要启用',
+                cancelButtonText: '取消',
+                type: 'warning',
+              },
+            )
+          } catch {
+            return
+          }
+          await applyPermissionSwitch('bypass', { confirm_bypass: true })
+        } else {
+          throw error
+        }
+      }
     } catch (error) {
       ElMessage.error(error.response?.data?.detail || '切换权限模式失败')
       await loadQuickProviders()
@@ -145,9 +216,13 @@ export function useQuickSwitch() {
     quickActiveId,
     quickModel,
     quickBusy,
+    quickLoaded,
     quickActiveName,
     quickPermissionMode,
     quickPermissionLabel,
+    quickPermissionEnvLabel,
+    permissionSummary,
+    permissionChipTooltip,
     quickThinkingEnabled,
     quickThinkingEffort,
     quickThinkingLabel,

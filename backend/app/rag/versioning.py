@@ -8,8 +8,10 @@ list_data_files 的 rglob 扫进索引。
 
 from __future__ import annotations
 
+import errno
 import logging
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -70,13 +72,28 @@ def archive_path(settings, doc_relative_path: str, file_name: str) -> Path:
     return path
 
 
+def _move_file(src: Path, dst: Path) -> None:
+    """跨文件系统安全的文件移动：同盘走原子 replace，EXDEV 时退化为复制+删除。
+
+    Docker 下 /data 与 /data_versions 是两个独立卷（不同设备），rename(2) 会
+    报 [Errno 18] Invalid cross-device link；原生部署两者同盘，原子路径不变。
+    """
+    try:
+        src.replace(dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.copy2(src, dst)
+        src.unlink()
+
+
 def archive_file(settings, doc_relative_path: str, src: Path, version_no: str) -> Path:
-    """把 src 文件移入归档目录（data 与 data_versions 同盘，用 replace 原子移动）。"""
+    """把 src 文件移入归档目录（同盘原子移动；跨卷退化为复制+删除）。"""
     target = archive_path(
         settings, doc_relative_path, version_file_name(version_no, src.name)
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    src.replace(target)
+    _move_file(src, target)
     return target
 
 
@@ -169,7 +186,7 @@ def archive_as_version(
                 except Exception:
                     pass
             try:
-                moved.replace(src)
+                _move_file(moved, src)
             except Exception as rollback_exc:
                 logger.warning("归档回滚失败：%s", rollback_exc)
             raise
@@ -223,7 +240,7 @@ def restore_version(
                     note=(note or "").strip(),
                 )
             except Exception:
-                moved.replace(current_path)
+                _move_file(moved, current_path)
                 raise
 
         # 版本文件落回 data/
@@ -239,15 +256,18 @@ def restore_version(
         target_path = data_dir / new_rel
         target_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            version_file.replace(target_path)
+            _move_file(version_file, target_path)
         except Exception:
             # 尽力回滚：刚归档的当前版本移回 + 删除其版本行
             if replaced_row is not None:
                 try:
                     repo.delete_document_version(db, replaced_row.id)
-                    archive_path(
-                        service.settings, doc_rel, replaced_row.file_name
-                    ).replace(current_path)
+                    _move_file(
+                        archive_path(
+                            service.settings, doc_rel, replaced_row.file_name
+                        ),
+                        current_path,
+                    )
                 except Exception as rollback_exc:
                     logger.warning("恢复回滚失败：%s", rollback_exc)
             raise

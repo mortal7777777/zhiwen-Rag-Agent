@@ -218,3 +218,97 @@ class APIReranker:
                 seen.add(id(doc))
                 out.append(doc)
         return out
+
+
+class RuntimeReranker:
+    """通过本地模型运行时 HTTP Worker 调用 BGE 重排（冻结核心无 torch 时使用）。"""
+
+    def __init__(self, base_url: str, timeout: float = 300.0):
+        self.base_url = str(base_url or "").rstrip("/")
+        self.timeout = float(timeout or 300.0)
+
+    @property
+    def device(self) -> str:
+        return "local-runtime"
+
+    def _kick_runtime(self) -> None:
+        try:
+            from ..extension_supervisor import get_supervisor_if_started
+
+            sup = get_supervisor_if_started()
+            if sup is not None:
+                sup.ensure_local_model_runtime(True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _post(self, path: str, payload: dict) -> dict:
+        from ..capabilities import is_local_url
+        from ..network import make_httpx_client, make_local_client
+
+        factory = make_local_client if is_local_url(self.base_url) else make_httpx_client
+        url = f"{self.base_url}{path}"
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with factory(timeout=self.timeout) as client:
+                    resp = client.post(url, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                if not isinstance(data, dict):
+                    raise RuntimeError(f"本地模型运行时响应格式异常（{path}）")
+                return data
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt == 0:
+                    self._kick_runtime()
+                    time.sleep(0.4)
+                    continue
+                break
+        raise RuntimeError(
+            f"本地模型运行时调用失败（{url}）：{str(last_exc)[:200]}"
+        ) from last_exc
+
+    def rerank(
+        self,
+        query: str,
+        documents: list[Document],
+        top_k: int = 4,
+    ) -> list[Document]:
+        if not documents:
+            return []
+        data = self._post(
+            "/rerank",
+            {
+                "query": str(query or ""),
+                "documents": [doc.page_content for doc in documents],
+                "top_k": max(1, int(top_k or 4)),
+            },
+        )
+        results = data.get("results") or []
+        scores: dict[int, float] = {}
+        for item in results:
+            try:
+                scores[int(item.get("index", -1))] = float(
+                    item.get("relevance_score", 0.0)
+                )
+            except (TypeError, ValueError, AttributeError):
+                continue
+        ranked = sorted(
+            ((i, doc) for i, doc in enumerate(documents) if i in scores),
+            key=lambda pair: scores[pair[0]],
+            reverse=True,
+        )
+        out: list[Document] = []
+        for index, doc in ranked[:top_k]:
+            doc.metadata["rerank_score"] = round(scores[index], 4)
+            out.append(doc)
+        if len(out) < top_k:
+            seen = {id(doc) for _, doc in ranked[:top_k]}
+            for doc in documents:
+                if len(out) >= top_k:
+                    break
+                if id(doc) in seen:
+                    continue
+                seen.add(id(doc))
+                out.append(doc)
+        return out

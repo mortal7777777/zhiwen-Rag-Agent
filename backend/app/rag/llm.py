@@ -58,13 +58,17 @@ PER_BOOK_TEMPLATE = """用户问题点名了若干本书。请为每本书生成
 
 
 class DeepSeekChat:
-    """基于检索上下文的生成模型（API 格式由供应商配置决定）。"""
+    """基于检索上下文的生成模型（API 格式由供应商配置决定）。
+
+    RAG 回答默认温度 0.2：在可读性与事实稳定性之间折中，低于自由对话温度。
+    """
 
     def __init__(
         self,
         provider: dict,
-        temperature: float = 0.3,
+        temperature: float = 0.2,
         rewrite_temperature: float = 0.0,
+        rewrite_model: str | None = None,
     ):
         from ..runtime_config import build_chat_model, thinking_extra_body, thinking_param
 
@@ -79,6 +83,7 @@ class DeepSeekChat:
         # 检索改写是确定性输出，关闭思考（思考模式下 temperature 无效）
         self._rewrite_llm = build_chat_model(
             cfg,
+            model=rewrite_model or None,
             temperature=rewrite_temperature,
             thinking={"type": "disabled"},
             extra_body={"thinking": {"type": "disabled"}},

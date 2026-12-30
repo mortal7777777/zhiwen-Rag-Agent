@@ -14,6 +14,7 @@ import mimetypes
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from langchain_core.documents import Document
 from ...config import Settings
 from ...monitoring import metrics
 from ..embeddings import LocalBGEEmbeddings
+from ..jobs import IndexJobStore, JobCancelled
 from ..loader import SUPPORTED_SUFFIXES, list_data_files, load_documents
 from ..llm import DeepSeekChat
 from ..query_expander import QueryExpander
@@ -47,11 +49,18 @@ from ..store import IDX_SCHEMA_VERSION, OpenSearchStore, slugify
 from ..dedup import DedupChecker
 from ..versioning import archive_file, validate_version_no
 from ...runtime_config import (
+    active_embedding_entry,
+    active_reranker_entry,
     chat_model_supports_vision,
     chat_provider_config,
     effective,
     effective_or,
+    embedding_entry_alias,
+    embedding_entry_slug,
+    embedding_model_entries,
+    resolve_task_model_name,
 )
+from ..model_registry import build_embeddings, build_reranker
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -80,6 +89,15 @@ class UploadOutcome:
 
 
 class RAGServiceBase:
+    def _opensearch_url(self) -> str:
+        """OpenSearch 地址：external 扩展 manifest 的 config.url 覆盖默认设置。"""
+        try:
+            from ...extensions import resolve_opensearch_url
+
+            return resolve_opensearch_url(self.settings)
+        except Exception:
+            return self.settings.opensearch_url
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self._parent_splitter, self._child_splitter = build_parent_child_splitters(
@@ -92,6 +110,9 @@ class RAGServiceBase:
         self._embeddings: LocalBGEEmbeddings | None = None
         self._reranker: LocalReranker | None = None
         self._store: OpenSearchStore | None = None
+        # 多模型：当前实际服务的 embedding 条目（目标索引未就绪时回退旧模型）
+        self._serving_entry: dict | None = None
+        self._legacy_alias_migrated = False
         self._chat: DeepSeekChat | None = None
         self._query_expander: QueryExpander | None = None
         self._vision = None
@@ -102,6 +123,9 @@ class RAGServiceBase:
         self._llm_semaphore = threading.BoundedSemaphore(settings.llm_max_concurrency)
         # 索引维护单写者锁：上传/删除/重建/检索触发的增量维护在此串行
         self._index_lock = threading.RLock()
+        # 上传落盘短锁：defer_index（async_ingest）路径只写文件、不碰索引，
+        # 不能去抢后台入库线程长期持有的 _index_lock（整本书解析+嵌入可达数十分钟）
+        self._upload_lock = threading.Lock()
         # 检索侧 ensure_index 短路时间戳（见 IngestMixin.ensure_index_cached）
         self._last_ensured_at = 0.0
         # 上传查重缓存（按当前 data_dir 惰性构建；data_dir 变化时重建）
@@ -113,6 +137,7 @@ class RAGServiceBase:
             "started_at": None,
             "finished_at": None,
             "error": None,
+            "job_id": None,
         }
         self._rebuild_thread: threading.Thread | None = None
         # 后台增量索引状态（上传/改名/恢复版本 defer_index=True 时启用；
@@ -123,71 +148,228 @@ class RAGServiceBase:
             "started_at": None,
             "finished_at": None,
             "error": None,
+            "job_id": None,
         }
         self._ingest_thread: threading.Thread | None = None
+        # AI 元数据生成（简介/标签/分类）：独立状态与队列，不写进 _ingest_state
+        # （其键集有测试快照锁死）；入库完成后只把成功文件塞进队列。
+        self._ai_meta_state: dict = {
+            "running": False,
+            "reason": None,
+            "started_at": None,
+            "finished_at": None,
+            "total": 0,
+            "done": 0,
+            "failed": 0,
+            "current": "",
+            "error": None,
+        }
+        self._ai_meta_pending: deque[str] = deque()
+        self._ai_meta_pending_set: set[str] = set()
+        self._ai_meta_changed: set[str] = set()
+        # 入库线程记录的本次成功文件（收尾时统一入队）
+        self._ai_meta_candidates: list[str] = []
+        self._ai_meta_candidates_set: set[str] = set()
+        self._ai_meta_lock = threading.Lock()
+        self._ai_meta_thread: threading.Thread | None = None
+        # 索引任务账本（META_DIR/jobs.json）：重启后仍能看到上次重建/入库死在哪
+        self._jobs = IndexJobStore(settings.meta_dir)
         # GPU 模型生命周期：活跃使用计数 + 空闲释放定时器
         self._gpu_users = 0
         self._last_gpu_use = time.monotonic()
         self._gpu_timer: threading.Timer | None = None
         self._gpu_guard_lock = threading.Lock()
 
+    # ---------------- 索引任务账本（重启对账/状态展示） ----------------
+
+    def reconcile_jobs(self) -> list[dict]:
+        """启动时把上次进程遗留的 running 任务标记为 interrupted。"""
+        try:
+            interrupted = self._jobs.mark_interrupted()
+        except Exception as exc:  # noqa: BLE001 - 账本损坏不能阻止服务启动
+            logger.warning("索引任务对账失败：%s", exc)
+            return []
+        if interrupted:
+            logger.warning(
+                "发现 %d 个上次进程遗留的索引任务，已标记为 interrupted（可重新发起）",
+                len(interrupted),
+            )
+        return interrupted
+
+    def list_jobs(self, limit: int = 10) -> list[dict]:
+        return self._jobs.list(limit)
+
+    def latest_job(self, kind: str | None = None) -> dict | None:
+        return self._jobs.latest(kind)
+
+    def cancel_job(self, job_id: str) -> dict | None:
+        """请求取消运行中的索引任务（None=不存在；ok=False=已结束）。"""
+        return self._jobs.request_cancel(job_id)
+
+    def delete_job(self, job_id: str) -> dict | None:
+        """删除一条已结束的任务记录（None=不存在；ok=False=仍在运行）。"""
+        return self._jobs.delete(job_id)
+
+    def clear_finished_jobs(self) -> dict:
+        """清空已结束的任务记录（保留运行中的任务）。"""
+        return self._jobs.clear_finished()
+
+    def _check_cancelled(self, job_id: str | None) -> None:
+        """任务循环里的取消检查点：命中即抛 JobCancelled 向线程顶层传播。"""
+        if job_id and self._jobs.is_cancel_requested(job_id):
+            raise JobCancelled(f"任务已取消：{job_id}")
+
+    def _job_start(
+        self, kind: str, *, note: str = "", stats: dict | None = None
+    ) -> str | None:
+        try:
+            return str(self._jobs.start(kind, note=note, stats=stats)["id"])
+        except Exception as exc:  # noqa: BLE001 - 账本失败不应阻断任务本身
+            logger.warning("创建索引任务记录失败（继续执行）：%s", exc)
+            return None
+
+    def _job_update(self, job_id: str | None, **fields) -> None:
+        if not job_id:
+            return
+        try:
+            self._jobs.update(job_id, **fields)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("更新索引任务状态失败：%s", exc)
+
+    def _job_finish(
+        self,
+        job_id: str | None,
+        status: str = "succeeded",
+        *,
+        error: str | None = None,
+        stats: dict | None = None,
+    ) -> None:
+        if not job_id:
+            return
+        try:
+            self._jobs.finish(job_id, status, error=error, stats=stats)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("结束索引任务记录失败：%s", exc)
+
+    # ---------------- 多模型（embedding / reranker） ----------------
+
+    def _alias_ready(self, alias: str) -> bool:
+        """别名是否存在且指向物理索引（探测失败按未就绪处理）。"""
+        try:
+            probe = OpenSearchStore(
+                url=self._opensearch_url(), index_name=alias, dimension=1
+            )
+            physical, via_alias = probe.resolve()
+            return bool(physical and via_alias)
+        except Exception as exc:  # noqa: BLE001 - 探测失败只影响回退选择
+            logger.debug("模型索引别名探测失败 %s：%s", alias, exc)
+            return False
+
+    def _migrate_legacy_alias(self) -> None:
+        """把升级前的裸别名迁移成 __slug 形式（幂等，失败不影响检索）。
+
+        旧物理索引名已含模型标签：{index}_{slug}_{dim}_v{schema}_时间戳，
+        因此按前缀认出它属于哪个模型条目，挂新别名后摘掉裸别名。
+        """
+        if self._legacy_alias_migrated:
+            return
+        self._legacy_alias_migrated = True
+        legacy = self.settings.opensearch_index
+        try:
+            probe = OpenSearchStore(
+                url=self._opensearch_url(), index_name=legacy, dimension=1
+            )
+            physical = probe.alias_target(legacy)
+            if not physical:
+                return
+            for entry in embedding_model_entries(self.settings):
+                alias = embedding_entry_alias(self.settings, entry)
+                if alias == legacy:
+                    continue
+                prefix = f"{legacy}_{embedding_entry_slug(entry)}_"
+                if physical.startswith(prefix):
+                    probe.add_alias(physical, alias)
+                    probe.remove_alias(legacy, physical)
+                    logger.info(
+                        "旧索引别名迁移：%s → %s（物理索引 %s）",
+                        legacy,
+                        alias,
+                        physical,
+                    )
+                    break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("旧索引别名迁移失败（继续使用原索引）：%s", exc)
+
+    def migrate_legacy_alias(self) -> None:
+        """启动时把升级前的裸别名迁移成 __slug 形式（只由应用启动调用）。"""
+        self._migrate_legacy_alias()
+
+    def serving_embedding_entry(self) -> dict:
+        """当前实际提供检索/嵌入服务的模型条目。
+
+        目标（active）模型的索引就绪 -> 用它；未就绪（刚切换/待构建）-> 回退到
+        任一已有索引的其他模型，保证构建期间旧索引继续服务检索。
+        """
+        if self._serving_entry is not None:
+            return self._serving_entry
+        entries = embedding_model_entries(self.settings)
+        if len(entries) <= 1:
+            # 单模型（含隐式 legacy）：不存在回退概念，免别名探测（离线/测试更快）
+            self._serving_entry = entries[0]
+            return self._serving_entry
+        active = active_embedding_entry(self.settings)
+        if self._alias_ready(embedding_entry_alias(self.settings, active)):
+            self._serving_entry = active
+            return active
+        fallback = None
+        for entry in entries:
+            if str(entry.get("id")) == str(active.get("id")):
+                continue
+            if self._alias_ready(embedding_entry_alias(self.settings, entry)):
+                fallback = entry
+                break
+        self._serving_entry = fallback or active
+        if fallback is not None:
+            logger.warning(
+                "目标模型索引未就绪，继续用「%s」的索引服务检索（构建完成后再切）",
+                fallback.get("name") or fallback.get("id"),
+            )
+        return self._serving_entry
+
+    def serving_embedding_alias(self) -> str:
+        return embedding_entry_alias(self.settings, self.serving_embedding_entry())
+
+    def embedding_switch_status(self) -> dict:
+        """设置保存后的切换结果：就绪=已秒切；否则提示需要后台构建。"""
+        active = active_embedding_entry(self.settings)
+        alias = embedding_entry_alias(self.settings, active)
+        ready = self._alias_ready(alias)
+        serving = self.serving_embedding_entry()
+        return {
+            "model_id": active.get("id"),
+            "name": active.get("name"),
+            "alias": alias,
+            "ready": ready,
+            "status": "switched" if ready else "needs_build",
+            "serving_model_id": serving.get("id"),
+        }
 
     @property
     def embeddings(self) -> LocalBGEEmbeddings:
-        """嵌入模型：provider=api 且配了 base_url 时用 API，否则本地 BGE。"""
+        """当前服务模型条目的嵌入客户端（目标索引未就绪时回退旧模型）。"""
         if self._embeddings is None:
-            from ...runtime_config import effective
-            from ..embeddings import APIBGEEmbeddings
-
-            provider = str(effective(self.settings, "embedding_provider") or "local")
-            base_url = str(effective(self.settings, "embedding_api_base_url") or "").strip()
-            if provider == "api" and base_url:
-                self._embeddings = APIBGEEmbeddings(
-                    base_url=base_url,
-                    api_key=str(effective(self.settings, "embedding_api_key") or "").strip(),
-                    model=str(effective(self.settings, "embedding_api_model") or "").strip(),
-                )
-                logger.info(
-                    "Embedding 使用 API：%s（模型 %s）",
-                    base_url,
-                    effective(self.settings, "embedding_api_model") or "供应商默认",
-                )
-            else:
-                self._embeddings = LocalBGEEmbeddings(
-                    self.settings.embedding_model_dir,
-                    use_fp16=self.settings.embedding_fp16,
-                )
-                logger.info(
-                    "本地 Embedding 模型就绪：%s（%s，%d 维）",
-                    self.settings.embedding_model_dir.name,
-                    self._embeddings.device,
-                    self._embeddings.dimension,
-                )
+            entry = self.serving_embedding_entry()
+            self._embeddings = build_embeddings(entry, self.settings)
         return self._embeddings
 
 
     @property
     def reranker(self) -> LocalReranker:
-        """重排序模型：provider=api 且配了 base_url 时用 API，否则本地 BGE。"""
+        """激活的重排模型条目（重排不参与索引，随时可换）。"""
         if self._reranker is None:
-            from ...runtime_config import effective
-            from ..reranker import APIReranker
-
-            provider = str(effective(self.settings, "reranker_provider") or "local")
-            base_url = str(effective(self.settings, "reranker_api_base_url") or "").strip()
-            if provider == "api" and base_url:
-                self._reranker = APIReranker(
-                    base_url=base_url,
-                    api_key=str(effective(self.settings, "reranker_api_key") or "").strip(),
-                    model=str(effective(self.settings, "reranker_api_model") or "").strip(),
-                )
-                logger.info(
-                    "Reranker 使用 API：%s（模型 %s）",
-                    base_url,
-                    effective(self.settings, "reranker_api_model") or "供应商默认",
-                )
-            else:
-                self._reranker = LocalReranker(self.settings.reranker_cache_dir)
+            self._reranker = build_reranker(
+                active_reranker_entry(self.settings), self.settings
+            )
         return self._reranker
 
 
@@ -217,15 +399,21 @@ class RAGServiceBase:
             "layout_pdf": self.settings.pdf_layout_enabled,
             "pdf_workers": self.settings.pdf_parse_workers,
         }
+        from ...capabilities import capability_enabled
+
+        ocr_on = capability_enabled("ocr", self.settings)
         requested = str(effective(self.settings, "pdf_parse_backend") or "auto")
+        if not ocr_on and requested in ("auto", "paddle", "vlm"):
+            # OCR 扩展关闭：只走原生文本层，不拉起 Worker、不触发图像/VLM OCR
+            requested = "pymupdf"
         kwargs["parse_backend"] = requested
-        if requested != "pymupdf":
+        if ocr_on and requested != "pymupdf":
             kwargs["paddle_client"] = self.paddle_ocr
         if report is not None:
             kwargs["report"] = report
         if progress_cb is not None:
             kwargs["progress_cb"] = progress_cb
-        vlm_fallback = bool(
+        vlm_fallback = ocr_on and bool(
             effective_or(self.settings, "paddle_ocr_vlm_fallback", False)
         )
         if vlm_fallback and self.vision.configured:
@@ -234,22 +422,52 @@ class RAGServiceBase:
             kwargs["vlm_confidence_min"] = float(
                 effective_or(self.settings, "paddle_ocr_confidence_min", 0.8)
             )
+        vlm_requested = str(requested or "").lower() == "vlm"
         if (
-            self.settings.pdf_vision_ocr_enabled
+            ocr_on
+            and (self.settings.pdf_vision_ocr_enabled or vlm_requested)
             and self.vision.configured
         ):
             kwargs["vision"] = self.vision
-            kwargs["vision_ocr_pages"] = self.settings.pdf_vision_ocr_max_pages
+            pages = int(self.settings.pdf_vision_ocr_max_pages or 0)
+            # 显式 vlm 模式按「整本」处理；页数上限只约束 auto/稀疏页兜底的调用成本
+            kwargs["vision_ocr_pages"] = (
+                -1 if vlm_requested or pages <= 0 else pages
+            )
+            kwargs["vision_ocr_full"] = bool(
+                self.settings.pdf_vision_ocr_full or vlm_requested
+            )
+            kwargs["meta_dir"] = self.settings.meta_dir
         return kwargs
+
+
+    def _index_dimension(self) -> int:
+        """当前服务索引的向量维度：优先已加载模型/账本，避免为了取名触发 BGE 加载。
+
+        索引维护启动时会用维度拼物理索引名；若此时 BGE 已按需卸载（OCR 优先），
+        直接读 `self.embeddings.dimension` 会立刻把模型拉回显存。
+        """
+        dim = getattr(self._embeddings, "cached_dimension", None)
+        if dim:
+            return int(dim)
+        read_manifest = getattr(self, "_read_manifest", None)
+        if callable(read_manifest):
+            try:
+                manifest_dim = (read_manifest() or {}).get("dimension")
+                if manifest_dim:
+                    return int(manifest_dim)
+            except (TypeError, ValueError):
+                pass
+        return self.embeddings.dimension
 
 
     @property
     def store(self) -> OpenSearchStore:
         if self._store is None:
             self._store = OpenSearchStore(
-                url=self.settings.opensearch_url,
-                index_name=self.settings.opensearch_index,
-                dimension=self.embeddings.dimension,
+                url=self._opensearch_url(),
+                index_name=self.serving_embedding_alias(),
+                dimension=self._index_dimension(),
             )
         return self._store
 
@@ -260,16 +478,22 @@ class RAGServiceBase:
             cfg = chat_provider_config(self.settings) or {}
             if not cfg.get("api_key"):
                 raise RuntimeError("未配置对话模型 API Key，无法生成回答")
-            self._chat = DeepSeekChat(cfg)
+            rewrite_model = resolve_task_model_name(
+                self.settings, "rag_rewrite_model", cfg
+            )
+            self._chat = DeepSeekChat(cfg, rewrite_model=rewrite_model or None)
         return self._chat
 
 
     def refresh(self) -> None:
-        """设置变更后重置懒加载缓存（嵌入/重排、模型、查询扩展器、视觉客户端）。"""
+        """设置变更后重置懒加载缓存（嵌入/重排、模型、存储绑定、查询扩展器、视觉客户端）。"""
         with self._gpu_guard_lock:
             self._cancel_gpu_timer_locked()
             self._embeddings = None
             self._reranker = None
+        self._store = None
+        self._serving_entry = None
+        self._last_ensured_at = 0.0
         self._chat = None
         self._query_expander = None
         self._vision = None
@@ -441,6 +665,33 @@ class RAGServiceBase:
             except Exception:
                 pass
             logger.info("GPU 模型空闲 %d 分钟，已释放本地 BGE/reranker", ttl)
+        finally:
+            self._semaphore.release()
+
+
+    def unload_gpu_models(self) -> dict:
+        """立即释放本地 BGE/reranker（显式请求；有检索/索引在用时不强拆）。"""
+        if not self._semaphore.acquire(blocking=False):
+            return {"unloaded": False, "reason": "busy", **self.gpu_models_status()}
+        try:
+            with self._gpu_guard_lock:
+                busy = self._gpu_users > 0
+                if not busy:
+                    loaded = self._embeddings is not None or self._reranker is not None
+                    self._embeddings = None
+                    self._reranker = None
+                    self._cancel_gpu_timer_locked()
+            if busy:
+                return {"unloaded": False, "reason": "busy", **self.gpu_models_status()}
+            if loaded:
+                try:
+                    import torch
+
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                logger.info("已按请求释放本地 BGE/reranker")
+            return {"unloaded": loaded, **self.gpu_models_status()}
         finally:
             self._semaphore.release()
 

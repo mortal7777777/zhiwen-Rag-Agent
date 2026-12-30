@@ -610,7 +610,7 @@ onMounted(() => {
 .q-opt-check {
   margin-left: auto;
   align-self: center;
-  color: var(--primary);
+  color: var(--primary-text);
   font-weight: 700;
   flex-shrink: 0;
 }

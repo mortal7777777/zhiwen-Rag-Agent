@@ -10,6 +10,11 @@ export function buildScopeFromSelection(selected) {
   if (!selected || !selected.length) return null
   if (selected.length === 1) {
     const opt = selected[0]
+    // 分类/标签快捷选项本身就是一组文档：展开成 docs 范围
+    if (opt.type === 'docs') {
+      const values = [...new Set((opt.paths || []).filter(Boolean))]
+      return values.length ? { type: 'docs', values, label: opt.label } : null
+    }
     return { type: opt.type, value: opt.value, label: opt.label }
   }
   const paths = []

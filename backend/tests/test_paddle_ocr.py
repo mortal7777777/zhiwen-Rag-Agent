@@ -168,6 +168,21 @@ def _make_text_pdf(path, pages=3):
         doc.save(path)
 
 
+def _make_scan_pdf(path, pages=3):
+    """构造无文本层、只有整页图片的 PDF（画像应路由到 paddle/vlm）。"""
+    from PIL import Image, ImageDraw
+
+    buf = io.BytesIO()
+    img = Image.new("RGB", (600, 800), "white")
+    ImageDraw.Draw(img).text((20, 20), "scanned page", fill="black")
+    img.save(buf, format="PNG")
+    with pymupdf.open() as doc:
+        for _ in range(pages):
+            page = doc.new_page()
+            page.insert_image(page.rect, stream=buf.getvalue())
+        doc.save(path)
+
+
 def test_load_pdf_paddle_path_and_page_fallback(tmp_path):
     pdf = tmp_path / "doc.pdf"
     _make_text_pdf(pdf, 3)
@@ -208,7 +223,8 @@ class _FakeVision:
 
     def describe_image_bytes(self, raw, filename="", question=""):
         self.calls += 1
-        return "VLM 识别文本"
+        # 每页返回不同文本，避免被跨页重复行剔除当成页眉
+        return f"VLM 识别文本 {self.calls}"
 
     def describe_images(self, image_data_urls, question=""):
         self.calls += 1
@@ -337,8 +353,13 @@ class _StubStore:
     def doc_count(self, index=None):
         return 10
 
-    def bulk_index(self, chunks, embeddings, batch_size=0, target=None, batch_guard=None):
+    def bulk_index(
+        self, chunks, embeddings, batch_size=0, target=None, batch_guard=None, refresh=True
+    ):
         return len(chunks)
+
+    def refresh_index(self, target=None):
+        return None
 
     def delete_by_document(self, relative_path, target=None):
         return 0
@@ -423,6 +444,47 @@ def test_gpu_idle_unload_zero_disables_timer(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "_gpu_idle_minutes", lambda: 0)
     service._schedule_gpu_unload_locked()
     assert service._gpu_timer is None
+
+
+def test_physical_base_uses_manifest_dimension_without_loading(tmp_path, monkeypatch):
+    """索引维护取名读账本维度，BGE 已卸载时不得为拼名字重新加载模型。"""
+    service = _service(tmp_path)
+    service._index_meta_dir().mkdir(parents=True, exist_ok=True)
+    service._manifest_file().write_text(
+        json.dumps({"files": {}, "dimension": 768}), encoding="utf-8"
+    )
+    service._embeddings = None
+
+    def _boom(self):
+        raise AssertionError("_physical_base 不应触发 BGE 加载")
+
+    monkeypatch.setattr(RAGService, "embeddings", property(_boom))
+    assert "_768_v" in service._physical_base()
+
+
+def test_forced_unload_releases_models(tmp_path, monkeypatch):
+    """显式释放（OCR 抢占显存）：不等空闲 TTL，直接 unload + empty_cache。"""
+    _fake_torch(monkeypatch)
+    service = _service(tmp_path)
+    service._embeddings = object()
+    service._reranker = object()
+    out = service.unload_gpu_models()
+    assert out["unloaded"] is True
+    assert service._embeddings is None
+    assert service._reranker is None
+
+
+def test_forced_unload_skips_when_indexing_uses_gpu(tmp_path, monkeypatch):
+    _fake_torch(monkeypatch)
+    service = _service(tmp_path)
+    service._embeddings = object()
+    service._reranker = object()
+    service._gpu_users = 1
+    out = service.unload_gpu_models()
+    assert out["unloaded"] is False
+    assert out["reason"] == "busy"
+    assert service._embeddings is not None
+    assert service._reranker is not None
 
 
 def test_loader_kwargs_does_not_raise_with_lifecycle_settings(tmp_path):
@@ -608,6 +670,164 @@ def test_sparse_ocr_replaces_page_in_place(tmp_path):
     assert len(out) == 3
     assert out[0].page_content.startswith("[扫描页 OCR]")
     assert out[0].metadata.get("ocr") is True
+
+
+def test_vlm_full_ocr_all_pages_and_cache(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    _make_scan_pdf(pdf, 3)
+    meta = tmp_path / "meta"
+    fake = _FakeVision()
+    events: list[tuple[int, int]] = []
+    out = load_pdf(
+        pdf,
+        parse_backend="vlm",
+        vision=fake,
+        vision_ocr_pages=-1,
+        vision_ocr_full=True,
+        meta_dir=meta,
+        page_progress_cb=lambda done, total, name: events.append((done, total)),
+    )
+    assert len(out) == 3
+    assert fake.calls == 3
+    assert events[-1] == (3, 3)
+    assert all(d.metadata["parse_backend"] == "vlm" for d in out)
+    assert [d.metadata["page"] for d in out] == [1, 2, 3]
+
+    fake2 = _FakeVision()
+    out2 = load_pdf(
+        pdf,
+        parse_backend="vlm",
+        vision=fake2,
+        vision_ocr_pages=-1,
+        vision_ocr_full=True,
+        meta_dir=meta,
+    )
+    assert fake2.calls == 0
+    assert len(out2) == 3
+
+
+def test_auto_without_paddle_uses_vlm_full_for_scanned(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    _make_scan_pdf(pdf, 2)
+    fake = _FakeVision()
+    out = load_pdf(
+        pdf,
+        parse_backend="auto",
+        vision=fake,
+        vision_ocr_pages=-1,
+        vision_ocr_full=True,
+        meta_dir=tmp_path / "meta",
+    )
+    assert fake.calls == 2
+    assert all(d.metadata["parse_backend"] == "vlm" for d in out)
+
+
+def test_vlm_cap_counts_only_new_calls(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    _make_scan_pdf(pdf, 3)
+    entry: dict = {}
+    out = load_pdf(
+        pdf,
+        parse_backend="vlm",
+        vision=_FakeVision(),
+        vision_ocr_pages=2,
+        vision_ocr_full=True,
+        meta_dir=tmp_path / "meta",
+        report_entry=entry,
+    )
+    assert len(out) == 2
+    assert entry.get("vlm_truncated") is True
+    assert any("上限" in w for w in entry.get("warnings") or [])
+
+
+def test_sparse_vlm_cache_skips_repeat_calls(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    _make_text_pdf(pdf, 3)
+    meta = tmp_path / "meta"
+
+    def _docs():
+        return [
+            Document(page_content="短", metadata={"source": "scan.pdf", "page": page})
+            for page in (1, 2, 3)
+        ]
+
+    first = _FakeVision()
+    out = _ocr_sparse_pdf_pages(
+        pdf, _docs(), first, max_pages=-1, meta_dir=meta, entry={}
+    )
+    assert first.calls == 3
+    assert len(out) == 3
+
+    second = _FakeVision()
+    out2 = _ocr_sparse_pdf_pages(
+        pdf, _docs(), second, max_pages=-1, meta_dir=meta, entry={}
+    )
+    assert second.calls == 0
+    assert all(d.page_content.startswith("[扫描页 OCR]") for d in out2)
+
+
+def test_loader_kwargs_vlm_full_unlimited(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        meta_dir=tmp_path / "meta",
+        pdf_vision_ocr_enabled=True,
+        pdf_vision_ocr_full=True,
+        pdf_vision_ocr_max_pages=0,
+    )
+    settings.ensure_dirs()
+    service = RAGService(settings)
+    service._vision = _FakeVision()
+    kwargs = service._loader_kwargs()
+    assert kwargs["vision_ocr_pages"] == -1
+    assert kwargs["vision_ocr_full"] is True
+    assert kwargs["meta_dir"] == settings.meta_dir
+
+
+def test_loader_kwargs_vlm_mode_ignores_page_cap(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        meta_dir=tmp_path / "meta",
+        pdf_parse_backend="vlm",
+        pdf_vision_ocr_max_pages=20,
+    )
+    settings.ensure_dirs()
+    service = RAGService(settings)
+    service._vision = _FakeVision()
+    kwargs = service._loader_kwargs()
+    assert kwargs["vision_ocr_pages"] == -1
+    assert kwargs["vision_ocr_full"] is True
+
+
+def test_background_rebuild_records_job(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    (service.settings.data_dir / "a.md").write_text("正文" * 50, encoding="utf-8")
+    monkeypatch.setattr(
+        service, "_run_ensure_index", lambda force=False: service._store
+    )
+    result = service.start_background_rebuild(force=True)
+    assert result["started"] is True
+    assert service._rebuild_thread is not None
+    service._rebuild_thread.join(timeout=10)
+
+    job = service.latest_job()
+    assert job is not None
+    assert job["kind"] == "rebuild"
+    assert job["status"] == "succeeded"
+    assert service._rebuild_state["running"] is False
+    assert service._rebuild_state["job_id"] == job["id"]
+
+
+def test_reconcile_jobs_marks_interrupted(tmp_path):
+    service = _service(tmp_path)
+    running = service._jobs.start("rebuild")
+    assert running["status"] == "running"
+
+    restarted = RAGService(service.settings)
+    changed = restarted.reconcile_jobs()
+    assert len(changed) == 1
+    latest = restarted.latest_job()
+    assert latest is not None
+    assert latest["status"] == "interrupted"
 
 
 def test_ensure_started_cooldown_after_child_exit(tmp_path):

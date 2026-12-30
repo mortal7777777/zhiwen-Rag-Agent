@@ -237,6 +237,57 @@ def test_mcp_tool_surfaces_is_error_as_error():
     assert result["output"] == "服务端报错"
 
 
+def test_mcp_tool_returns_raw_output_with_tiered_limit():
+    """工具层不再硬截 1500：返回原文 + `_output_limit`，由节点统一截断/落盘。"""
+
+    class _LongServer:
+        name = "演示"
+        connected = True
+
+        def call_tool(self, name, arguments):
+            return "长" * 6000, False
+
+    raw = make_mcp_tool(_LongServer(), CFG, "web_search", "", None)
+    result = raw.invoke({})
+    assert len(result["output"]) == 6000
+    assert result["_output_limit"] == 4500  # 检索类分级
+
+    snap = make_mcp_tool(_LongServer(), CFG, "browser_snapshot", "", None)
+    assert snap.invoke({})["_output_limit"] == 3500
+
+    plain = make_mcp_tool(_LongServer(), CFG, "demo_tool", "", None)
+    assert plain.invoke({})["_output_limit"] == 2500
+
+    # 全局上限来自设置（由 MCPManager.configure(output_limit=...) 传入）
+    higher = make_mcp_tool(
+        _LongServer(), CFG, "demo_tool", "", None, default_output_limit=6000
+    )
+    assert higher.invoke({})["_output_limit"] == 6000
+
+    # 单服务器 max_output_chars 覆盖优先于工具分级
+    override_cfg = dict(CFG, max_output_chars=1200)
+    override = make_mcp_tool(_LongServer(), override_cfg, "web_search", "", None)
+    assert override.invoke({})["_output_limit"] == 1200
+
+
+def test_manager_configure_passes_output_limit(tmp_path, monkeypatch):
+    """MCPManager.configure 把全局上限传给工具（设置页 mcp_output_max_chars）。"""
+    monkeypatch.setattr(
+        MCPServerSession, "start_background", lambda self, timeout=120.0: True
+    )
+    cached = MCPServerSession(CFG, cache_dir=tmp_path)
+    cached.tools = SCHEMA
+    cached._save_cached_tools()
+    mgr = MCPManager(cache_dir=tmp_path)
+    tools = mgr.configure([CFG], output_limit=6000)
+    session = mgr._servers["demo"]
+    session.connected = True
+    monkeypatch.setattr(session, "call_tool", lambda name, args: ("短输出", False))
+    result = tools[0].invoke({"url": "https://example.com"})
+    assert result["output"] == "短输出"
+    assert result["_output_limit"] == 6000
+
+
 def test_manager_warm_starts_disconnected_only(tmp_path, monkeypatch):
     """warm()：只对未连接的服务器发起后台连接（面板「启动」按钮）。"""
     spawned: list[str] = []

@@ -57,7 +57,7 @@ await step('01-chat-welcome', async () => {
 
 // 2) Agent 对话：现场提问一个知识库问题，等回答与来源卡片完成
 await step('02-agent-chat', async () => {
-  const input = page.getByPlaceholder(/输入你的问题/)
+  const input = page.getByPlaceholder(/今天想聊点什么/)
   await input.fill('《人类简史》主要讲了什么？')
   await input.press('Enter')
   await page.waitForSelector('.sources', { timeout: 120000 })

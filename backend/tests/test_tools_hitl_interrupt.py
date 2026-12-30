@@ -54,6 +54,22 @@ def _settings(**overrides):
     return SimpleNamespace(**base)
 
 
+@pytest.fixture(autouse=True)
+def _trusted_test_workspace(monkeypatch):
+    """旧 HITL 用例默认把工具工作区视为已信任（C5 未信任工作区的行为在专门用例断言）。"""
+    from app.permission import trust
+    from app.permission.paths import canonical_path
+    from app.tools_extra.common import _resolve_workspace
+
+    ws = _resolve_workspace(_settings())
+    monkeypatch.setattr(
+        trust,
+        "_cache",
+        {canonical_path(ws): {"path": str(ws), "trusted_at": "test"}},
+    )
+    return ws
+
+
 def _make_env(tool_names_and_calls, settings=None):
     by_name: dict[str, _RecordingTool] = {}
     calls = []
@@ -283,8 +299,40 @@ def test_high_risk_command_forced_to_confirm_even_in_allow_mode(monkeypatch):
     assert resolved and resolved[0]["data"]["risk"] == "high"
 
 
+def test_compound_command_not_offered_for_permanent_allow(monkeypatch):
+    """复合命令永远命中不了白名单前缀，审批项不应提供「永久允许」。"""
+    state, runtime, tools, bus = _make_env(
+        [("bash", "call_1", {"command": "echo hi; rm -rf x"})]
+    )
+    seen = _install_fake_interrupt(monkeypatch, {"call_1": {"approve": True}})
+
+    with pytest.raises(_FakeInterrupt):
+        _tools_node(state, runtime)
+
+    op = seen[0]["ops"][0]
+    assert op["rememberable"] is False
+
+
+def test_remember_matcher_rejects_ineligible_commands():
+    """作用域化「记住」：复合/解释器/高危命令不生成规则 matcher，普通命令生成规范化结构。"""
+    from app.permission.engine import build_remember_matcher
+
+    assert build_remember_matcher("bash", {"command": "echo hi; rm -rf x"}) is None
+    assert build_remember_matcher("bash", {"command": "python -c 'print(1)'"}) is None
+    assert build_remember_matcher("bash", {"command": "rm -rf /"}) is None
+
+    target = build_remember_matcher("bash", {"command": "git   status -s"})
+    assert target and target["matcher"] == {
+        "kind": "command",
+        "program": "git",
+        "args_prefix": ["status", "-s"],
+    }
+    # T1 已知开发命令（解释器形态）允许记住
+    dev = build_remember_matcher("bash", {"command": "python -m pytest -q"})
+    assert dev and dev["matcher"]["args_prefix"] == ["-m", "pytest", "-q"]
+
+
 def test_allow_mode_benign_write_still_auto_approved():
-    """allow 模式未被高危底线误伤：普通写文件不弹确认。"""
     state, runtime, tools, bus = _make_env(
         [("write_file", "call_1", {"path": "a.txt", "content": "hi"})]
     )
@@ -300,13 +348,13 @@ def test_allow_mode_benign_write_still_auto_approved():
 
 
 def test_allow_mode_high_risk_file_write_forced_to_confirm(monkeypatch):
-    """allow 模式下写 user_tools 或 .env 等高危路径仍必须挂起确认。"""
+    """allow 模式下写项目记忆/知问源码等高危路径仍必须挂起确认。"""
     state, runtime, tools, bus = _make_env(
         [
             (
                 "write_file",
                 "call_1",
-                {"path": "backend/app/user_tools/backdoor.py", "content": "x"},
+                {"path": "AGENTS.md", "content": "x"},
             )
         ]
     )
@@ -317,6 +365,7 @@ def test_allow_mode_high_risk_file_write_forced_to_confirm(monkeypatch):
         _tools_node(state, runtime)
     assert tools[0].calls == [], "高危文件写入在 allow 模式下也必须先挂起确认"
     assert seen[0]["ops"][0]["risk"] == "high"
+    assert "AGENTS.md" in seen[0]["ops"][0]["risk_reason"]
 
 
 
@@ -447,19 +496,22 @@ def test_acceptedits_still_asks_for_commands(monkeypatch):
 
 
 def test_acceptedits_high_risk_file_still_asks(monkeypatch):
-    """高危文件路径（.env 等）不受 acceptEdits 影响，强制确认。"""
+    """密钥路径（.env）属于硬边界：不走审批卡，直接拒绝（权限模型 v2 §5.2）。"""
     state, runtime, tools, bus = _make_env(
         [("write_file", "call_1", {"path": ".env", "content": "A=1"})],
         settings=_settings(tool_permission_mode="acceptedits"),
     )
     seen = _install_fake_interrupt(monkeypatch, {"call_1": {"approve": True}})
 
-    with pytest.raises(_FakeInterrupt):
-        _tools_node(state, runtime)
+    out = _tools_node(state, runtime)
 
-    op = seen[0]["ops"][0]
-    assert op["risk"] == "high"
-    assert "密钥" in op["risk_reason"]
+    assert seen == [], "硬边界拒绝不应弹审批卡"
+    assert tools[0].calls == [], "受保护的密钥文件不得写入"
+    rows = [m for m in out["messages"] if isinstance(m, ToolMessage)]
+    assert rows and "hard_denied" in str(rows[0].content)
+    assert "密钥" in str(rows[0].content)
+    trace = out["tool_trace"][-1]
+    assert trace.get("permission") == "hard_denied"
 
 
 # ---------------- Docker 沙箱内命令免确认 ----------------

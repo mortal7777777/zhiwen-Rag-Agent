@@ -181,7 +181,8 @@ def test_dispatch_node_seeds_todos_and_escalates_task_mode():
     events = []
     while not bus._queue.empty():
         events.append(bus._queue.get_nowait())
-    assert any(ev["event"] == "tool_start" for ev in events)
+    starts = [ev for ev in events if ev["event"] == "tool_start"]
+    assert starts and starts[0]["data"]["hint"] == "子任务：写页面"
 
 
 def test_dispatch_node_research_keeps_budget():

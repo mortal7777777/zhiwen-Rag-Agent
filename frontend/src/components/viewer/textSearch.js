@@ -21,36 +21,29 @@ function anchorCandidates(anchor) {
   return [...new Set(cands)].filter((c) => c.length >= 6)
 }
 
-/**
- * 在 root 元素（或 Document.body）的文本节点里查找 anchor。
- * 返回 { node, offset, element }，找不到返回 null。
- * element = 命中文本节点最近的块级展示祖先，用于滚动与高亮。
- */
-export function findTextInElement(root, anchor) {
-  if (!root || !anchor) return null
-  const candidates = anchorCandidates(anchor)
-  if (!candidates.length) return null
-
-  // 第一次遍历：为每个文本节点记录压平区间的起点，构建全局索引
+// 压平 root 内所有文本节点：去空白与标点、转小写，并记录每个压平字符对应的
+// 原始（节点, 字符下标），供 findTextRangeInElement 把命中区间映射回 DOM Range。
+function buildFlatIndex(root) {
   const nodes = []
   let total = ''
-  const walker = root.ownerDocument.createTreeWalker(
-    root,
-    window.NodeFilter.SHOW_TEXT,
-  )
-  if (!walker) return null
+  const doc = root?.ownerDocument || (typeof document !== 'undefined' ? document : null)
+  if (!root || !doc) return { nodes, total }
+  const walker = doc.createTreeWalker(root, window.NodeFilter.SHOW_TEXT)
+  if (!walker) return { nodes, total }
   let current = walker.nextNode()
   while (current) {
     const raw = current.nodeValue || ''
     if (raw.trim()) {
-      // 每个保留字符在原始串里的下标，用于把压平偏移映射回去
       const map = []
       let flat = ''
       for (let i = 0; i < raw.length; i++) {
-        if (!STRIP_ONE.test(raw[i])) {
-          flat += raw[i]
-          map.push(i)
-        }
+        const ch = raw[i]
+        if (STRIP_ONE.test(ch)) continue
+        const low = ch.toLowerCase()
+        // 极少数 Unicode 字符小写后长度会变，跳过以保持压平下标与 map 一一对应
+        if (low.length !== 1) continue
+        flat += low
+        map.push(i)
       }
       if (flat) {
         nodes.push({ node: current, start: total.length, flat, map })
@@ -59,24 +52,66 @@ export function findTextInElement(root, anchor) {
     }
     current = walker.nextNode()
   }
+  return { nodes, total }
+}
 
+// 压平下标 → 文本节点 + 原始字符下标（forEnd=true 取该字符之后的位置，作为 Range 终点）
+function flatPositionToDom(nodes, idx, forEnd = false) {
+  for (const item of nodes) {
+    const end = item.start + item.flat.length
+    if (idx >= item.start && idx < end) {
+      const raw = item.map[idx - item.start]
+      return { node: item.node, offset: forEnd ? raw + 1 : raw }
+    }
+  }
+  return null
+}
+
+/**
+ * 在 root 元素（或 Document.body）的文本节点里查找 anchor，返回覆盖命中片段的
+ * DOM Range（跨节点亦可）及命中起点最近的块级展示祖先。
+ * 返回 { range, element, node, offset }，找不到返回 null。
+ */
+export function findTextRangeInElement(root, anchor) {
+  if (!root || !anchor) return null
+  const candidates = anchorCandidates(anchor)
+  if (!candidates.length) return null
+  const { nodes, total } = buildFlatIndex(root)
+  if (!total) return null
   for (const cand of candidates) {
     const at = total.indexOf(cand)
     if (at < 0) continue
-    // 找到覆盖该压平下标的文本节点
-    let hit = null
-    for (const item of nodes) {
-      const end = item.start + item.flat.length
-      if (at >= item.start && at < end) {
-        hit = { node: item.node, offset: item.map[at - item.start] }
-        break
-      }
+    const start = flatPositionToDom(nodes, at)
+    const end = flatPositionToDom(nodes, at + cand.length - 1, true)
+    if (!start || !end) continue
+    const doc = root.ownerDocument || document
+    let range
+    try {
+      range = doc.createRange()
+      range.setStart(start.node, start.offset)
+      range.setEnd(end.node, end.offset)
+    } catch {
+      continue
     }
-    if (!hit) continue
-    const element = blockAncestor(hit.node)
-    return { ...hit, element }
+    return {
+      range,
+      element: blockAncestor(start.node),
+      node: start.node,
+      offset: start.offset,
+    }
   }
   return null
+}
+
+/**
+ * 在 root 元素（或 Document.body）的文本节点里查找 anchor。
+ * 返回 { node, offset, element }，找不到返回 null。
+ * element = 命中文本节点最近的块级展示祖先，用于滚动与高亮。
+ */
+export function findTextInElement(root, anchor) {
+  const hit = findTextRangeInElement(root, anchor)
+  if (!hit) return null
+  return { node: hit.node, offset: hit.offset, element: hit.element }
 }
 
 const BLOCK_TAGS = new Set([
@@ -95,10 +130,101 @@ function blockAncestor(textNode) {
 const FLASH_CLASS = 'viewer-flash'
 
 // 短暂高亮目标元素（样式定义在各查看器 / 主题里）
-export function flashElement(el, duration = 1800) {
+export function flashElement(el, duration = 2600) {
   if (!el) return
   el.classList.add(FLASH_CLASS)
   setTimeout(() => el.classList.remove(FLASH_CLASS), duration)
+}
+
+const FOCUS_LAYER_CLASS = 'cite-focus-layer'
+const FOCUS_BOX_CLASS = 'cite-focus-box'
+
+// 把 Range 的逐节点 rects 合并成"每行连续一段"：PDF 文本层按 span 切得很碎，
+// 不合并会出现一个个词块；同一行内间距很小的片段合并，跨栏/大间隔保持断开。
+export function mergeLineRects(rects) {
+  const rows = rects
+    .map((r) => ({ left: r.left, right: r.right, top: r.top, bottom: r.bottom }))
+    .sort((a, b) => a.top - b.top || a.left - b.left)
+  const lines = []
+  for (const r of rows) {
+    const line = lines.find((ln) => {
+      const overlap = Math.min(ln.bottom, r.bottom) - Math.max(ln.top, r.top)
+      const minH = Math.min(ln.bottom - ln.top, r.bottom - r.top)
+      return overlap >= minH * 0.5
+    })
+    if (line) {
+      line.rects.push(r)
+      line.top = Math.min(line.top, r.top)
+      line.bottom = Math.max(line.bottom, r.bottom)
+    } else {
+      lines.push({ top: r.top, bottom: r.bottom, rects: [r] })
+    }
+  }
+  const merged = []
+  for (const line of lines) {
+    line.rects.sort((a, b) => a.left - b.left)
+    const lineH = Math.max(line.bottom - line.top, 12)
+    const maxGap = Math.max(8, lineH * 0.55)
+    let cur = null
+    for (const r of line.rects) {
+      if (!cur) {
+        cur = { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+      } else if (r.left - cur.right <= maxGap) {
+        cur.right = Math.max(cur.right, r.right)
+        cur.top = Math.min(cur.top, r.top)
+        cur.bottom = Math.max(cur.bottom, r.bottom)
+      } else {
+        merged.push(cur)
+        cur = { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+      }
+    }
+    if (cur) merged.push(cur)
+  }
+  return merged
+}
+
+/**
+ * 在 container 内用覆盖层高亮 range 覆盖的文字区域（「查看原文」跳转后的引用提示）。
+ * 调用方保证 container 为 position:relative 且包含 range 节点；覆盖层不拦截鼠标事件。
+ * duration 后淡出并移除；返回手动清理函数（无可见 rect 时返回 null）。
+ */
+export function highlightTextRange(range, container, { duration = 3200 } = {}) {
+  if (!range || !container) return null
+  let rawRects
+  try {
+    rawRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 1 && r.height > 1,
+    )
+  } catch {
+    rawRects = []
+  }
+  if (!rawRects.length) return null
+  const rects = mergeLineRects(rawRects)
+  const doc = container.ownerDocument || document
+  const base = container.getBoundingClientRect()
+  // 同一容器只保留最新一次高亮
+  for (const child of Array.from(container.children)) {
+    if (child.classList?.contains(FOCUS_LAYER_CLASS)) child.remove()
+  }
+  const layer = doc.createElement('div')
+  layer.className = FOCUS_LAYER_CLASS
+  for (const r of rects) {
+    const box = doc.createElement('div')
+    box.className = FOCUS_BOX_CLASS
+    box.style.left = `${r.left - base.left - 2}px`
+    box.style.top = `${r.top - base.top - 2}px`
+    box.style.width = `${r.right - r.left + 4}px`
+    box.style.height = `${r.bottom - r.top + 4}px`
+    layer.appendChild(box)
+  }
+  container.appendChild(layer)
+  const outTimer = setTimeout(() => layer.classList.add('cite-focus-out'), duration)
+  const removeTimer = setTimeout(() => layer.remove(), duration + 500)
+  return () => {
+    clearTimeout(outTimer)
+    clearTimeout(removeTimer)
+    layer.remove()
+  }
 }
 
 // 滚动到元素并高亮（尽量居中）
@@ -245,11 +371,28 @@ export function scrollTargetOfIndex(sc, index, idx, align = 'top') {
   }
 }
 
+// 在指定容器内按 id 查找节点（章节 id 是查看器内部编号 sec-N：若同页挂载了
+// 多个文本查看器，document.getElementById 会查到别的实例的章节上）。纯函数，
+// 不依赖 DOM 全局，便于 Node 单测。
+export function findElementById(root, id) {
+  if (!root || !id) return null
+  const value = String(id)
+  if (typeof CSS !== 'undefined' && CSS && typeof CSS.escape === 'function') {
+    try {
+      return root.querySelector(`#${CSS.escape(value)}`) || null
+    } catch {
+      // 非法选择器，走属性查询兜底
+    }
+  }
+  const escaped = value.replace(/["\\]/g, '\\$&')
+  return root.querySelector?.(`[id="${escaped}"]`) || null
+}
+
 // 兼容旧格式：{anchorId, offsetRatio} —— 新记忆统一 {char}，此函数仅在
 // 旧数据回放时使用（几何方案，错误容忍度低但至少不下落文档底部）。
 export function legacyApplyPosition(sc, pos) {
   if (!sc || !pos?.anchorId) return false
-  const el = document.getElementById(pos.anchorId)
+  const el = findElementById(sc, pos.anchorId)
   if (!el) return false
   const span = Math.max(1, el.offsetHeight - sc.clientHeight)
   sc.scrollTo({

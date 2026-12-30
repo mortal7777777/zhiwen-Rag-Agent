@@ -12,7 +12,8 @@ import logging
 from pathlib import Path
 
 from .db import repository as repo
-from .runtime_config import effective
+from .memory_limits import MEMORY_BULK_SCAN_LIMIT
+from .runtime_config import effective, effective_or
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,43 @@ _MANUAL_HINT = (
     "（这一节由你手工维护，导出时不会被覆盖。适合写常驻规则、项目约定、"
     "外部约束这类不需要语义检索的说明；会被完整注入每次会话的上下文。）"
 )
+
+
+def _export_sort_key(memory: dict) -> tuple[str, int]:
+    """导出排序键：录入时间倒序（与"事实新旧"语义一致），id 兜底保证稳定。"""
+    value = memory.get("created_at") or memory.get("updated_at")
+    if hasattr(value, "isoformat"):
+        value = value.isoformat()
+    return (str(value or ""), int(memory.get("id") or 0))
+
+
+def _pick_section(
+    by_category: dict[str, list[dict]],
+    categories: tuple[str, ...],
+    quota: int,
+) -> list[dict]:
+    """按分类轮询取条目（各类按录入时间倒序）。
+
+    旧实现先 extend 再全局排序截断：`("preference", "profile")` 里偏好条数
+    一多（实际 15 条 > 配额 8）profile 永远进不了这一节；`("project", "decision")`
+    同理。轮询保证同节内各分类都有代表，单分类时退化为普通倒序取前 N 条。
+    """
+    lists = [
+        sorted(by_category.get(category, []), key=_export_sort_key, reverse=True)
+        for category in categories
+    ]
+    picked: list[dict] = []
+    index = 0
+    while len(picked) < quota:
+        progressed = False
+        for rows in lists:
+            if index < len(rows) and len(picked) < quota:
+                picked.append(rows[index])
+                progressed = True
+        if not progressed:
+            break
+        index += 1
+    return picked
 
 
 def _find_line(text: str, needle: str, start: int = 0) -> int:
@@ -85,12 +123,14 @@ def project_memory_path(settings) -> Path:
 def load_project_memory(
     settings,
     override_path: str | None = None,
-    max_chars: int = 8000,
+    max_chars: int | None = None,
 ) -> str | None:
     """按 CLAUDE.md 语义加载项目记忆：
 
     override_path 存在时（CLI 启动目录）：从该目录逐级向上找 AGENTS.md，
     再追加用户级 ~/.zhiwen/AGENTS.md；否则用项目根 AGENTS.md + 用户级。
+    max_chars 为总注入上限（未显式传入时取 project_memory_max_chars 设置），
+    超限按行截断并附带说明，不会硬切半行。
     """
     paths: list[Path] = []
     if override_path:
@@ -126,17 +166,26 @@ def load_project_memory(
             logger.warning("读取项目记忆失败 %s：%s", path, exc)
             continue
         if text:
-            # 文件是完整文档，注入的是节选：按行边界截断并标注（硬切会切断
-            # 条目，也让模型以为内容到此为止），控制在 project_memory_max_chars
-            limit = int(effective(settings, "project_memory_max_chars") or 0) or 4000
-            if len(text) > limit:
-                cut = text.rfind("\n", 0, limit)
-                text = text[: cut if cut > 0 else limit].rstrip()
-                text += "\n…（项目记忆较长，此处按行截断；完整内容见该文件）"
             blocks.append(f"[项目记忆：{path}]\n{text}")
     if not blocks:
         return None
-    return ("\n\n".join(blocks))[:max_chars] or None
+    joined = "\n\n".join(blocks)
+    if max_chars is None:
+        try:
+            max_chars = int(
+                effective_or(settings, "project_memory_max_chars", 0) or 0
+            )
+        except (TypeError, ValueError):
+            max_chars = 0
+        max_chars = max_chars or 8000
+    if max_chars > 0 and len(joined) > max_chars:
+        marker = "\n…（项目记忆较长，此处按行截断；完整内容见对应 AGENTS.md 文件）"
+        budget = max(0, max_chars - len(marker))
+        cut = joined.rfind("\n", 0, budget)
+        if cut <= 0:
+            cut = budget
+        joined = joined[:cut].rstrip() + marker
+    return joined or None
 
 
 def export_project_memory(settings, db) -> dict:
@@ -157,7 +206,7 @@ def export_project_memory(settings, db) -> dict:
     except Exception:
         pass
     try:
-        memories = repo.list_memories(db, limit=300)
+        memories = repo.list_memories(db, limit=MEMORY_BULK_SCAN_LIMIT)
     except Exception as exc:
         logger.warning("读取长期记忆失败：%s", exc)
         memories = []
@@ -186,16 +235,7 @@ def export_project_memory(settings, db) -> dict:
     for m in memories:
         by_category.setdefault(str(m.get("category") or "other"), []).append(m)
     for title, categories, quota in _EXPORT_SECTIONS:
-        picked: list[dict] = []
-        for category in categories:
-            picked.extend(by_category.get(category, []))
-        # 排序带 id 兜底：updated_at 大量并列时（批量恢复/合并写同一时间戳），
-        # 没有 tiebreaker 会让"取前 N 条"取到任意条目，文件内容随机漂移。
-        picked.sort(
-            key=lambda m: (str(m.get("updated_at") or ""), int(m.get("id") or 0)),
-            reverse=True,
-        )
-        picked = picked[:quota]
+        picked = _pick_section(by_category, categories, quota)
         parts += ["", f"## {title}"]
         if not picked:
             parts.append("（暂无）")

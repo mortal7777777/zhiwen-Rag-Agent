@@ -85,12 +85,12 @@ console.log('运行状态文案检查')
       !ACTIVITY_COPY.thinking.includes('快好了…'),
   )
   check(
-    'reasoning 不再拼接明细（重复文案根因）',
-    pickActivityLabel('reasoning', '思考中…', 0) === ACTIVITY_COPY.reasoning[0],
+    'subagent 显示具体子任务/工具提示',
+    pickActivityLabel('subagent', '子任务：核对引用', 0) === '子任务：核对引用',
   )
   check(
     '每个可轮换相位至少两条文案',
-    ['prepare', 'thinking', 'reasoning', 'vision', 'answering', 'finalizing', 'waiting', 'subagent', 'resume', 'retry'].every(
+    ['prepare', 'thinking', 'vision', 'answering', 'finalizing', 'waiting', 'subagent', 'resume', 'retry'].every(
       (phase) => Array.isArray(ACTIVITY_COPY[phase]) && ACTIVITY_COPY[phase].length >= 2,
     ),
   )
@@ -125,7 +125,11 @@ console.log('引用角标注入检查')
     inline.includes('`arr[0]`') && inline.includes('data-cite="3"'),
   )
 
-  check('转义 \\[1\\] 不替换', injectCitations('\\[1\\]') === '\\[1\\]')
+  // 2026-12 起转义引用（模型输出的 LaTeX 形式）也归一化为角标，见 check_citations.mjs
+  check(
+    '转义 \\[1\\] 归一化为角标',
+    injectCitations('\\[1\\]') === '<sup class="cite" data-cite="1">[1]</sup>',
+  )
 }
 
 console.log('Markdown 波浪号渲染检查')

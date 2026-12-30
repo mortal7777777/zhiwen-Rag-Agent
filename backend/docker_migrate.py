@@ -58,9 +58,21 @@ def main() -> int:
         engine = wait_for_database(url)
         cfg = Config("alembic.ini")
         if needs_stamp(engine):
-            print("[migrate] 检测到旧库（无 alembic_version），先 stamp head", flush=True)
-            command.stamp(cfg, "head")
-        command.upgrade(cfg, "head")
+            # 旧库（create_all/_migrate 时代、无 alembic_version）必须走应用内的
+            # 收编逻辑：先 _migrate 补历史列，再 stamp 基线、upgrade 后续 revision。
+            # 直接 stamp head 会让 app 侧 _legacy_migrate_if_unmanaged 跳过补列，
+            # 旧卷（如 2026-08 起的 Docker 卷）会永久缺 prompt_bundle/pinned/fork 列。
+            print(
+                "[migrate] 检测到旧库（无 alembic_version），补列后 stamp 基线并升级",
+                flush=True,
+            )
+            from app.db.database import _legacy_migrate_if_unmanaged
+
+            _legacy_migrate_if_unmanaged(engine)
+            if not inspect(engine).has_table("alembic_version"):
+                raise RuntimeError("旧库收编未完成（补列或升级失败），拒绝启动")
+        else:
+            command.upgrade(cfg, "head")
         print("[migrate] 数据库迁移完成", flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001 - 入口脚本：失败即阻断启动

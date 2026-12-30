@@ -44,6 +44,9 @@ data_versions/
 opensearch_meta/
 .agent_trash/
 
+# 备份产物（含数据库/文档，绝不入库）
+backups/
+
 # 用户自写工具（agent 生成物，不入库；目录由 .gitkeep 占位）
 backend/app/user_tools/*.py
 
@@ -150,6 +153,9 @@ docs/ARCHITECTURE_FIX_PLAN_*.md
 docs/VISUAL_POLISH_PLAN_*.md
 docs/PUBLIC_BENCHMARK_PLAN.md
 docs/SKILLS_INJECTION_PLAN.md
+docs/CORE_APP_PACKAGING_AND_EXTENSION_STARTUP_PLAN.md
+docs/OPENSEARCH_IMPROVEMENT_PLAN.md
+docs/SESSION_HANDOFF_PLAN.md
 
 # full 模式离线 wheel（构建上下文用，不入库；目录由 .gitkeep 占位——
 # Dockerfile full 阶段 COPY 需要路径存在，lite 构建已与其解耦）
@@ -168,3 +174,7 @@ backend/.mcp-servers/
 
 # 公开基准数据/结果（CRAG、tau2、BFCL；不含生产数据）
 benchmarks/
+# 冻结核心后端 sidecar 构建产物（desktop/scripts/build_backend_core.py 生成）
+desktop/backend-core/
+desktop/build-core/
+desktop/release-check/

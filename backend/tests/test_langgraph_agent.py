@@ -180,6 +180,7 @@ class _SubagentSettings:
     crag_fallback_enabled = False
     crag_min_score = 0.45
     tavily_api_key = ""
+    exa_api_key = ""
     web_search_provider = "tavily"
     web_search_max_results = 5
     searxng_base_url = ""
@@ -244,7 +245,18 @@ def test_parse_declared_subtasks_new_modes_and_execute_downgrade():
     assert downgraded == 1
 
 
-def test_sensitive_subagent_tool_allow_mode():
+def _trust_workspace_for(monkeypatch, settings):
+    """C5：allow/acceptedits 下工作区写/命令需工作区已信任（测试里显式标记）。"""
+    from app.permission import trust
+    from app.permission.paths import canonical_path, resolve_workspace
+
+    ws = resolve_workspace(settings)
+    monkeypatch.setattr(
+        trust, "_cache", {canonical_path(ws): {"path": str(ws), "trusted_at": "test"}}
+    )
+
+
+def test_sensitive_subagent_tool_allow_mode(monkeypatch):
     class Settings:
         tool_permission_mode = "allow"
         permission_timeout = 300
@@ -257,6 +269,7 @@ def test_sensitive_subagent_tool_allow_mode():
         def invoke(self, args):
             return {"summary": "ok"}
 
+    _trust_workspace_for(monkeypatch, Settings())
     res = _subagent_sensitive_gate(
         Service(),
         "write_file",
@@ -269,7 +282,37 @@ def test_sensitive_subagent_tool_allow_mode():
     assert res["summary"] == "ok"
 
 
-def test_sensitive_subagent_tool_ask_mode_defers_to_main_agent():
+def test_sensitive_subagent_untrusted_workspace_defers_to_main_agent(monkeypatch):
+    """C5：未信任工作区即使 allow 模式，子代理写/命令也必须交回主代理。"""
+    from app.permission import trust
+
+    class Settings:
+        tool_permission_mode = "allow"
+        permission_timeout = 300
+        command_allowlist = ""
+
+    class Service:
+        settings = Settings()
+
+    class FakeTool:
+        def invoke(self, args):
+            raise AssertionError("未信任工作区不得执行")
+
+    monkeypatch.setattr(trust, "_cache", {})
+    res = _subagent_sensitive_gate(
+        Service(),
+        "write_file",
+        {"path": "x.txt"},
+        lambda t, a: t.invoke(a),
+        FakeTool(),
+        None,
+        {"conv_id": 1},
+    )
+    assert res["permission"] == "subagent_denied"
+    assert "未信任" in res["error"]
+
+
+def test_sensitive_subagent_tool_ask_mode_defers_to_main_agent(monkeypatch):
     """ask 模式下子代理不开放敏感操作：拒绝并交回主代理（并行分支无法 interrupt）。"""
 
     class Settings:
@@ -283,6 +326,7 @@ def test_sensitive_subagent_tool_ask_mode_defers_to_main_agent():
         def invoke(self, args):
             raise AssertionError("ask 模式下不得执行敏感操作")
 
+    _trust_workspace_for(monkeypatch, Settings())
     res = _subagent_sensitive_gate(
         Service(),
         "write_file",

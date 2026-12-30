@@ -32,7 +32,7 @@ class Settings:
     """应用全局配置。"""
 
     app_name: str = "知问 ZhiWen"
-    version: str = "0.2.0"
+    version: str = "1.0.0"
 
     # ---- 路径 ----
     data_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data")
@@ -67,17 +67,30 @@ class Settings:
     kb_vision_image_answer: bool = True
     kb_vision_max_images: int = 3       # 单次检索最多送几张知识库图片给视觉模型
 
-    # ---- MySQL（对话记忆 / 会话 / 提示词模板）----
-    mysql_url: str = (
-        "mysql+pymysql://root:@127.0.0.1:3306/rag_assistant?charset=utf8mb4"
-    )
+    # ---- 数据库（对话记忆 / 会话 / 提示词模板）----
+    # 默认本地 SQLite（data_dir/zhiwen.db，桌面基础版自包含）；仅当显式配置
+    # MYSQL_URL 时走 MySQL（服务端/Docker）。DB_BACKEND=sqlite 可强制 SQLite，
+    # DB_BACKEND=mysql 要求同时配置 MYSQL_URL。
+    mysql_url: str = ""
+    db_backend: str = ""
 
     # ---- 联网搜索 ----
-    web_search_provider: str = "duckduckgo"  # duckduckgo | tavily | searxng | off
+    web_search_provider: str = "duckduckgo"  # duckduckgo | tavily | searxng | exa | off
+    # 自动降级链（主供应商优先，失败/超时/0 结果依次尝试后面的供应商）
+    web_search_provider_chain: str = "exa,searxng,duckduckgo"
+    web_search_language: str = "auto"  # auto | zh-CN | en-US（SearXNG 查询语言）
+    # 单次搜索结果的摘要总预算（字符）：前 2 条最多 600，其余 250
+    web_search_snippet_budget: int = 2200
+    # 同一可注册域最多保留的结果条数（防单域刷屏）
+    web_search_max_per_domain: int = 2
+    # 自定义来源域名可信度规则（JSON，可增删 high/medium/low/remove）
+    web_search_domain_rules: str = ""
     tavily_api_key: str = ""
+    exa_api_key: str = ""  # 可选：不填走 Exa 公共 MCP 端点（免 Key 免费限额）
     web_search_max_results: int = 6
-    searxng_base_url: str = "http://localhost:8888"  # 自托管 SearXNG 实例地址
-    searxng_engines: str = ""  # 逗号分隔指定引擎（如 bing,baidu,sogou）；空=实例默认
+    searxng_base_url: str = "http://127.0.0.1:8888"  # 自托管 SearXNG 实例地址（用 IP，localhost 走 IPv6 会等 20s+）
+    # 逗号=同组并发，分号=按质量降级（2026-12 默认改为单引擎分组，避免 Bing 噪声混入；移除解析失败的 baidu/sogou）
+    searxng_engines: str = "google cse;bing"
 
     # ---- Agent 参数 ----
     agent_max_iterations: int = 20      # 普通轮次的工具调用上限（2026-08: 6→12；2026-09-28: 12→20。
@@ -96,9 +109,18 @@ class Settings:
     # （= 50×2 + prepare/dispatch/subagent/merge/finalize 余量），
     # 否则 recursion_limit 会先于工具上限触发，改工具上限就白改了。
     agent_recursion_limit: int = 110
-    chat_temperature: float = 0.5       # 普通回答温度
+    chat_temperature: float = 0.6       # 主对话回答温度（兼顾闲聊自然度与工具调用稳定性）
     history_max_messages: int = 400     # 历史窗口行数上限：超 1.5× 才压缩到该条数（粘滞窗口，见 compact_conversation）
-    agent_title_model: str = "deepseek-v4-flash"
+    # 任务模型（辅助调用点）：空 = 跟随当前对话供应商默认模型；
+    # 2026-12-21 起 agent_title_model 不再硬编码 deepseek-v4-flash——
+    # 切换供应商后旧默认模型不存在会让标题/摘要/记忆/建议全部 400。
+    agent_title_model: str = ""
+    agent_summary_model: str = ""
+    agent_suggestion_model: str = ""
+    rag_rewrite_model: str = ""
+    # 文档 AI 元数据（简介/标签/分类）：空模型 = 主对话模型
+    kb_auto_meta_enabled: bool = True
+    kb_auto_meta_model: str = ""
     # 写后回读 / 答复核对 / 变更前预校验 / 转人工授权检查。
     # env-only 开关（不进设置页）：默认开启，A/B 或排障时用 0 关闭。
     agent_tool_readback: bool = True
@@ -108,8 +130,20 @@ class Settings:
 
     # ---- 记忆与上下文工程 ----
     summary_enabled: bool = True        # 会话滚动摘要（压缩早期对话）
-    summary_max_chars: int = 800        # 摘要最大字符数
+    summary_max_chars: int = 800        # 摘要最大字符数（兜底；按模板类别见 summary_max_chars_*）
+    # 摘要长度按模板类别：编码/写作会话早期决定与路径价值高，摘要给足；
+    # 翻译/通用保持精简。未分类或未知类别回退 summary_max_chars。
+    summary_max_chars_general: int = 800
+    summary_max_chars_knowledge: int = 1000
+    summary_max_chars_coding: int = 1500
+    summary_max_chars_writing: int = 1500
+    summary_max_chars_translate: int = 800
+    summary_max_chars_learning: int = 1000
     history_max_tokens: int = 400000    # 历史 token 预算兜底（未绑定模板/未知类别时；按模板类别见 history_budget_*）
+    auto_compact_at_pct: int = 90       # 自动压缩阈值（历史 token 预算的百分比）；达到后下一轮压缩并保留阈值 80%
+    # 上下文面板「上下文窗口」快捷设置：0=自动（按模板类别预算）；>0 时直接作为
+    # 历史 token 预算（仍受模型窗口 − 预留钳制）。由设置页保存到 runtime_overrides。
+    context_budget_override: int = 0
     # 历史窗口 token 预算（按提示词模板类别取用；1M 窗口模型下统一给 400K，
     # 非长窗口模型会被 _clamp_to_context_window 自动夹回 窗口−预留）
     history_budget_general: int = 400000
@@ -119,28 +153,13 @@ class Settings:
     history_budget_coding: int = 400000
     history_budget_writing: int = 400000
     history_budget_translate: int = 64000
+    history_budget_learning: int = 400000
     # 模型上下文窗口建模：历史预算会被夹到"窗口 − 固定开销"，防止换小窗口
     # 模型时预算超窗报错。0 = 按模型名自动推断（[1m] 后缀 → 1M，其余 128K）
     model_context_window: int = 0
     # 窗口内为其他内容预留的 token：静态区 + 工具定义 + D 块 + 输出
     # 32K 只够输出；加上静态/工具/D 块约 10~16K，默认留 64K 更稳
     context_window_reserve: int = 64000
-    memory_enabled: bool = True         # 长期事实记忆
-    # 自动提取记忆的最小回答长度：短问答不触发记忆提取 LLM 调用（省钱提速）
-    memory_auto_extract_min_chars: int = 400
-    memory_top_k: int = 3               # 每次注入最相关的记忆条数
-    memory_min_score: float = 0.35      # 记忆召回相似度阈值（BGE 余弦）
-    memory_max_tokens: int = 600        # 每次注入记忆的 token 预算
-    memory_candidate_limit: int = 100   # （保留兼容）旧粗筛候选上限
-    memory_recent_fallback: int = 50    # （保留兼容）粗筛时最近 N 条补足
-    # 召回扫描范围：全库向量精排（向量按 id+updated_at 缓存，缺失才补算），
-    # 比 n-gram 粗筛召回更准（换说法也能命中）
-    memory_recall_scan_limit: int = 500
-    # 零命中兜底："介绍一下我"这类问题与具体事实相似度低，一个都没命中时
-    # 注入最近 N 条；曾经是"补位凑满 top_k"，会让每轮都注入无关的最近记忆
-    memory_empty_fallback: int = 2
-    memory_consolidate_interval_hours: int = 24  # 自动整合整理间隔
-    memory_consolidate_threshold: int = 10      # 活跃记忆超过此条数才触发自动整合
 
     # ---- CRAG（知识库不足时自动补联网）----
     crag_fallback_enabled: bool = True
@@ -151,16 +170,25 @@ class Settings:
     # 0=关闭。校准依据：库外问题 top1≤0.01，库内题 top1≥0.54（21 题实测）。
     kb_chat_min_score: float = 0.2
 
+    # ---- Agent 知识库出口相关度下限（2026-12-04）----
+    # 与 kb_chat_min_score 不同：这个逐条过滤 Agent 工具返回的片段（按原始
+    # rerank_score），0=关闭。默认 0.15 依据：1177 条来源中 18.8% <0.05、
+    # 24.6% <0.2；先取保守值，eval 后再调。
+    agent_kb_min_score: float = 0.15
+
     # ---- 文档解析增强 ----
     pdf_layout_enabled: bool = True     # 布局感知 PDF 解析（PyMuPDF4LLM，保留标题/段落/表格）
-    pdf_vision_ocr_enabled: bool = False  # 扫描件/图片页是否用视觉模型做 OCR（需配置 SenseNova key）
-    pdf_vision_ocr_max_pages: int = 20    # 单文件最多 OCR 页数（防止烧额度）
+    pdf_vision_ocr_enabled: bool = False  # 扫描件/图片页是否用视觉模型做 OCR（需配置视觉供应商）
+    pdf_vision_ocr_full: bool = False     # 无 Paddle 时对扫描件整本走 VLM（否则只补稀疏页）
+    pdf_vision_ocr_max_pages: int = 20    # 单文件最多 OCR 页数（0=不限；防止烧额度）
     pdf_parse_workers: int = 0            # 大 PDF 布局解析并行进程数（实测本机并行无增益，默认串行）
     # 2026-11-17 混合解析：auto=按画像路由；pymupdf=只用原生；paddle=复杂文档全走 Worker
     pdf_parse_backend: str = "auto"
     paddle_ocr_url: str = "http://127.0.0.1:8090"
     paddle_ocr_device: str = "cpu"        # cpu|gpu（GPU Worker 会与后端争显存）
-    paddle_ocr_lazy_start: bool = True    # Worker 未启动时按需拉起
+    paddle_ocr_start_mode: str = "on_demand"  # on_demand|background|always_on|manual
+    paddle_ocr_lazy_start: bool = True    # Worker 未启动时按需拉起（兼容旧开关）
+    paddle_ocr_prewarm_on_start: bool = False  # 启用 OCR 时由 Supervisor 自动预热 Worker（兼容旧开关）
     paddle_ocr_idle_timeout_s: int = 600  # Worker 空闲多久自动退出（0=不退出）
     paddle_ocr_pages_per_process: int = 300  # 单进程最多 OCR 页数，到点退出由客户端重启（0=不限）
     paddle_ocr_dpi: int = 200
@@ -222,6 +250,9 @@ class Settings:
     # 默认开启：读取自动执行，写入/编辑/删除/命令默认走人工确认（ask），
     # 确认后才会真正执行，因此默认开启是安全的；不想要该能力可关掉总开关。
     advanced_tools_enabled: bool = True
+    # ---- 可选扩展能力（默认关闭：核心对话/工具不依赖 OpenSearch 与 Paddle）----
+    knowledge_base_enabled: bool = False
+    ocr_enabled: bool = False
     agent_subagents_enabled: bool = True   # Send 子代理并行总开关（关闭=不注册派发工具）
     agent_subagent_max_rounds: int = 2     # research 子代理最多 LLM 轮数
     # execute 子代理：写文件→验证→修复至少三轮，2 轮做不完，故单独给预算
@@ -230,6 +261,11 @@ class Settings:
     # 3 轮派发 × 4 子任务 × (6 轮 + 总结) 最坏可达 80+ 次，必须有运行级闸门
     agent_subagent_max_llm_calls: int = 24
     agent_max_dispatch_rounds: int = 3     # 单轮对话内最多派发几轮（防失控扇出）
+    # 检索次数预算（2026-12-04）：只统计 knowledge_base_search + web_search，
+    # 按 run 计（主节点与并行子代理共享）。超限返回正常 ToolMessage、不记失败；
+    # 0=不限制。任务态取两档较大值（与 agent_max_iterations 同一口径）。
+    agent_search_max_calls: int = 16
+    agent_task_search_max_calls: int = 24
     # 计划模式总开关（设置页可改）：关闭时不注册 enter/exit_plan_mode 工具，
     # 模型物理上无法进入计划模式——硬否决，不靠提示词自觉
     plan_mode_allowed: bool = True
@@ -247,8 +283,11 @@ class Settings:
     command_shell: str = "auto"           # auto|gitbash|wsl|default；auto=优先 Git Bash，绝不静默选 WSL
     sandbox_image: str = "python:3.11-slim"  # docker 沙箱镜像
     sandbox_workspace_readonly: bool = False  # 沙箱内工作目录只读（写入走内存 /scratch）
-    tool_permission_mode: str = "ask"     # ask=敏感操作人工确认；allow=自动批准（跳过确认）
+    tool_permission_mode: str = "auto"    # manual/auto/readonly/bypass（旧 ask/acceptedits/allow 兼容映射）
     permission_timeout: int = 0           # 等待人工确认的超时（秒），0=无限等待（类 Claude Code 行为）
+    permission_strict_mode: bool = False  # 严格档：工作区信任 + 文件工具锁定工作区；默认日常档（类 Claude Code）
+    permission_classifier_enabled: bool = True  # 权限分类器（auto 辅助，默认开启）
+    permission_classifier_model: str = ""  # 分类器模型槽（空=跟随当前对话供应商默认模型）
     skill_sandbox_enabled: bool = False   # 技能沙箱执行开关（默认关）
     reasoning_summary_enabled: bool = False  # 深度思考时流式展示原始思考链（仅展示，不额外调用模型）；默认关闭
     project_memory_file: str = ""         # 文件型项目记忆（AGENTS.md）路径；空=项目根/AGENTS.md
@@ -256,6 +295,9 @@ class Settings:
     # 注入的是"节选"——记忆库再涨也不会让每次请求的上下文无限膨胀
     project_memory_max_chars: int = 2600
     mcp_enabled: bool = True              # MCP 工具接入总开关
+    # MCP 单次输出字符上限（搜索/抓取类自动放宽到 4500、browser_snapshot 3500；
+    # 单个服务器可用 max_output_chars 覆盖；超限时补显式标记，>4000 字符落盘）
+    mcp_output_max_chars: int = 2500
     trajectory_compress_enabled: bool = False  # 长任务轨迹摘要压缩（每次多一轮 LLM，默认关闭）
     # 输入框「下一步建议」：每轮回答后生成 3 条追问（小模型一次调用；可环境变量关闭）
     next_suggestions_enabled: bool = True
@@ -268,6 +310,17 @@ class Settings:
     attachment_max_chars: int = 30000     # 单文件注入上下文的字符上限
     attachment_total_chars: int = 60000   # 单轮全部附件注入的总字符上限
     attachment_retention_hours: int = 24  # 临时附件保留时长（小时）
+
+    # ---- 存储保留策略（天，0=不自动清理；每日后台执行一次）----
+    retention_traces_days: int = 30
+    retention_ocr_cache_days: int = 30
+    retention_agent_runs_days: int = 90
+    retention_conversations_days: int = 0
+
+    # ---- 成本护栏（月度预算，0=关闭；warn=仅提示，block=超预算拒绝新请求）----
+    cost_budget_monthly_cny: float = 0.0
+    cost_warn_ratio: float = 0.8
+    cost_guard_action: str = "warn"
 
     # ---- CORS（前端开发服务器地址）----
     cors_origins: tuple[str, ...] = (
@@ -329,65 +382,72 @@ class Settings:
             vision_max_images=int(_env("VISION_MAX_IMAGES", "6")),
             kb_vision_image_answer=_env("KB_VISION_IMAGE_ANSWER", "1") == "1",
             kb_vision_max_images=int(_env("KB_VISION_MAX_IMAGES", "3")),
-            mysql_url=_env(
-                "MYSQL_URL",
-                "mysql+pymysql://root:@127.0.0.1:3306/rag_assistant?charset=utf8mb4",
-            ),
+            mysql_url=_env("MYSQL_URL", "").strip(),
+            db_backend=_env("DB_BACKEND", "").strip().lower(),
             web_search_provider=_env("WEB_SEARCH_PROVIDER", "duckduckgo"),
+            web_search_provider_chain=_env(
+                "WEB_SEARCH_PROVIDER_CHAIN", "exa,searxng,duckduckgo"
+            ),
+            web_search_language=_env("WEB_SEARCH_LANGUAGE", "auto"),
+            web_search_snippet_budget=int(_env("WEB_SEARCH_SNIPPET_BUDGET", "2200")),
+            web_search_max_per_domain=int(_env("WEB_SEARCH_MAX_PER_DOMAIN", "2")),
+            web_search_domain_rules=_env("WEB_SEARCH_DOMAIN_RULES", ""),
             tavily_api_key=_env("TAVILY_API_KEY", ""),
+            exa_api_key=_env("EXA_API_KEY", ""),
             web_search_max_results=int(_env("WEB_SEARCH_MAX_RESULTS", "6")),
-            searxng_base_url=_env("SEARXNG_BASE_URL", "http://localhost:8888"),
-            searxng_engines=_env("SEARXNG_ENGINES", ""),
+            searxng_base_url=_env("SEARXNG_BASE_URL", "http://127.0.0.1:8888"),
+            searxng_engines=_env("SEARXNG_ENGINES", "google cse;bing"),
             agent_max_iterations=int(_env("AGENT_MAX_ITERATIONS", "20")),
             agent_max_failures=int(_env("AGENT_MAX_FAILURES", "3")),
             agent_task_max_iterations=int(_env("AGENT_TASK_MAX_ITERATIONS", "50")),
             agent_task_max_failures=int(_env("AGENT_TASK_MAX_FAILURES", "6")),
             task_mode_detect=_env("TASK_MODE_DETECT", "1") == "1",
             agent_recursion_limit=int(_env("AGENT_RECURSION_LIMIT", "110")),
-            chat_temperature=float(_env("CHAT_TEMPERATURE", "0.5")),
+            chat_temperature=float(_env("CHAT_TEMPERATURE", "0.6")),
             history_max_messages=int(_env("HISTORY_MAX_MESSAGES", "400")),
-            agent_title_model=_env("AGENT_TITLE_MODEL", "deepseek-v4-flash"),
+            agent_title_model=_env("AGENT_TITLE_MODEL", ""),
+            agent_summary_model=_env("AGENT_SUMMARY_MODEL", ""),
+            agent_suggestion_model=_env("AGENT_SUGGESTION_MODEL", ""),
+            rag_rewrite_model=_env("RAG_REWRITE_MODEL", ""),
+            kb_auto_meta_enabled=_env("KB_AUTO_META_ENABLED", "1") == "1",
+            kb_auto_meta_model=_env("KB_AUTO_META_MODEL", ""),
             agent_tool_readback=_env("AGENT_TOOL_READBACK", "1") == "1",
             agent_answer_lint=_env("AGENT_ANSWER_LINT", "1") == "1",
             agent_tool_preflight=_env("AGENT_TOOL_PREFLIGHT", "1") == "1",
             agent_transfer_consent=_env("AGENT_TRANSFER_CONSENT", "1") == "1",
             summary_enabled=_env("SUMMARY_ENABLED", "1") == "1",
             summary_max_chars=int(_env("SUMMARY_MAX_CHARS", "800")),
+            summary_max_chars_general=int(_env("SUMMARY_MAX_CHARS_GENERAL", "800")),
+            summary_max_chars_knowledge=int(_env("SUMMARY_MAX_CHARS_KNOWLEDGE", "1000")),
+            summary_max_chars_coding=int(_env("SUMMARY_MAX_CHARS_CODING", "1500")),
+            summary_max_chars_writing=int(_env("SUMMARY_MAX_CHARS_WRITING", "1500")),
+            summary_max_chars_translate=int(_env("SUMMARY_MAX_CHARS_TRANSLATE", "800")),
+            summary_max_chars_learning=int(_env("SUMMARY_MAX_CHARS_LEARNING", "1000")),
             history_max_tokens=int(_env("HISTORY_MAX_TOKENS", "400000")),
+            auto_compact_at_pct=int(_env("AUTO_COMPACT_AT_PCT", "90")),
+            context_budget_override=int(_env("CONTEXT_BUDGET_OVERRIDE", "0")),
             history_budget_general=int(_env("HISTORY_BUDGET_GENERAL", "400000")),
             history_budget_knowledge=int(_env("HISTORY_BUDGET_KNOWLEDGE", "400000")),
             history_budget_coding=int(_env("HISTORY_BUDGET_CODING", "400000")),
             history_budget_writing=int(_env("HISTORY_BUDGET_WRITING", "400000")),
             history_budget_translate=int(_env("HISTORY_BUDGET_TRANSLATE", "64000")),
+            history_budget_learning=int(_env("HISTORY_BUDGET_LEARNING", "400000")),
             model_context_window=int(_env("MODEL_CONTEXT_WINDOW", "0")),
             context_window_reserve=int(_env("CONTEXT_WINDOW_RESERVE", "64000")),
-            memory_enabled=_env("MEMORY_ENABLED", "1") == "1",
-            memory_auto_extract_min_chars=int(
-                _env("MEMORY_AUTO_EXTRACT_MIN_CHARS", "400")
-            ),
-            memory_top_k=int(_env("MEMORY_TOP_K", "3")),
-            memory_min_score=float(_env("MEMORY_MIN_SCORE", "0.35")),
-            memory_max_tokens=int(_env("MEMORY_MAX_TOKENS", "600")),
-            memory_candidate_limit=int(_env("MEMORY_CANDIDATE_LIMIT", "100")),
-            memory_recent_fallback=int(_env("MEMORY_RECENT_FALLBACK", "50")),
-            memory_empty_fallback=int(_env("MEMORY_EMPTY_FALLBACK", "2")),
-            memory_recall_scan_limit=int(_env("MEMORY_RECALL_SCAN_LIMIT", "500")),
-            memory_consolidate_interval_hours=int(
-                _env("MEMORY_CONSOLIDATE_INTERVAL_HOURS", "24")
-            ),
-            memory_consolidate_threshold=int(
-                _env("MEMORY_CONSOLIDATE_THRESHOLD", "10")
-            ),
             crag_fallback_enabled=_env("CRAG_FALLBACK_ENABLED", "1") == "1",
             crag_min_score=float(_env("CRAG_MIN_SCORE", "0.45")),
             pdf_layout_enabled=_env("PDF_LAYOUT_ENABLED", "1") == "1",
             pdf_vision_ocr_enabled=_env("PDF_VISION_OCR_ENABLED", "0") == "1",
+            pdf_vision_ocr_full=_env("PDF_VISION_OCR_FULL", "0") == "1",
             pdf_vision_ocr_max_pages=int(_env("PDF_VISION_OCR_MAX_PAGES", "20")),
             pdf_parse_workers=int(_env("PDF_PARSE_WORKERS", "0")),
             pdf_parse_backend=_env("PDF_PARSE_BACKEND", "auto"),
             paddle_ocr_url=_env("PADDLE_OCR_URL", "http://127.0.0.1:8090"),
             paddle_ocr_device=_env("PADDLE_OCR_DEVICE", "cpu"),
+            paddle_ocr_start_mode=_env("PADDLE_OCR_START_MODE", "on_demand"),
             paddle_ocr_lazy_start=_env("PADDLE_OCR_LAZY_START", "1") == "1",
+            paddle_ocr_prewarm_on_start=_env("PADDLE_OCR_PREWARM_ON_START", "0")
+            == "1",
             paddle_ocr_idle_timeout_s=int(
                 _env("PADDLE_OCR_IDLE_TIMEOUT_S", "600")
             ),
@@ -416,6 +476,7 @@ class Settings:
             rerank_top_k=int(_env("RERANK_TOP_K", "6")),
             query_original_weight=float(_env("QUERY_ORIGINAL_WEIGHT", "1.0")),
             kb_chat_min_score=float(_env("KB_CHAT_MIN_SCORE", "0.2")),
+            agent_kb_min_score=float(_env("AGENT_KB_MIN_SCORE", "0.15")),
             max_parents=int(_env("MAX_PARENTS", "10")),
             query_expansion_enabled=_env("QUERY_EXPANSION_ENABLED", "1") == "1",
             expansion_multi_query=_env("EXPANSION_MULTI_QUERY", "1") == "1",
@@ -429,6 +490,8 @@ class Settings:
             prompt_versioning_enabled=_env("PROMPT_VERSIONING_ENABLED", "1") == "1",
             usd_cny_rate=float(_env("USD_CNY_RATE", "7.2")),
             advanced_tools_enabled=_env("ADVANCED_TOOLS_ENABLED", "1") == "1",
+            knowledge_base_enabled=_env("KNOWLEDGE_BASE_ENABLED", "0") == "1",
+            ocr_enabled=_env("OCR_ENABLED", "0") == "1",
             agent_subagents_enabled=_env("AGENT_SUBAGENTS_ENABLED", "1") == "1",
             agent_subagent_max_rounds=int(_env("AGENT_SUBAGENT_MAX_ROUNDS", "2")),
             agent_subagent_exec_max_rounds=int(
@@ -439,6 +502,12 @@ class Settings:
             ),
             agent_max_dispatch_rounds=int(
                 _env("AGENT_MAX_DISPATCH_ROUNDS", "3")
+            ),
+            agent_search_max_calls=int(
+                _env("AGENT_SEARCH_MAX_CALLS", "16")
+            ),
+            agent_task_search_max_calls=int(
+                _env("AGENT_TASK_SEARCH_MAX_CALLS", "24")
             ),
             plan_mode_allowed=_env("PLAN_MODE_ALLOWED", "1") == "1",
             agent_llm_stall_timeout_s=float(
@@ -454,12 +523,16 @@ class Settings:
             command_shell=_env("COMMAND_SHELL", "auto"),
             sandbox_image=_env("SANDBOX_IMAGE", "python:3.11-slim"),
             sandbox_workspace_readonly=_env("SANDBOX_WORKSPACE_READONLY", "0") == "1",
-            tool_permission_mode=_env("TOOL_PERMISSION_MODE", "ask"),
+            tool_permission_mode=_env("TOOL_PERMISSION_MODE", "auto"),
             permission_timeout=int(_env("PERMISSION_TIMEOUT", "0")),
+            permission_strict_mode=_env("PERMISSION_STRICT_MODE", "0") == "1",
+            permission_classifier_enabled=_env("PERMISSION_CLASSIFIER_ENABLED", "1") == "1",
+            permission_classifier_model=_env("PERMISSION_CLASSIFIER_MODEL", ""),
             skill_sandbox_enabled=_env("SKILL_SANDBOX_ENABLED", "0") == "1",
             reasoning_summary_enabled=_env("REASONING_SUMMARY_ENABLED", "0") == "1",
             project_memory_file=_env("PROJECT_MEMORY_FILE", ""),
             mcp_enabled=_env("MCP_ENABLED", "1") == "1",
+            mcp_output_max_chars=int(_env("MCP_OUTPUT_MAX_CHARS", "2500")),
             trajectory_compress_enabled=_env("TRAJECTORY_COMPRESS_ENABLED", "0") == "1",
             next_suggestions_enabled=_env("NEXT_SUGGESTIONS_ENABLED", "1") == "1",
             next_suggestions_cache_minutes=int(
@@ -471,6 +544,13 @@ class Settings:
             attachment_max_chars=int(_env("ATTACHMENT_MAX_CHARS", "30000")),
             attachment_total_chars=int(_env("ATTACHMENT_TOTAL_CHARS", "60000")),
             attachment_retention_hours=int(_env("ATTACHMENT_RETENTION_HOURS", "24")),
+            retention_traces_days=int(_env("RETENTION_TRACES_DAYS", "30")),
+            retention_ocr_cache_days=int(_env("RETENTION_OCR_CACHE_DAYS", "30")),
+            retention_agent_runs_days=int(_env("RETENTION_AGENT_RUNS_DAYS", "90")),
+            retention_conversations_days=int(_env("RETENTION_CONVERSATIONS_DAYS", "0")),
+            cost_budget_monthly_cny=float(_env("COST_BUDGET_MONTHLY_CNY", "0")),
+            cost_warn_ratio=float(_env("COST_WARN_RATIO", "0.8")),
+            cost_guard_action=_env("COST_GUARD_ACTION", "warn").strip().lower(),
             cors_origins=origins,
             expose_docs=_env("EXPOSE_DOCS", "1") == "1",
             api_token=_env("ZHIWEN_API_TOKEN", "").strip(),

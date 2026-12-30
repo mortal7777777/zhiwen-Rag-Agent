@@ -16,6 +16,12 @@ from langchain_core.messages import (
 )
 
 from ..runtime_config import effective
+from .user_images import (
+    KB_VISION_PATHS_KEY,
+    build_multimodal_question,
+    parse_kb_vision_marker,
+    user_image_refs_from_tool_trace,
+)
 
 logger = logging.getLogger(__name__)
 # ==== 函数体（原文）====
@@ -250,6 +256,7 @@ def _run_verify(
 _CACHEABLE_TOOLS = frozenset(
     {
         "knowledge_base_search",
+        "kb_catalog",
         "web_search",
         "list_dir",
         "read_file",
@@ -349,9 +356,14 @@ _TOOL_CONTENT_LIMITS: dict[str, int | None] = {
     "skill_view": None,
     "read_file": 6000,
     "knowledge_base_search": 6000,
+    # 抓取网页正文：长文由 prepare 落盘 + read_file 分段读，历史只留 6000 预览
+    "web_fetch": 6000,
     # 用户回答是后续轮次的分支依据：4 题 ×（题干+选项+自定义回答）
     # 最坏可到 ~5.6k，默认 2500 会把答案截掉。
     "ask_user_question": 6000,
+    # 认知库按需读取：单次 8000 字（与 tools/memory.py MAX_CHARS 一致），
+    # 进历史不二次腰斩（P1-5/D15）
+    "memory_read": 8000,
 }
 _DEFAULT_CONTENT_LIMIT = 2500
 
@@ -360,7 +372,11 @@ def tool_content_limit(name: str) -> int | None:
     return _TOOL_CONTENT_LIMITS.get(name, _DEFAULT_CONTENT_LIMIT)
 
 
-def _slim_tool_result(result: dict, content_limit: int | None = 2500) -> dict:
+def _slim_tool_result(
+    result: dict,
+    content_limit: int | None = 2500,
+    persist_hint: str = "",
+) -> dict:
     """工具结果进历史前瘦身：大 content 字段保留首尾、中间省略。
 
     借鉴 Hermes 的 proactive_prune 思路：模型在本轮已看过完整输出，
@@ -369,6 +385,8 @@ def _slim_tool_result(result: dict, content_limit: int | None = 2500) -> dict:
 
     content_limit=None 表示不截断字符串内容（技能全文必须完整留在历史里，
     否则后续轮次拿不到步骤，skill_view 的改造就失去意义）。
+    persist_hint 非空表示完整输出已落盘（tool_output.persist_tool_output），
+    截断标记里改给 read_file 路径而不是让模型重新调用工具。
     """
 
     if not isinstance(result, dict):
@@ -393,10 +411,18 @@ def _slim_tool_result(result: dict, content_limit: int | None = 2500) -> dict:
         ):
             head = val[: int(content_limit * 0.6)]
             tail = val[-int(content_limit * 0.3) :]
-            slim[key] = (
-                f"{head}\n…（中间省略 {len(val) - len(head) - len(tail)} 字符，"
-                f"共 {len(val)} 字符，如需完整内容请重新调用工具）…\n{tail}"
-            )
+            omitted = len(val) - len(head) - len(tail)
+            if persist_hint:
+                omission_marker = (
+                    f"\n…（中间省略 {omitted} 字符，共 {len(val)} 字符；"
+                    f"完整输出已保存到 {persist_hint}，可用 read_file 分段读取）…\n"
+                )
+            else:
+                omission_marker = (
+                    f"\n…（中间省略 {omitted} 字符，"
+                    f"共 {len(val)} 字符，如需完整内容请重新调用工具）…\n"
+                )
+            slim[key] = f"{head}{omission_marker}{tail}"
         elif isinstance(val, list) and len(val) > 60:
             # 超长列表（目录/匹配项）只保留前 60 条 + 计数
             slim[key] = val[:60] + [
@@ -429,17 +455,23 @@ def _tool_detail(result: dict, limit: int = 3500) -> str:
         return str(result)[:limit]
 
 
-def _tool_definition_parts(tools) -> list[str]:
-    """工具定义的规范化片段列表（名称+描述+schema），按名称排序。
+def _tool_definition_parts(tools, *, sort: bool = False) -> list[str]:
+    """工具定义的规范化片段列表（名称+描述+schema）。
 
-    bind_tools 发给模型的正是这三样，构成缓存前缀的一部分：顺序/内容变化会让
-    provider 自动前缀缓存整体失效（实测命中率 90% → 29%）。哈希与体积统计
-    共用本函数，保证"监测口径"与"体积口径"一致。
+    bind_tools 发给模型的正是这三样，构成缓存前缀的一部分：**顺序**、内容
+    任何变化都会让 provider 自动前缀缓存整体失效（实测命中率 90% → 29%）。
+    默认按实际发送顺序（`sort=False`）：缓存命中看的就是顺序敏感的口径；
+    体积统计与语义比对传 `sort=True`（与顺序无关）。
     """
     import json as _json
 
+    items = (
+        sorted(tools, key=lambda x: getattr(x, "name", "") or "")
+        if sort
+        else list(tools)
+    )
     parts: list[str] = []
-    for t in sorted(tools, key=lambda x: getattr(x, "name", "") or ""):
+    for t in items:
         name = getattr(t, "name", "") or ""
         desc = getattr(t, "description", "") or ""
         schema = ""
@@ -458,7 +490,7 @@ def _tool_definition_parts(tools) -> list[str]:
 
 
 def _tools_prefix_hash(tools) -> str:
-    """计算工具定义的稳定哈希（供缓存前缀监测）。"""
+    """工具定义的顺序敏感哈希（供缓存前缀监测：顺序变化 = 缓存前缀变化）。"""
     import hashlib as _hashlib
 
     return _hashlib.md5(
@@ -466,14 +498,23 @@ def _tools_prefix_hash(tools) -> str:
     ).hexdigest()[:12]
 
 
+def canonical_tools_hash(tools) -> str:
+    """工具定义的语义哈希（按名称排序，忽略顺序）：比较工具集合是否等价。"""
+    import hashlib as _hashlib
+
+    return _hashlib.md5(
+        "\n".join(_tool_definition_parts(tools, sort=True)).encode("utf-8")
+    ).hexdigest()[:12]
+
+
 def _tools_prefix_size(tools) -> int:
-    """工具面体积（字符数）：名称+描述+schema。
+    """工具面体积（字符数）：名称+描述+schema（与顺序无关）。
 
     这是每次 LLM 调用都要带的 payload，也是缓存命中时仍在计费的输入部分；
     把它记进运行记录（tools_chars）并用测试设预算，才能验收"工具瘦身"
     且防止日后无意识膨胀。
     """
-    return len("\n".join(_tool_definition_parts(tools)))
+    return len("\n".join(_tool_definition_parts(tools, sort=True)))
 
 
 def _tools_breakdown(tools) -> dict:
@@ -508,12 +549,62 @@ def _window_has_same(rows: list[dict], content: str, role: str = "system") -> bo
     return False
 
 
+# D 块识别前缀：键 → 该块固定开头文案（与 prepare.py 的注入文案、prompts.py
+# 保持一致；新增一种 D 块必须在此登记，否则无法按"最后一条"判定）。
+_DBLOCK_PREFIXES: dict[str, str] = {
+    "static_dynamic": "# 知识库文档清单",
+    "project_memory": "项目记忆（AGENTS.md）：",
+    "todos": "# 当前任务清单",
+    "trajectory": "最近任务过程摘要：",
+    "summary": "以下是对本会话早期内容的摘要",
+    "cognition_root": "认知索引（历史信息",
+    "cognition_methods": "方法论索引（L0",
+    "mcp_hint": "MCP 服务器使用提示",
+    "handoff": "会话交接（handoff_task",
+    "process_events": "会话进程通知",
+    "vision": "用户上传了图片。",
+    "attachments": "用户随本轮消息上传了文件附件。",
+    "time": "当前时间：",
+    "plan_mode": "# 计划模式（只读探索与方案提交）",
+}
+
+
+def _dblock_copies_in_window(
+    rows: list[dict] | None, key: str, role: str = "system"
+) -> int:
+    """统计发送窗口内已有多少条属于该 D 块键的消息（按固定内容前缀识别）。
+
+    仅用于遥测（cognition_stats.copies_in_window），不再作为注入上限——
+    上限会让最新状态（如进程通知）在长会话里被静默饿死。
+    """
+    prefix = _DBLOCK_PREFIXES.get(key)
+    if not prefix:
+        return 0
+    count = 0
+    for row in rows or []:
+        if row.get("role") == role and str(row.get("content") or "").startswith(prefix):
+            count += 1
+    return count
+
+
+def _dblock_last_row(
+    rows: list[dict] | None, key: str, role: str = "system"
+) -> dict | None:
+    """发送窗口内该 D 块键最后一条消息（按固定前缀反向扫描）。"""
+    prefix = _DBLOCK_PREFIXES.get(key)
+    if not prefix:
+        return None
+    for row in reversed(rows or []):
+        if row.get("role") == role and str(row.get("content") or "").startswith(prefix):
+            return row
+    return None
+
+
 def _dblock_version(content: str) -> str:
     """D 块内容版本号（sha1 前 12 位）。
 
-    只用于"这个键的当前版本有没有注入过"的判重与日志，**不进消息内容**——
-    D 块字节保持不变，前缀缓存不变量不受影响（对比：在消息里写版本标记会
-    改变前缀字节，等于主动断一次缓存）。
+    只用于日志诊断，**不进消息内容**——D 块字节保持不变，前缀缓存不变量
+    不受影响（对比：在消息里写版本标记会改变前缀字节，等于主动断一次缓存）。
     """
     import hashlib as _hashlib
 
@@ -523,27 +614,27 @@ def _dblock_version(content: str) -> str:
 def _dblock_needs_injection(
     key: str,
     content: str,
-    ledger: dict | None,
     rows: list[dict] | None,
     role: str = "system",
 ) -> bool:
-    """D 块是否需要追加（双判据；纯函数，便于单测）。
+    """D 块是否需要追加（无状态判据；纯函数，便于单测）。
 
-    只问"窗口里有没有同内容"会漏掉状态回退：A → B → A 时窗口里仍有旧的
-    A 副本，跳过注入后链上最后一条仍是 B——模型会一直带着过期状态回答，
-    直到该行被压缩出窗口才自愈。所以两条同时成立才跳过：
-    1. 该键**最后一次注入的版本**就是当前版本（`ledger[key] == 当前版本`）；
-    2. 该版本仍在发送窗口里（压缩 / 时间线回滚会把它踢出去）。
-
-    ledger 可能因内存版 checkpointer 重启或删线程而缺失：那种情况下判据
-    退化为"窗口内查不到就注入"，最坏只是重复注入一次相同内容（无害），
-    **不会**放过陈旧版本。
+    从窗口反向找该键**最后一条**已注入的 system 行（按 `_DBLOCK_PREFIXES`
+    固定前缀识别）：内容与当前一致 → 跳过（维持纯追加链，不制造副本）；
+    不同或不存在 → 追加到链尾。A→B→A 状态回退时窗口最后一条是 B ≠ A，
+    因此会重新注入当前 A，模型看到的最新状态始终正确；压缩/时间线回滚把
+    旧行踢出窗口后自动补注入。不依赖任何跨轮账本（账本丢失/重置不会再导致
+    漏注入或每轮重复注入）。
     """
     if not content:
         return False
-    if not ledger or ledger.get(key) != _dblock_version(content):
+    if key not in _DBLOCK_PREFIXES:
+        # 未登记前缀的键退回"窗口内有无逐字相同消息"的保守判据
+        return not _window_has_same(rows or [], content, role)
+    last = _dblock_last_row(rows, key, role)
+    if last is None:
         return True
-    return not _window_has_same(rows or [], content, role)
+    return str(last.get("content") or "") != content
 
 
 def _chain_fingerprints(messages: list) -> list[str]:
@@ -572,6 +663,8 @@ def _chain_fingerprints(messages: list) -> list[str]:
                 "tool_call_id": getattr(m, "tool_call_id", None),
                 "name": getattr(m, "name", None),
                 "reasoning": extra.get("reasoning_content"),
+                # Anthropic 格式思考块（含 signature）：丢失同样会断前缀缓存/触发 400
+                "thinking": extra.get("anthropic_thinking"),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -593,12 +686,21 @@ def _chain_preview(msg, limit: int = 80) -> str:
     return (text[:limit] + "…") if len(text) > limit else text
 
 
-def _rows_to_history(rows: list[dict], history_messages: list | None = None) -> list:
+def _rows_to_history(
+    rows: list[dict],
+    history_messages: list | None = None,
+    *,
+    image_loader=None,
+) -> list:
     """把数据库历史行重建为消息链（含工具轮消息，缓存前缀保真）。
 
     - role='tool' 行 -> ToolMessage（tool_call_id/name 来自 tool_trace 元数据）；
     - role='assistant' 且 content 为 {"__tool_calls__": [...]} 标记 ->
       AIMessage(tool_calls=...)，即工具轮助手消息；
+    - role='user' 行的 tool_trace 带 `_user_images` 元数据时，经 `image_loader`
+      还原多模态 HumanMessage（与 prepare 发送口径一致）；
+    - role='system' 行若为 `__kb_vision__` 标记，还原知识库视觉占位 HumanMessage
+      （由 agent 节点展开为图片内容）；
     - 其余 user/assistant 行按原文还原。
     trim/滚动压缩可能在边界拆散 AIMessage 与其 ToolMessage：
     拆散时丢弃无来源的 ToolMessage、清空无结果的 tool_calls，
@@ -609,10 +711,31 @@ def _rows_to_history(rows: list[dict], history_messages: list | None = None) -> 
         role = row.get("role")
         content = str(row.get("content") or "")
         if role == "user":
-            out.append(HumanMessage(content=content))
+            images = None
+            if image_loader is not None:
+                refs = user_image_refs_from_tool_trace(row.get("tool_trace"))
+                if refs:
+                    try:
+                        images = image_loader(refs)
+                    except Exception:  # noqa: BLE001 - 图片读取失败退回纯文本
+                        images = None
+            if images:
+                out.append(build_multimodal_question(content, images))
+            else:
+                out.append(HumanMessage(content=content))
         elif role == "system":
-            # D 块与轮内提示的持久化行：按原位置重建，保证前缀保真
-            out.append(SystemMessage(content=content))
+            kb_vision = parse_kb_vision_marker(content)
+            if kb_vision is not None:
+                text, paths = kb_vision
+                out.append(
+                    HumanMessage(
+                        content=text,
+                        additional_kwargs={KB_VISION_PATHS_KEY: list(paths)},
+                    )
+                )
+            else:
+                # D 块与轮内提示的持久化行：按原位置重建，保证前缀保真
+                out.append(SystemMessage(content=content))
         elif role == "assistant":
             if content.lstrip().startswith('{"__tool_calls__"'):
                 try:
@@ -660,21 +783,33 @@ def _rows_to_history(rows: list[dict], history_messages: list | None = None) -> 
                     name=str(meta.get("name") or ""),
                 )
             )
-    call_ids = {
-        tc.get("id")
-        for m in out
-        if isinstance(m, AIMessage)
-        for tc in (getattr(m, "tool_calls", None) or [])
+    # 工具轮原子性：AIMessage 的每个 tool_call 都必须有对应的 ToolMessage。
+    # 不完整的工具轮（裁剪/压缩切点拆散）**整组丢弃**（该 AIMessage 与其全部
+    # ToolMessage 一起丢），无归属的孤立 ToolMessage 也丢弃——绝不原地改写
+    # AIMessage.tool_calls：改写后的消息与上一轮实际发送的工具轮字节不同，
+    # 会让前缀缓存从该处断裂，也会抹掉模型当时据以决策的调用记录。
+    result_ids = {
+        m.tool_call_id for m in out if isinstance(m, ToolMessage)
     }
-    out = [
-        m for m in out
-        if not (isinstance(m, ToolMessage) and m.tool_call_id not in call_ids)
-    ]
-    result_ids = {m.tool_call_id for m in out if isinstance(m, ToolMessage)}
+    complete_ids: set = set()
     for m in out:
         if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
-            m.tool_calls = [tc for tc in m.tool_calls if tc.get("id") in result_ids]
-    return out
+            ids = [tc.get("id") for tc in m.tool_calls]
+            if ids and all(i and i in result_ids for i in ids):
+                complete_ids.update(ids)
+    kept: list = []
+    for m in out:
+        if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+            ids = [tc.get("id") for tc in m.tool_calls]
+            if ids and all(i and i in complete_ids for i in ids):
+                kept.append(m)
+            continue
+        if isinstance(m, ToolMessage):
+            if m.tool_call_id in complete_ids:
+                kept.append(m)
+            continue
+        kept.append(m)
+    return kept
 
 
 def _tool_has_required_args(tool) -> bool:

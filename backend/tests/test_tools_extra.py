@@ -57,11 +57,59 @@ def test_allowlist_rejects_compound_commands():
 
     # 引号内的操作符是普通字符，不能误伤
     assert tools_extra.command_allowed(settings, 'echo "a;b"') == (True, "")
+    assert tools_extra.command_allowed(settings, 'echo ">"') == (True, "")
 
-    # 无害重定向放行
-    assert tools_extra.command_allowed(settings, "ls 2>/dev/null") == (True, "")
-    assert tools_extra.command_allowed(settings, "ls > /dev/null") == (True, "")
-    assert tools_extra.command_allowed(settings, "ls 2>&1") == (True, "")
+    # 无害重定向放行（内置只读集合路径，不依赖用户白名单）
+    bare = FakeSettings(".", allowlist="")
+    for cmd in (
+        "ls 2>/dev/null",
+        "ls > /dev/null",
+        "ls 2>&1",
+        "git log --oneline 2>&1",
+        "ls >/dev/null 2>&1",
+    ):
+        assert tools_extra.command_allowed(bare, cmd) == (True, ""), cmd
+
+    # 写文件的重定向仍然拒绝；Git Bash 下 `>nul` 会创建真实文件，不是空设备
+    for cmd in ("ls > out.txt", "ls >/dev/nullfoo", "dir >nul", "dir >nul 2>&1"):
+        ok, reason = tools_extra.command_allowed(bare, cmd)
+        assert ok is False, cmd
+        assert "重定向" in reason, (cmd, reason)
+
+    # 内置只读集合里会写文件 / 执行外部程序的参数
+    for cmd in (
+        "tree -o out.txt",
+        "sort -o out.txt a.txt",
+        "sort -ro out.txt a.txt",
+        "sort --compress-program=sh a.txt",
+    ):
+        ok, reason = tools_extra.command_allowed(bare, cmd)
+        assert ok is False, cmd
+
+
+def test_user_allowlist_cannot_override_dangerous_usage():
+    """白名单前缀只能覆盖「不在只读集合」，不能放行内置判定的危险用法。"""
+    settings = FakeSettings(
+        ".", allowlist="tree, git diff, git branch, echo, uniq, sort"
+    )
+    for cmd in (
+        "tree -o out.txt",
+        "git diff --output=out.diff",
+        "git diff --ext-diff",
+        "git branch -d old",
+        "uniq a.txt out.txt",
+        "sort -o out.txt a.txt",
+        "echo `rm -rf x`",
+    ):
+        ok, reason = tools_extra.command_allowed(settings, cmd)
+        assert ok is False, (cmd, reason)
+        assert "不能覆盖" in reason, (cmd, reason)
+
+    # 普通只读用法、以及「不在只读集合」的策略性放行不受影响
+    assert tools_extra.command_allowed(settings, "git diff --stat") == (True, "")
+    trusted = FakeSettings(".", allowlist="git push, pytest")
+    assert tools_extra.command_allowed(trusted, "git push origin main")[0] is True
+    assert tools_extra.command_allowed(trusted, "pytest -q")[0] is True
 
 
 def test_atomic_write(tmp_path):
@@ -120,6 +168,53 @@ def test_list_dir_read_grep(tmp_path):
     assert "def foo" in read["content"]
     grep = tools_extra.make_grep_search_tool(settings).invoke({"pattern": "foo", "path": "."})
     assert grep["matches"][0]["file"] == "src/app.py"
+
+
+def test_read_file_decodes_gbk(tmp_path):
+    """GBK/GB18030 老文本不能静默乱码（read_file 复用加载器的多编码探测）。"""
+    (tmp_path / "gbk.txt").write_bytes("第一章 总则\n这是 GBK 编码的中文。".encode("gbk"))
+    settings = FakeSettings(str(tmp_path))
+    read = tools_extra.make_read_file_tool(settings).invoke({"path": "gbk.txt"})
+    assert "第一章 总则" in read["content"]
+    assert "GBK 编码" in read["content"]
+
+
+def test_read_file_allows_tool_results_outside_workspace(tmp_path):
+    """落盘的大工具输出（data_dir/tool_results）在工作区外也允许只读读取。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    data_dir = tmp_path / "data_outside"
+    target = data_dir / "tool_results" / "conv_1" / "call_1.txt"
+    target.parent.mkdir(parents=True)
+    target.write_text("第一段\n第二段\n", encoding="utf-8")
+    settings = FakeSettings(str(ws))
+    settings.data_dir = data_dir
+    tool = tools_extra.make_read_file_tool(settings)
+
+    read = tool.invoke({"path": str(target)})
+    assert "error" not in read
+    assert "第一段" in read["content"]
+
+    # 同目录外其他路径仍拒绝（穿越/越界保护不放宽）
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+    blocked = tool.invoke({"path": str(secret)})
+    assert "error" in blocked and "路径超出工作目录" in blocked["error"]
+    # tool_results 内的 ../ 穿越出根目录也拒绝
+    escaped = data_dir / "tool_results" / ".." / ".." / "secret.txt"
+    blocked2 = tool.invoke({"path": str(escaped)})
+    assert "error" in blocked2
+
+
+def test_grep_missing_or_non_directory_path_errors(tmp_path):
+    """路径写错要给明确 error，不能退到父目录搜出误导性结果。"""
+    settings = FakeSettings(str(tmp_path))
+    tool = tools_extra.make_grep_search_tool(settings)
+    missing = tool.invoke({"pattern": "x", "path": "no-such-dir"})
+    assert "error" in missing and "路径不存在" in missing["error"]
+    (tmp_path / "a.txt").write_text("x\n", encoding="utf-8")
+    file_path = tool.invoke({"pattern": "x", "path": "a.txt"})
+    assert "error" in file_path and "不是目录" in file_path["error"]
 
 
 # ---------------- MCP 失败提示（mcp_manager）----------------

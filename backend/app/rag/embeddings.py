@@ -109,6 +109,11 @@ class LocalBGEEmbeddings:
         self._cuda_failed_at = time.time()
 
     @property
+    def cached_dimension(self) -> int | None:
+        """已探测到的维度（None = 尚未加载/探测；健康检查不做阻塞探测）。"""
+        return self._dimension
+
+    @property
     def dimension(self) -> int:
         """向量维度（bge-base-zh-v1.5 为 768），用于创建索引映射。"""
         if self._dimension is None:
@@ -202,6 +207,11 @@ class APIBGEEmbeddings:
         return "api"
 
     @property
+    def cached_dimension(self) -> int | None:
+        """已探测到的维度（None = 尚未加载/探测；健康检查不做阻塞探测）。"""
+        return self._dimension
+
+    @property
     def dimension(self) -> int:
         """向量维度：首次调用探测（用一次真实嵌入）。"""
         if self._dimension is None:
@@ -260,3 +270,118 @@ class APIBGEEmbeddings:
     ) -> list[list[float]]:
         """批量查询嵌入（与 embed_query 同口径，保持输入顺序）。"""
         return self.embed_documents(texts, batch_size=batch_size)
+
+
+class RuntimeBGEEmbeddings:
+    """通过本地模型运行时 HTTP Worker 调用 BGE（冻结核心无 torch 时使用）。
+
+    独立 Python 运行时（扩展目录内 ``runtime/python``）由 extension_supervisor 拉起，
+    提供 ``/embed_query`` / ``/embed_queries`` / ``/embed_documents`` 接口；
+    查询前缀与归一化在 Worker 内完成，口径与 LocalBGEEmbeddings 一致。
+    """
+
+    def __init__(self, base_url: str, timeout: float = 300.0):
+        self.base_url = str(base_url or "").rstrip("/")
+        self.timeout = float(timeout or 300.0)
+        self._dimension: int | None = None
+
+    @property
+    def device(self) -> str:
+        return "local-runtime"
+
+    @property
+    def cached_dimension(self) -> int | None:
+        return self._dimension
+
+    @property
+    def dimension(self) -> int:
+        if self._dimension is None:
+            self._dimension = len(self.embed_query("维度探测"))
+        return self._dimension
+
+    def _kick_runtime(self) -> None:
+        """连接失败时尝试让 Supervisor 立即拉起本地模型运行时。"""
+        try:
+            from ..extension_supervisor import get_supervisor_if_started
+
+            sup = get_supervisor_if_started()
+            if sup is not None:
+                sup.ensure_local_model_runtime(True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _post(self, path: str, payload: dict) -> dict:
+        from ..capabilities import is_local_url
+        from ..network import make_httpx_client, make_local_client
+
+        factory = make_local_client if is_local_url(self.base_url) else make_httpx_client
+        url = f"{self.base_url}{path}"
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with factory(timeout=self.timeout) as client:
+                    resp = client.post(url, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                if not isinstance(data, dict):
+                    raise RuntimeError(f"本地模型运行时响应格式异常（{path}）")
+                return data
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt == 0:
+                    self._kick_runtime()
+                    time.sleep(0.4)
+                    continue
+                break
+        raise RuntimeError(
+            f"本地模型运行时调用失败（{url}）：{str(last_exc)[:200]}"
+        ) from last_exc
+
+    @staticmethod
+    def _clean_texts(texts: list[str]) -> list[str]:
+        return [str(text or "").strip() or " " for text in (texts or [])]
+
+    def embed_query(self, text: str) -> list[float]:
+        data = self._post("/embed_query", {"text": str(text or "")})
+        embedding = data.get("embedding")
+        if not isinstance(embedding, list) or not embedding:
+            raise RuntimeError(f"本地模型运行时响应缺少 embedding：{str(data)[:160]}")
+        return [float(value) for value in embedding]
+
+    def embed_documents(
+        self, texts: list[str], batch_size: int = 64
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        cleaned = self._clean_texts(texts)
+        step = max(1, int(batch_size or 64))
+        out: list[list[float]] = []
+        for start in range(0, len(cleaned), step):
+            chunk = cleaned[start : start + step]
+            data = self._post("/embed_documents", {"texts": chunk, "batch_size": step})
+            items = data.get("embeddings")
+            if not isinstance(items, list) or len(items) != len(chunk):
+                raise RuntimeError(
+                    f"本地模型运行时嵌入数量不匹配（期望 {len(chunk)}）"
+                )
+            out.extend([[float(v) for v in vec] for vec in items])
+        return out
+
+    def embed_queries(
+        self, texts: list[str], batch_size: int = 8
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        cleaned = self._clean_texts(texts)
+        step = max(1, int(batch_size or 8))
+        out: list[list[float]] = []
+        for start in range(0, len(cleaned), step):
+            chunk = cleaned[start : start + step]
+            data = self._post("/embed_queries", {"texts": chunk, "batch_size": step})
+            items = data.get("embeddings")
+            if not isinstance(items, list) or len(items) != len(chunk):
+                raise RuntimeError(
+                    f"本地模型运行时查询嵌入数量不匹配（期望 {len(chunk)}）"
+                )
+            out.extend([[float(v) for v in vec] for vec in items])
+        return out

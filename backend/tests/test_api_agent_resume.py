@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from app.agent.service.run import _AUTO_LOCK, _AUTO_RUNNING, is_auto_running
 from app.api.agent import (
+    _reject_if_busy,
     _service_source,
     agent_pending_approval,
     agent_resume,
@@ -84,6 +85,7 @@ class ResumeService:
         db=None,
         stop_event=None,
         answers=None,
+        mcp_trust=None,
     ):
         self.got = {
             "conversation_id": conversation_id,
@@ -91,6 +93,7 @@ class ResumeService:
             "stopped": stopped,
             "plan": plan,
             "answers": answers,
+            "mcp_trust": mcp_trust,
         }
         yield {"event": "session", "data": {"conversation_id": conversation_id}}
         yield {"event": "done", "data": {"ok": True}}
@@ -259,6 +262,41 @@ def test_pending_endpoint_reports_interrupted():
     res = agent_pending_approval(12, ResumeService(pending=False, interrupted=True))
     assert res["interrupted"] is True
     assert res["pending"] is False
+
+
+def test_pending_endpoint_hides_interrupted_while_auto_running():
+    """交接子会话后台 run 期间：检查点有未完成节点，但那不是"中断"。
+
+    前端据此决定显示「后台生成中」占位还是「上一轮被中断」提示条；误报会让
+    用户以为子会话已经死了（2026-11-27 实测）。
+    """
+    conv = 991234
+    with _AUTO_LOCK:
+        _AUTO_RUNNING.add(conv)
+    try:
+        res = agent_pending_approval(
+            conv, ResumeService(pending=False, interrupted=True)
+        )
+        assert res["active"] is True
+        assert res["interrupted"] is False
+    finally:
+        with _AUTO_LOCK:
+            _AUTO_RUNNING.discard(conv)
+
+
+def test_reject_if_busy_prefers_busy_over_interrupted():
+    """运行中优先报 conversation_busy：否则后台 run 期间会被误判成中断。"""
+    conv = 991235
+    with _AUTO_LOCK:
+        _AUTO_RUNNING.add(conv)
+    try:
+        with pytest.raises(HTTPException) as exc:
+            _reject_if_busy(conv, ResumeService(pending=False, interrupted=True))
+        assert exc.value.status_code == 409
+        assert exc.value.headers.get("X-Zhiwen-Code") == "conversation_busy"
+    finally:
+        with _AUTO_LOCK:
+            _AUTO_RUNNING.discard(conv)
 
 
 def test_stream_rejected_while_conversation_active():

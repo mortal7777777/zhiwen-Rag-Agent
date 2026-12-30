@@ -4,11 +4,13 @@
  */
 import {
   buildChangeDiff,
+  buildContextBreakdownView,
   deriveArtifacts,
   deriveChanges,
   deriveSubagents,
   flattenToolRuns,
   normalizeRunEntry,
+  numberDiffLines,
   parseDetail,
 } from '../src/composables/useInspectorModel.js'
 import { formatJson, tokenizeJson } from '../src/utils/jsonHighlight.js'
@@ -206,9 +208,115 @@ const messages = [
   const bigOther = Array.from({ length: 600 }, (_, i) => `new-line-${i}`).join('\n')
   const capped = buildChangeDiff(big, bigOther, { maxLines: 10, maxInputLines: 400 })
   check('diff：大输入截断不卡死', capped.truncated === true && capped.lines.length <= 10)
+  const numbered = numberDiffLines(
+    [
+      { type: 'del', text: 'old' },
+      { type: 'add', text: 'new' },
+      { type: 'same', text: 'tail' },
+    ],
+    11,
+  )
+  check(
+    'diff 行号：跳过公共前缀后从 startLine 起算',
+    numbered[0].oldLine === 11 &&
+      numbered[0].newLine === '' &&
+      numbered[1].oldLine === '' &&
+      numbered[1].newLine === 11 &&
+      numbered[2].oldLine === 12 &&
+      numbered[2].newLine === 12,
+    JSON.stringify(numbered),
+  )
 }
 
 check('parseDetail：坏 JSON 返回 null', parseDetail('{oops') === null)
+
+{
+  const view = buildContextBreakdownView({
+    context_breakdown: {
+      estimated: true,
+      system_prompt: { tokens: 1200, chars: 2400 },
+      tools: {
+        tokens: 200,
+        chars: 800,
+        core_chars: 600,
+        mcp_chars: 200,
+        count: 12,
+        mcp_count: 2,
+      },
+      skills_catalog: { tokens: 500, chars: 1000, visible: 7, names_only: false },
+      kb_inventory: {
+        tokens: 300,
+        chars: 600,
+        documents_shown: 3,
+        documents_total: 9,
+      },
+      context_injections: {
+        tokens: 900,
+        chars: 1800,
+        messages: 3,
+        kinds: {
+          runtime_time: { tokens: 30, chars: 60, messages: 1 },
+          todos: { tokens: 400, chars: 800, messages: 1 },
+          summary: { tokens: 470, chars: 940, messages: 1 },
+          quote: { tokens: 0, chars: 0, messages: 0 },
+        },
+      },
+      history: {
+        tokens: 3500,
+        chars: 7000,
+        messages: 8,
+        by_role: {
+          user: { tokens: 1000, chars: 2000, messages: 2 },
+          assistant: { tokens: 2200, chars: 4400, messages: 3 },
+          tool: { tokens: 300, chars: 600, messages: 3 },
+          other: { tokens: 0, chars: 0, messages: 0 },
+        },
+      },
+      question: { tokens: 50, chars: 100 },
+      total: 6650,
+    },
+  })
+  check(
+    '上下文组成：七类分项顺序固定',
+    view.categories.map((c) => c.key).join(',') ===
+      'system_prompt,tools,skills_catalog,kb_inventory,context_injections,history,question',
+  )
+  check('上下文组成：总量取后端 total', view.total === 6650 && view.hasData)
+  const toolsCat = view.categories.find((c) => c.key === 'tools')
+  check(
+    '上下文组成：工具核心/MCP 拆分文案',
+    toolsCat.sub.includes('12 个工具') && toolsCat.sub.includes('核心 600') && toolsCat.sub.includes('MCP 200'),
+  )
+  const kbCat = view.categories.find((c) => c.key === 'kb_inventory')
+  check('上下文组成：知识库清单文档数', kbCat.sub === '3 / 9 篇文档')
+  const injCat = view.categories.find((c) => c.key === 'context_injections')
+  check(
+    '上下文组成：注入按 token 倒序且过滤空项',
+    injCat.kinds.map((k) => k.key).join(',') === 'summary,todos,runtime_time' &&
+      injCat.kinds[0].label === '滚动摘要',
+  )
+  const histCat = view.categories.find((c) => c.key === 'history')
+  check(
+    '上下文组成：历史按角色拆分并过滤空项',
+    histCat.roles.map((r) => r.key).join(',') === 'user,assistant,tool' &&
+      histCat.roles[0].label === '用户消息',
+  )
+}
+
+{
+  const legacy = buildContextBreakdownView({
+    context_breakdown: { system_prompt: { tokens: 10 }, total: 10 },
+  })
+  check(
+    '上下文组成：旧后端缺字段时回退为 0 且不抛错',
+    legacy.categories.length === 7 &&
+      legacy.categories[2].tokens === 0 &&
+      legacy.categories[4].kinds.length === 0 &&
+      legacy.categories[5].roles.length === 0,
+  )
+  const empty = buildContextBreakdownView(null)
+  check('上下文组成：无统计返回空视图', empty.categories.length === 0 && !empty.hasData)
+}
 
 if (failures.length) {
   console.log(`\n未通过 ${failures.length} 项：${failures.join('、')}`)

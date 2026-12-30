@@ -14,7 +14,7 @@ import threading
 import time
 
 from cli.http import fetch_conversation_messages, fetch_pending
-from cli.term import Screen, paint
+from cli.term import Screen, glyph, paint
 
 
 def watch_pending(
@@ -69,6 +69,7 @@ def wait_pending_or_done(
                         "ops": state.get("ops") or [],
                         "plan": state.get("plan"),
                         "questions": state.get("questions") or [],
+                        "mcp_trust": state.get("mcp_trust") or [],
                         "created_at": state.get("created_at"),
                     },
                 }
@@ -85,7 +86,7 @@ def wait_pending_or_done(
                 }
         if waited and waited % 30 == 0 and waited != last_note:
             last_note = waited
-            screen.write(paint(f"   后端仍在继续执行（已等待 {waited}s）…", "dim"))
+            screen.write(paint(f"   后端仍在继续执行（已等待 {waited}s）…", "muted"))
         time.sleep(2)
         waited += 2
     return {"timeout": True}
@@ -98,7 +99,7 @@ def _approve(op: dict) -> dict:
         "approve": True,
         "reason": "",
         "remember_session": False,
-        "remember_forever": False,
+        "remember_workspace": False,
     }
 
 
@@ -111,6 +112,9 @@ def collect_suspended_decisions(
     ask_op,
     ask_plan,
     ask_question=None,
+    edit_plan=None,
+    details_op=None,
+    ask_mcp_trust=None,
 ) -> dict:
     """收集一批审批；期间轮询 pending，批次被处理/换批时重新同步。
 
@@ -125,6 +129,7 @@ def collect_suspended_decisions(
         ops = payload.get("ops") or []
         plan = payload.get("plan") or None
         questions = payload.get("questions") or []
+        mcp_trust_reqs = payload.get("mcp_trust") or []
         question_count = sum(len(q.get("questions") or []) for q in questions)
         batch_created = float(payload.get("created_at") or 0)
         screen.newline()
@@ -135,11 +140,20 @@ def collect_suspended_decisions(
             parts.append("执行计划")
         if question_count:
             parts.append(f"{question_count} 个问题")
+        if mcp_trust_reqs:
+            parts.append(f"{len(mcp_trust_reqs)} 个 MCP 只读信任")
         label = " + ".join(parts) or "待确认"
-        if question_count and not ops and not plan:
-            screen.write(paint(f"⏸ 等待回答：{question_count} 个问题", "yellow"))
+        if question_count and not ops and not plan and not mcp_trust_reqs:
+            screen.write(
+                paint(
+                    f"{glyph('pause')} 等待回答：{question_count} 个问题",
+                    "warn",
+                )
+            )
         else:
-            screen.write(paint(f"⏸ 等待确认：{label}", "yellow"))
+            screen.write(
+                paint(f"{glyph('pause')} 等待确认：{label}", "warn")
+            )
 
         stale = threading.Event()
         stop = threading.Event()
@@ -151,6 +165,7 @@ def collect_suspended_decisions(
         watcher.start()
         decisions: list[dict] = []
         answers: list[dict] = []
+        mcp_trust_decisions: dict[str, bool] = {}
         aborted = False
         stopped = False
         plan_decision = None
@@ -160,34 +175,59 @@ def collect_suspended_decisions(
                 view = dict(op)
                 view["_batch_index"] = idx + 1
                 view["_batch_total"] = total
-                try:
-                    decision = ask_op(reader, view, stale_event=stale)
-                except KeyboardInterrupt:
-                    stopped = True
+                while True:
+                    try:
+                        decision = ask_op(reader, view, stale_event=stale)
+                    except KeyboardInterrupt:
+                        stopped = True
+                        break
+                    if decision.get("__stale__"):
+                        aborted = True
+                        break
+                    if decision.get("__stopped__"):
+                        stopped = True
+                        break
+                    if decision.get("__details__"):
+                        if details_op is not None:
+                            details_op(reader, op)
+                        continue
                     break
-                if decision.get("__stale__"):
-                    aborted = True
-                    break
-                if decision.get("__stopped__"):
-                    stopped = True
+                if aborted or stopped:
                     break
                 if decision.get("__approve_all__"):
                     decisions.extend(_approve(o) for o in ops[idx:])
                     break
                 decisions.append(decision)
             if plan and not aborted and not stopped:
-                try:
-                    plan_decision = ask_plan(reader, plan, stale_event=stale)
-                except KeyboardInterrupt:
-                    stopped = True
-                    plan_decision = None
-                else:
+                while True:
+                    try:
+                        plan_decision = ask_plan(reader, plan, stale_event=stale)
+                    except KeyboardInterrupt:
+                        stopped = True
+                        plan_decision = None
+                        break
                     if plan_decision.get("__stale__"):
                         aborted = True
                         plan_decision = None
-                    elif plan_decision.get("__stopped__"):
+                        break
+                    if plan_decision.get("__stopped__"):
                         stopped = True
                         plan_decision = None
+                        break
+                    if plan_decision.get("__edit__"):
+                        if edit_plan is None:
+                            plan_decision = {
+                                "approved": False,
+                                "steps": list(plan.get("steps") or []),
+                                "reason": "用户取消了计划编辑",
+                            }
+                            break
+                        new_steps = edit_plan(reader, plan)
+                        if new_steps is None:
+                            continue
+                        plan = {**plan, "steps": list(new_steps)}
+                        continue
+                    break
             if ask_question and questions and not aborted and not stopped:
                 for req in questions:
                     call_id = str(req.get("call_id") or "")
@@ -219,6 +259,26 @@ def collect_suspended_decisions(
                     if aborted or stopped:
                         break
                     answers.append({"call_id": call_id, "items": items})
+            if ask_mcp_trust and mcp_trust_reqs and not aborted and not stopped:
+                for req in mcp_trust_reqs:
+                    while True:
+                        try:
+                            trust_dec = ask_mcp_trust(reader, req, stale_event=stale)
+                        except KeyboardInterrupt:
+                            stopped = True
+                            break
+                        if trust_dec.get("__stale__"):
+                            aborted = True
+                            break
+                        if trust_dec.get("__stopped__"):
+                            stopped = True
+                            break
+                        break
+                    if aborted or stopped:
+                        break
+                    sid = str(trust_dec.get("server_id") or "")
+                    if sid:
+                        mcp_trust_decisions[sid] = bool(trust_dec.get("trust"))
         finally:
             stop.set()
 
@@ -233,10 +293,15 @@ def collect_suspended_decisions(
                 body["plan"] = plan_decision
             if questions and answers and not stopped:
                 body["answers"] = answers
+            if mcp_trust_reqs and mcp_trust_decisions and not stopped:
+                body["mcp_trust"] = mcp_trust_decisions
             return {"resume_body": body}
 
         screen.write(
-            paint("⏰ 该批审批已由服务端/其他客户端处理，正在重新同步…", "yellow")
+            paint(
+                f"{glyph('clock')} 该批审批已由服务端/其他客户端处理，正在重新同步…",
+                "warn",
+            )
         )
         outcome = wait_pending_or_done(base_url, conversation_id, screen)
         if outcome.get("pending"):

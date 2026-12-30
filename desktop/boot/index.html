@@ -15,16 +15,16 @@
       <div class="logo">知</div>
       <div>
         <h1>知问 ZhiWen</h1>
-        <p class="sub">个人知识库智能助手 · 桌面客户端</p>
+        <p class="sub">轻量智能体核心 · 按需扩展能力 · 桌面客户端</p>
       </div>
     </header>
 
     <section class="modes" role="radiogroup" aria-label="运行模式">
-      <button type="button" class="mode" data-mode="local" role="radio" aria-checked="true">
+      <button type="button" class="mode" data-mode="local" role="radio" aria-checked="true" tabindex="0">
         <strong>本地后端</strong>
-        <span>由桌面端启动本机 Python 后端（uvicorn :8000）</span>
+        <span>自动拉起核心后端；扩展服务由后端按启用状态按需启动</span>
       </button>
-      <button type="button" class="mode" data-mode="remote" role="radio" aria-checked="false">
+      <button type="button" class="mode" data-mode="remote" role="radio" aria-checked="false" tabindex="-1">
         <strong>远程服务器</strong>
         <span>连接已运行的知问服务（本机端口或远程地址）</span>
       </button>
@@ -44,7 +44,7 @@
           <em class="hint" id="pythonHint"></em>
         </label>
         <label class="field">
-          <span>项目根目录（打包版本机模式必填）</span>
+          <span>项目根目录（仓库回退模式必填）</span>
           <input
             id="projectRoot"
             type="text"
@@ -54,8 +54,8 @@
           <em class="hint" id="projectRootHint"></em>
         </label>
         <label class="field">
-          <span>访问令牌（后端启用 ZHIWEN_API_TOKEN 时填写）</span>
-          <input id="apiToken" type="password" placeholder="留空表示后端未启用鉴权" spellcheck="false" />
+          <span>访问令牌（远程服务器或显式 ZHIWEN_API_TOKEN 时填写）</span>
+          <input id="apiToken" type="password" placeholder="本地模式留空：每次启动自动生成随机令牌" spellcheck="false" />
           <em class="hint" id="tokenHint"></em>
         </label>
       </details>
@@ -95,6 +95,7 @@
     </section>
 
     <p class="settings-note" id="settingsNote" hidden>修改连接模式或桌面选项后，主界面会重新加载。</p>
+    <p class="settings-note" id="resumeNote" hidden>服务未启动或不可达，已自动恢复上次连接方式；失败时可在此重试或切换模式。</p>
 
     <footer class="actions">
       <button type="button" id="btnStart" class="primary">启动知问</button>

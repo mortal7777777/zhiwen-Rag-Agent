@@ -66,6 +66,29 @@ class Deps:
     # 计数器/锁不能放 state（要进检查点，锁不可序列化）。
     subagent_llm_calls: int = 0
     subagent_lock: threading.Lock = field(default_factory=threading.Lock)
+    # 检索预算（search_budget.py）：knowledge_base_search + web_search 的每 run
+    # 次数上限；主 tools 节点与并行子代理分支共享同一计数。快照写回
+    # state["search_calls_used"] / search_budget_extra，挂起恢复/续跑不丢。
+    # search_limit<=0 = 不限制；search_budget_extra 是 research 子任务追加额度。
+    search_calls: int = 0
+    search_limit: int = 0
+    search_budget_extra: int = 0
+    search_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def reserve_search(self) -> bool:
+        """预占一次检索名额（线程安全）；超限返回 False。"""
+        with self.search_lock:
+            if 0 < self.search_limit <= self.search_calls:
+                return False
+            self.search_calls += 1
+            return True
+
+    def refund_search(self) -> None:
+        """检索失败时退回预占名额（不会减成负数）。"""
+        with self.search_lock:
+            if self.search_calls > 0:
+                self.search_calls -= 1
+
     # 本段执行的起点与历史累计耗时（毫秒）。request-scoped、不进检查点：
     # 挂起时把本段耗时累计到 service 的内存注册表，恢复后从新段起点重新计时，
     # 避免把人工审批等待算进 latency_ms，也避免跨进程 perf_counter 基准失效。
@@ -75,6 +98,10 @@ class Deps:
     # [静态核心, 静态动态块, D 块, 问题, 工具轮]，模型调用时按
     # state["history_insert_at"] 插入这段历史。
     prefix_messages: list = field(default_factory=list)
+    # 续跑前缀诊断（P2-16）：{"source": "memory_cache" | "db_rebuild",
+    # "messages": n}；finalize 写进 run_usage.resume_prefix 便于排查
+    # "重启后重建前缀导致断缓存"。
+    prefix_diagnostics: dict = field(default_factory=dict)
 
 
 def runtime_of(deps: "Deps") -> SimpleNamespace:
@@ -107,7 +134,16 @@ class AgentState(TypedDict, total=False):
     sources: list[dict]
     tool_trace: list[dict]
     counter: list[int]
+    # 来源去重表（去重键 → 引用编号）；与 counter 一起**跨轮持续**（随检查点），
+    # 保证历史回答里的 [n] 与本轮新来源编号不冲突；工具原地更新，prepare 负责
+    # 首轮补默认并把同一个对象注入工具。
+    source_index_map: dict[str, int]
     tool_calls_used: int
+    # 本 run 已用检索次数（knowledge_base_search + web_search；search_budget.py）。
+    # 与 tool_calls_used 分开：那一个是所有工具的总闸，这个是检索类专用预算。
+    search_calls_used: int
+    # research 子代理按子任务追加的检索额度（随检查点保存，恢复后继续生效）。
+    search_budget_extra: int
     failure_count: int
     forced_final: bool
     last_call_warned: bool
@@ -116,9 +152,16 @@ class AgentState(TypedDict, total=False):
     early_created: bool
     task_mode: bool
     project_dir: str | None
+    # 权限模型 v2 策略快照（权限模式/执行环境/工作区信任/规则/MCP 信任；随检查点持久化）
+    permission_policy_snapshot: dict | None
+    # handoff 子会话继承父会话快照的标记（prepare 只沿用一次）
+    permission_policy_snapshot_inherited: bool
 
     plan_steps: list[str]
     plan_map: list[dict]
+    # 计划确认权限包（Phase 2）：{rules: [...], scope: "plan", workspace_key, expires_at}
+    # 作用域 = 本次计划执行段；只随 checkpoint 持久化，不进 prompt 静态前缀
+    plan_bundle: dict | None
     # 本轮限定的知识库检索范围（相对路径）；空 = 全库
     kb_scope_paths: list[str]
     kb_scope_label: str
@@ -152,11 +195,6 @@ class AgentState(TypedDict, total=False):
     history_insert_at: int
     # 历史窗口对应的 DB 行 id：时间线展示/回滚时据此重建历史前缀。
     history_row_ids: list[int]
-
-    # D 块版本账本（键 → 最后一次注入的内容哈希）：区分"A 就是最新版本"与
-    # "A 之上还注入过更新的 B"（A→B→A 状态回退时靠它决定重新注入）。
-    # 与消息同在一个检查点快照里，天然同生共死；丢失只会多注入一次，不会漏。
-    dblock_versions: dict[str, str]
 
 
 class EventBus:

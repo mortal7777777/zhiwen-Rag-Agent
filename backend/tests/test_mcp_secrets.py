@@ -148,3 +148,53 @@ def test_mcp_api_masks_get_and_preserves_secret_on_put(monkeypatch):
     client.put("/mcp", json={"servers": listed})
     persisted = json.loads(store["mcp_servers"])
     assert persisted[0]["headers"]["Authorization"] == "Bearer gho_new"
+
+
+def test_mcp_api_persists_and_clamps_max_output_chars(monkeypatch):
+    store = {"mcp_servers": "[]"}
+    monkeypatch.setattr(
+        "app.api.advanced.repo.get_meta", lambda db, key: store.get(key)
+    )
+
+    def _set_meta(db, key, value):
+        store[key] = value
+
+    monkeypatch.setattr("app.api.advanced.repo.set_meta", _set_meta)
+
+    app = FastAPI()
+    app.include_router(advanced_router)
+    app.dependency_overrides[get_db] = lambda: object()
+    app.dependency_overrides[get_agent_service] = lambda: _FakeAgent()
+    client = TestClient(app)
+
+    payload = {
+        "servers": [
+            {
+                "id": "a",
+                "name": "A",
+                "type": "http",
+                "url": "https://x.invalid/mcp",
+                "max_output_chars": 3200,
+            },
+            {
+                "id": "b",
+                "name": "B",
+                "type": "http",
+                "url": "https://y.invalid/mcp",
+                "max_output_chars": 999999,
+            },
+            {
+                "id": "c",
+                "name": "C",
+                "type": "http",
+                "url": "https://z.invalid/mcp",
+                "max_output_chars": "bad",
+            },
+        ]
+    }
+    saved = client.put("/mcp", json=payload)
+    assert saved.status_code == 200
+    persisted = {s["id"]: s for s in json.loads(store["mcp_servers"])}
+    assert persisted["a"]["max_output_chars"] == 3200
+    assert persisted["b"]["max_output_chars"] == 50000
+    assert persisted["c"]["max_output_chars"] == 0

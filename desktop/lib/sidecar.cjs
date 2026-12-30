@@ -40,37 +40,30 @@ class Sidecar {
     this.logFile = path.join(logsDir, 'backend.log')
     this.child = null
     this.exited = true
+    this.frozen = false
     this.onExit = null
   }
 
-  /**
-   * @param {object} opts
-   * @param {string} opts.pythonPath
-   * @param {Record<string,string>} [opts.envBase]   .env.local 解析结果（低优先级）
-   * @param {Record<string,string>} [opts.extraEnv]  额外注入（高优先级）
-   */
-  start({ pythonPath, envBase, extraEnv }) {
+  _spawn(command, args, { envBase, extraEnv, cwd, frozen = false }) {
     fs.mkdirSync(this.logsDir, { recursive: true })
     rotateLogs(this.logFile)
     const fd = fs.openSync(this.logFile, 'a')
+    const label = [command, ...args].join(' ')
     fs.writeSync(
       fd,
-      `\n[desktop] ${new Date().toISOString()} spawn: ${pythonPath} -m uvicorn app.main:app --host 127.0.0.1 --port ${BACKEND_PORT}\n`
+      `\n[desktop] ${new Date().toISOString()} spawn: ${label}${frozen ? ' (frozen core sidecar)' : ''}\n`
     )
-    // 合并语义同 run.py：.env.local 只补缺失键，不覆盖已有环境变量
+    // 合并语义同 run.py：.env.local 只补缺失键，不覆盖已有环境变量；extraEnv 优先级最高
     const childEnv = { ...(envBase || {}), ...process.env, ...(extraEnv || {}), PYTHONUNBUFFERED: '1' }
+    this.frozen = frozen
     this.exited = false
-    this.child = spawn(
-      pythonPath,
-      ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(BACKEND_PORT)],
-      {
-        cwd: this.backendDir,
-        windowsHide: true,
-        detached: false,
-        stdio: ['ignore', fd, fd],
-        env: childEnv,
-      }
-    )
+    this.child = spawn(command, args, {
+      cwd: cwd || this.backendDir || undefined,
+      windowsHide: true,
+      detached: false,
+      stdio: ['ignore', fd, fd],
+      env: childEnv,
+    })
     try {
       fs.closeSync(fd)
     } catch {
@@ -85,6 +78,33 @@ class Sidecar {
       if (this.onExit) this.onExit({ error: null, code, signal })
     })
     return this.child.pid
+  }
+
+  /**
+   * 启动仓库 + 本机 Python 后端（python -m uvicorn app.main:app）。
+   * @param {object} opts
+   * @param {string} opts.pythonPath
+   * @param {Record<string,string>} [opts.envBase]   .env.local 解析结果（低优先级）
+   * @param {Record<string,string>} [opts.extraEnv]  额外注入（高优先级）
+   */
+  start({ pythonPath, envBase, extraEnv }) {
+    return this._spawn(
+      pythonPath,
+      ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(BACKEND_PORT)],
+      { envBase, extraEnv, cwd: this.backendDir, frozen: false }
+    )
+  }
+
+  /**
+   * 启动内置冻结核心 sidecar（PyInstaller onedir 可执行文件；cwd 指向 userData）。
+   * @param {object} opts
+   * @param {string} opts.exePath
+   * @param {Record<string,string>} [opts.envBase]   仅 userData/.env.local（不读仓库）
+   * @param {Record<string,string>} [opts.extraEnv]  userData 目录等（最高优先级）
+   * @param {string} [opts.cwd]
+   */
+  startFrozen({ exePath, envBase, extraEnv, cwd }) {
+    return this._spawn(exePath, [], { envBase, extraEnv, cwd, frozen: true })
   }
 
   isRunning() {
@@ -122,7 +142,13 @@ class Sidecar {
     }
     if (/ModuleNotFoundError|No module named/i.test(tail)) {
       const m = tail.match(/No module named '?([\w.]+)'?/)
-      return { hint: `Python 环境缺少依赖${m ? '：' + m[1] : ''}（检查解释器与 requirements.txt）`, tail }
+      const missing = m ? '：' + m[1] : ''
+      return {
+        hint: this.frozen
+          ? `内置核心后端缺少依赖模块${missing}（打包不完整，请重新运行桌面端核心构建脚本）`
+          : `Python 环境缺少依赖${missing}（检查解释器与 requirements.txt）`,
+        tail,
+      }
     }
     return { hint: '', tail }
   }

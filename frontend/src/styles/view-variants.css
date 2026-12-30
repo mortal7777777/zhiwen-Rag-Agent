@@ -47,6 +47,51 @@
 }
 
 /* ---------------- 知识库 ---------------- */
+/* 卡片（默认）：宽内容区状态与上传并排，文档列表整宽；窄容器退回单列 */
+html .knowledge-page.view-cards {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1.75fr) minmax(300px, 1fr);
+  grid-template-areas:
+    "status upload"
+    "docs docs";
+  gap: 14px;
+  align-items: start;
+}
+
+/* 宽内容区状态与上传对齐底边；窄内容区保持自然高度（状态卡内容更长，强制等高会裁切） */
+@container page-content (min-width: 981px) {
+  html .knowledge-page.view-cards > .status-card,
+  html .knowledge-page.view-cards > .upload-card {
+    align-self: stretch;
+  }
+}
+
+html .knowledge-page.view-cards > .status-card {
+  grid-area: status;
+}
+
+html .knowledge-page.view-cards > .upload-card {
+  grid-area: upload;
+}
+
+html .knowledge-page.view-cards > .el-card:last-of-type {
+  grid-area: docs;
+}
+
+html .knowledge-page.view-cards > .el-card {
+  min-width: 0;
+}
+
+@container page-content (max-width: 980px) {
+  html .knowledge-page.view-cards {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "status"
+      "upload"
+      "docs";
+  }
+}
+
 /* 双栏：左列 = 上传 + 状态（上下叠放），右列 = 文档列表整列到底 */
 html .knowledge-page.view-split {
   display: grid !important;
@@ -132,7 +177,7 @@ html .knowledge-page.view-dense .health-row {
 
 html .knowledge-page.view-dense .el-tag {
   height: 20px;
-  font-size: 11px;
+  font-size: var(--font-2xs);
 }
 
 html .knowledge-page.view-dense .upload-card .el-upload-dragger {
@@ -155,7 +200,7 @@ html .runs-page.view-dense .stat-value {
 }
 
 html .runs-page.view-dense .stat-detail {
-  font-size: 11px;
+  font-size: var(--font-2xs);
 }
 
 html .runs-page.view-dense .charts-row {
@@ -173,7 +218,7 @@ html .runs-page.view-dense .stat-detail {
 }
 
 html .runs-page.view-dense .el-table .cell {
-  font-size: 12px;
+  font-size: var(--font-xs);
 }
 
 html .runs-page.view-dense .el-table th.el-table__cell,

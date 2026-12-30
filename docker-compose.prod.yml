@@ -1,0 +1,25 @@
+# 个人服务器 / 远程访问覆盖层。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# 做的事：
+#   1) 强制设置 ZHIWEN_API_TOKEN（未设置直接拒绝启动 compose）；
+#   2) 关闭 /docs、/redoc、/openapi.json；
+#   3) MySQL 不再用 root 跑应用（仅新数据卷生效；旧卷迁移见 docs/SERVER_OPS.md）；
+#   4) 结构化 JSON 日志，便于 journalctl / 日志采集。
+#
+# 公网 HTTPS 再叠加 docker-compose.tls.yml（Caddy 自动证书）。
+services:
+  mysql:
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 设置 MYSQL_ROOT_PASSWORD}
+      # 应用账号（仅首次初始化数据卷时创建；密码请用 URL 安全字符）
+      MYSQL_USER: ${MYSQL_USER:-zhiwen}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 设置 MYSQL_PASSWORD}
+
+  backend:
+    environment:
+      ZHIWEN_API_TOKEN: ${ZHIWEN_API_TOKEN:?请在 .env 设置 ZHIWEN_API_TOKEN（可用 openssl rand -hex 32 生成）}
+      EXPOSE_DOCS: "0"
+      LOG_JSON: ${LOG_JSON:-1}
+      MYSQL_URL: mysql+pymysql://${MYSQL_USER:-zhiwen}:${MYSQL_PASSWORD}@mysql:3306/rag_assistant?charset=utf8mb4

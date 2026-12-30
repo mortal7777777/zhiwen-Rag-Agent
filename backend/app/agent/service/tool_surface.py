@@ -26,6 +26,7 @@ class ToolSurfaceMixin:
         command_sandbox: str | None,
         kb_scope_paths: list[str] | None = None,
         counter: list[int] | None = None,
+        source_seen: dict[str, int] | None = None,
     ) -> list:
         """按开关组装本轮工具集。
 
@@ -39,6 +40,8 @@ class ToolSurfaceMixin:
             make_ask_user_question_tool,
             make_enter_plan_mode_tool,
             make_exit_plan_mode_tool,
+            make_handoff_tool,
+            web_search_options_from_settings,
         )
 
         skills_on = effective_or(settings, "skills_enabled", True)
@@ -51,6 +54,7 @@ class ToolSurfaceMixin:
             except Exception as exc:
                 logger.warning("技能偏好加载失败：%s", exc)
                 skill_enabled_ids = None
+        web_opts = web_search_options_from_settings(settings)
         tools = build_tools(
             self.rag,
             use_web_search,
@@ -65,9 +69,16 @@ class ToolSurfaceMixin:
             skill_enabled_ids=skill_enabled_ids,
             searxng_base_url=effective(settings, "searxng_base_url") or "",
             searxng_engines=effective(settings, "searxng_engines") or "",
+            exa_api_key=effective(settings, "exa_api_key") or "",
+            provider_chain=web_opts["provider_chain"],
+            web_language=web_opts["language"],
+            web_snippet_budget=web_opts["snippet_budget"],
+            web_max_per_domain=web_opts["max_per_domain"],
+            web_domain_rules=web_opts["domain_rules"],
             conv_id=conv_id,
             kb_scope_paths=kb_scope_paths,
             counter=counter,
+            source_seen=source_seen,
         )
         # 扩展工具：MCP + 受控执行（文件/命令，敏感操作走人工确认）
         tools.extend(self.mcp_tools(db))
@@ -114,6 +125,33 @@ class ToolSurfaceMixin:
             tools.append(make_ask_user_question_tool())
         except Exception as exc:
             logger.warning("提问工具加载失败：%s", exc)
+        # 认知库按需读取：必须**无条件**注册——tools 数组参与前缀缓存键，
+        # 按开关/条数增减会整链断缓存；认知库关闭时工具返回可读说明。
+        try:
+            from ..tools import make_memory_read_tool
+
+            tools.append(
+                make_memory_read_tool(
+                    settings, self.rag, project_dir=project_dir, conv_id=conv_id
+                )
+            )
+        except Exception as exc:
+            logger.warning("认知库读取工具加载失败：%s", exc)
+        # 学习提议（save_memory）：无条件注册、FLOW_TOOLS（只写 learning_records
+        # pending，无外部副作用、不挂起）；关闭时返回可读说明。
+        try:
+            from ..tools import make_save_memory_tool
+
+            tools.append(make_save_memory_tool(settings, conv_id))
+        except Exception as exc:
+            logger.warning("学习提议工具加载失败：%s", exc)
+        # 会话交接：只在有会话上下文时注册（子代理工具集不含它）。
+        # 会话内 conv_id 固定，工具数组稳定，不破坏前缀缓存。
+        if db is not None and conv_id is not None:
+            try:
+                tools.append(make_handoff_tool(self, conv_id))
+            except Exception as exc:
+                logger.warning("会话交接工具加载失败：%s", exc)
         # 基准实例：只暴露指定工具（避免 todo/文件/派发等工具干扰 τ²/CRAG 评测）。
         # 未设置环境变量时行为与原来完全一致。
         allow = os.environ.get("ZHIWEN_BENCH_TOOL_ALLOWLIST", "").strip()

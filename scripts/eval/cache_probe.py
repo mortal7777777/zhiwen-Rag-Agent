@@ -111,6 +111,62 @@ def _pooled(runs: list[dict]) -> tuple[float | None, int, int]:
     return (hit / (hit + miss) if (hit + miss) else None), hit, miss
 
 
+def _layer_diagnosis(runs: list[dict]) -> None:
+    """分层指纹诊断（P2-17）：连续 run 对比分层哈希，定位缓存失配层。
+
+    依赖 token_usage 的 core_hash / tools_ordered_hash / dblock_hashes 与
+    prepare 记下的 chain_divergence：系统核变化、工具面顺序变化、D 块尾部
+    变化都能单独识别；三者都没变却仍失配 → 工具轮重建/其他层（如 reasoning
+    或思考块丢失、工具行折叠），需看 chain_divergence 的分歧位置。
+    """
+    by_conv: dict[int, list[dict]] = {}
+    for r in runs:
+        if r.get("conv"):
+            by_conv.setdefault(r["conv"], []).append(r)
+    labels = ("core_prompt", "tools_surface", "dblock_tail", "tool_round_or_other")
+    counts = {k: 0 for k in labels}
+    samples: dict[str, list[str]] = {k: [] for k in labels}
+    for conv, rs in by_conv.items():
+        rs = sorted(rs, key=lambda x: x["id"])
+        for i in range(1, len(rs)):
+            prev, cur = rs[i - 1]["usage"], rs[i]["usage"]
+            if not isinstance(prev, dict) or not isinstance(cur, dict):
+                continue
+            p_core, c_core = prev.get("core_hash"), cur.get("core_hash")
+            p_tools = prev.get("tools_ordered_hash") or prev.get("tools_hash")
+            c_tools = cur.get("tools_ordered_hash") or cur.get("tools_hash")
+            p_db = prev.get("dblock_hashes") if isinstance(prev.get("dblock_hashes"), dict) else {}
+            c_db = cur.get("dblock_hashes") if isinstance(cur.get("dblock_hashes"), dict) else {}
+            changed_db = sorted(
+                k for k in set(p_db) | set(c_db) if p_db.get(k) != c_db.get(k)
+            )
+            if p_core and c_core and p_core != c_core:
+                label = "core_prompt"
+            elif p_tools and c_tools and p_tools != c_tools:
+                label = "tools_surface"
+            elif changed_db:
+                label = "dblock_tail"
+            else:
+                label = "tool_round_or_other"
+            counts[label] += 1
+            if len(samples[label]) < 3:
+                extra = ""
+                if label == "dblock_tail":
+                    extra = f" [{','.join(changed_db[:4])}]"
+                elif label == "tool_round_or_other" and cur.get("chain_divergence") is not None:
+                    extra = f" [divergence@{cur.get('chain_divergence')}]"
+                samples[label].append(f"conv {conv} run {rs[i - 1]['id']}->{rs[i]['id']}{extra}")
+    total = sum(counts.values())
+    print("\n== 分层缓存失配诊断（连续 run 对比）==")
+    if total == 0:
+        print("  （无相邻 run 样本或旧 run 缺分层指纹）")
+        return
+    for k in labels:
+        print(f"  {k:<20}: {counts[k]:>4} ({counts[k] / total * 100:5.1f}%)")
+        for s in samples[k]:
+            print(f"      - {s}")
+
+
 # ---------------- stats：历史 run 级 ----------------
 
 def stats(days: int, limit: int) -> None:
@@ -179,6 +235,8 @@ def stats(days: int, limit: int) -> None:
         print(f"  c2+（轮内后续）  : {_agg(c2p)}")
         for k, v in buckets.items():
             print(f"  前序调用耗时 {k:>6}: {_agg(v)}")
+
+    _layer_diagnosis(valid)
 
 
 # ---------------- coding：多轮 e2e ----------------

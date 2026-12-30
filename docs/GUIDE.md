@@ -181,6 +181,16 @@
 - API Key 脱敏展示，`****last4` 回传表示"保持不变"；旧 `deepseek_*` / `sensenova_*` 键值自动同步；
 - 切换供应商无需重启，立即生效（模型懒加载缓存刷新）。
 
+
+### 可选扩展：轻量核心 + 知识库 / OCR 按需启用
+
+- **核心（常开，安装即用）**：对话、LangGraph 工具调用、受控文件与命令执行、计划模式、提示词版本、长期记忆、联网搜索；只需要 MySQL。
+- **知识库扩展**：文档入库、混合检索、来源引用与文档查看器，依赖 OpenSearch + 嵌入/重排模型。关闭时 `/api/documents` 等知识库接口返回 `409`，Agent 不注册 `knowledge_base_search` / `kb_catalog` 工具，欢迎页与导航隐藏知识库入口。
+- **OCR 扩展**：扫描 PDF / 图片型课件走 PP-StructureV3 Worker；关闭时解析自动回退到 PyMuPDF 文本层，不拉起、不探活 Worker。
+- **开关与状态**：`GET /api/capabilities?probe=1` 返回核心与各扩展的 `installed / enabled / status / requires / checks`；`PUT /api/capabilities/{id}` 切换并持久化到 `runtime_overrides`（`knowledge_base_enabled` / `ocr_enabled`）。设置页「扩展」面板可视化开关并展示依赖探活。
+- **桌面端启动策略**：首次使用或服务不可达时显示与主应用同主题的启动器，自动拉起 MySQL、按启用扩展拉起 OpenSearch / OCR Worker；上次连接健康时直接静默进入主窗口。在主界面开启扩展时，桌面端会按需补齐本地依赖。
+- **部署默认值**：源码/桌面端默认关闭两个扩展；`docker compose` 默认 `KNOWLEDGE_BASE_ENABLED=1`，叠加 `docker-compose.ocr.yml --profile ocr` 时开启 `OCR_ENABLED=1`。
+
 ### RAG 检索质量
 
 - Parent-Child 切分：child（约 320 字，重叠 64）精确检索，parent（段落分组约 600 字）完整上下文；
@@ -191,7 +201,7 @@
 - 增量索引（按文件粒度）：文件没变直接复用，新增/修改只嵌入该文件，删除秒级移除其向量块（零嵌入）；
   全量重建仅首次运行/换嵌入模型/手动触发（蓝绿：新物理索引 + 别名原子切换，见
   [INDEX_REDESIGN_PLAN.md](INDEX_REDESIGN_PLAN.md)）；
-- 布局感知 PDF 解析（PyMuPDF4LLM），可选扫描页视觉 OCR（需 SenseNova key）；
+- 布局感知 PDF 解析（PyMuPDF4LLM），可选扫描页视觉 OCR；无 Paddle 时可整本走 VLM 兜底；
 - **CUDA 容错**：embedding / reranker 遇到 CUDA 异步错误（unknown error /
   illegal memory access / OOM）时自动降级到 CPU 完成本次检索，
   并在 5 分钟冷却后自动探测 GPU 是否恢复；显卡瞬时故障不会让知识库查询持续失败；
@@ -410,17 +420,22 @@ npm run dev
 
 > Windows 一键启动：双击根目录 `start_all.bat`——自动检查/启动 MySQL、OpenSearch、
 > 后端、前端（含 Python / Node / 依赖的存在性预检，缺什么会先明确提示），
-> 就绪后打开浏览器；已在运行的组件自动跳过。
+> 就绪后打开浏览器；已在运行的组件自动跳过。SearXNG 默认不拉起（可选组件）：
+> 需要自托管联网搜索时用 `start_all.bat -WithSearch`（会尝试启动 Docker Desktop
+> 并启动/按固定模板创建本地容器），或到设置页「联网搜索」点「启动容器」。
 >
 > **关闭启动窗口不会停止后端与 OpenSearch**（它们以隐藏进程常驻，前端在独立窗口）。
 > 停止全部服务用 `start_all.bat -Stop` 或 `stop_all.bat`；脚本会按端口杀进程树，
-> 并清理上次后端强杀后残留的 MCP 子进程（`-KeepMCP` 可跳过）。
+> 并清理上次后端强杀后残留的 MCP 子进程（只清无主进程；`stop_all.bat -KeepMCP` 可跳过整套清理）。
 
 ## Docker 一键启动（推荐）
 
-> 不需要本机装 Python / Node / OpenSearch / MySQL：五个服务（opensearch / mysql /
-> backend / frontend+nginx / searxng）由 docker compose 拉起。
+> 不需要本机装 Python / Node / OpenSearch / MySQL：四个核心服务（opensearch / mysql /
+> backend / frontend+nginx）由 docker compose 拉起；SearXNG 是可选 profile（`--profile search`）。
 > 所有密钥经 `.env` 注入，代码内无任何硬编码；`data/`、`opensearch_meta/`、MySQL 均用独立数据卷。
+>
+> 个人服务器/远程访问：叠加 `docker-compose.prod.yml`（强制 Token、关闭 /docs、MySQL 非 root）；
+> 公网 HTTPS 再叠加 `docker-compose.tls.yml`。完整步骤见 [SERVER_OPS.md](SERVER_OPS.md)。
 
 ### lite 模式（默认，镜像最小）
 
@@ -436,25 +451,50 @@ docker compose up -d --build          # 首次构建约 5~10 分钟
 - OpenSearch / MySQL 仅容器内网访问（不暴露宿主端口）：调试用
   `docker exec -it rag_knowledge_base-mysql-1 mysql -uroot -p***` 或
   `docker exec rag_knowledge_base-opensearch-1 curl -s localhost:9200`
+- 个人服务器/远程访问：叠加 `docker-compose.prod.yml`；公网 HTTPS 再叠加
+  `docker-compose.tls.yml`。Token、Tailscale、备份/恢复与升级见 [SERVER_OPS.md](SERVER_OPS.md)。
+- 需要自托管 SearXNG：`docker compose --profile search up -d`
+  （默认走 DuckDuckGo，不需要它；实例同时发布到宿主 `http://localhost:8888`，
+  本机开发/设置页「启动容器」可直接复用）。
+- 需要 PP-StructureV3 OCR（扫描书/课件）：
+  `docker compose -f docker-compose.yml -f docker-compose.ocr.yml --profile ocr up -d --build`。
+  首次 OCR 下载 2–4GB 模型到 `paddlex-models` 卷；CPU 单页约 5–13s；详见 [SERVER_OPS.md](SERVER_OPS.md#35-ocr-sidecar可选)。
 
-### full 模式（本地 BGE 模型 + GPU）
+### full 模式（本地 BGE 模型 + GPU / CPU）
 
-需要仓库上一级的 `local_models/` 目录（`bge-base-zh-v1.5` + `models--BAAI--bge-reranker-v2-m3`），嵌入与重排全部本地执行：
+首次使用先准备模型（脚本只用标准库；国内建议用镜像源）：
+
+```bash
+python scripts/download_models.py                       # auto：HF 不通回退 ModelScope
+HF_ENDPOINT=https://hf-mirror.com python scripts/download_models.py
+python scripts/download_models.py --source modelscope
+python scripts/download_models.py --check               # 只校验现有文件（大小 + 哈希）
+```
+
+产物在仓库上一级 `local_models/`：`bge-base-zh-v1.5/`（平铺目录，`EMBEDDING_MODEL_DIR`）与
+`models--BAAI--bge-reranker-v2-m3/`（HF 缓存布局，`RERANKER_CACHE_DIR`）。
+
+GPU（默认）：
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
 ```
 
-GPU 直通需 NVIDIA 显卡与驱动（依赖 Docker Desktop 的 WSL2）；**无 N 卡的机器要先删掉
-`docker-compose.full.yml` 里 `deploy.resources` 整段**（GPU 预留满足不了时容器直接起不来），
-删除后走 CPU 推理，慢但可用。
-lite/full 切换后若提示索引维度冲突（768 vs 1024），`docker compose down -v` 清卷重来。
+CPU（无 N 卡）：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.full.yml -f docker-compose.cpu.yml up -d --build
+```
+
+`docker-compose.cpu.yml` 用 Compose `!reset` 移除 GPU 预留并关闭 fp16，**不再需要手动删除
+`deploy.resources`**。lite/full 切换后若提示索引维度冲突（768 vs 1024），`docker compose down -v` 清卷重来。
 
 > **镜像分层**：base / lite / full（torch 层）三阶段构建，lite↔full 切换不触发重装，
 > 且 lite 构建完全不依赖 `torch_wheels/`。torch 优先使用 `torch_wheels/` 的离线 wheel
 > （网络不佳时先运行 `bash scripts/download_torch_wheels.sh` 预下载；目录为空自动回退在线
-> 安装），wheel 约 867MB、未入库（目录由 `.gitkeep` 占位）；pip 装有 BuildKit 缓存挂载，
-> 依赖层重建不再全量重下。
+> 安装），wheel 约 766MB（torch 2.6.0+cu124，未入库，目录由 `.gitkeep` 占位）；torch 必须
+> ≥2.6（transformers 对 `torch.load` 的 CVE-2025-32434 限制），完整依赖（nvidia-* 约 2.5GB）
+> 仍走 `PIP_INDEX_URL`；pip 装有 BuildKit 缓存挂载，依赖层重建不再全量重下。
 > **镜像标签提示**：lite 与 full 共用同一镜像标签——裸 `docker compose up -d --build`
 > 只构建 lite target 并把标签指向它；切回 full 请用上面的完整命令（分层有缓存，切换很快）。
 
@@ -462,8 +502,11 @@ lite/full 切换后若提示索引维度冲突（768 vs 1024），`docker compos
 
 ```bash
 docker compose down       # 保留数据卷
-docker compose down -v    # 连同数据卷删除（会话、索引全部清空）
+docker compose down -v    # 连同数据卷删除（会话、索引、原始文档全部清空）
 ```
+
+> 执行 `down -v` 前先备份：`python scripts/backup.py`（MySQL + /data + /meta + /data_versions）。
+> 恢复步骤见 [SERVER_OPS.md](SERVER_OPS.md#5-恢复)。
 
 > 备注：Linux 宿主机需先 `sudo sysctl -w vm.max_map_count=262144`（Windows/Mac 的 Docker Desktop 无需处理）；
 > nginx 已配置 SSE 关缓冲，打字机流式正常。
@@ -567,10 +610,12 @@ CI（`.github/workflows/ci.yml`）：push / PR 自动跑全量 pytest（3.11 + 3
 | `SENSENOVA_MODEL` | `sensenova-6.8-flash-lite` | 视觉模型名 |
 | `VISION_AUTO_DESCRIBE` / `VISION_MAX_IMAGES` | `1` / `6` | 自动识图开关 / 单次最多图片数 |
 | `MYSQL_URL` | `mysql+pymysql://root:@127.0.0.1:3306/rag_assistant?charset=utf8mb4` | MySQL 连接串 |
+| `KNOWLEDGE_BASE_ENABLED` | 源码/桌面 `0`（compose 默认 `1`） | 知识库扩展：OpenSearch + 嵌入/重排；关闭时按核心轻量模式启动 |
+| `OCR_ENABLED` | `0`（OCR compose 叠加层为 `1`） | OCR 扩展：PP-StructureV3 Worker；关闭时扫描件只解析原生文本层 |
 | `WEB_SEARCH_PROVIDER` | `duckduckgo` | `duckduckgo` / `tavily` / `searxng` / `off` |
 | `TAVILY_API_KEY` | 空 | 使用 Tavily 时填写 |
 | `WEB_SEARCH_MAX_RESULTS` | `6` | 单次联网搜索结果条数 |
-| `SEARXNG_BASE_URL` / `SEARXNG_ENGINES` | `http://localhost:8888` / 空 | 自托管 SearXNG 地址 / 指定引擎（如 bing,baidu,sogou） |
+| `SEARXNG_BASE_URL` / `SEARXNG_ENGINES` | `http://127.0.0.1:8888` / `google cse,bing;baidu,sogou` | 自托管 SearXNG 地址（用 IP，localhost 走 IPv6 会等 20s+）/ 引擎分组（逗号=同组并发，分号=按质量降级） |
 | `AGENT_MAX_ITERATIONS` | `20` | 工具调用循环上限（参考 Claude Code 单轮约 10 次） |
 | `AGENT_TASK_MAX_ITERATIONS` | `50` | 项目级任务（task_mode）的工具调用上限 |
 | `AGENT_TASK_MAX_FAILURES` | `6` | 项目级任务的连续失败上限 |
@@ -586,7 +631,7 @@ CI（`.github/workflows/ci.yml`）：push / PR 自动跑全量 pytest（3.11 + 3
 | `PERMISSION_TIMEOUT` | `0` | 等待人工确认超时（秒），0=无限等待；>0 由 watchdog 到点全拒续跑 |
 | `AGENT_MAX_FAILURES` | `3` | 工具失败重试上限（失败不占迭代预算） |
 | `AGENT_RECURSION_LIMIT` | `110` | LangGraph 图执行最大步数（超限友好收尾） |
-| `CHAT_TEMPERATURE` | `0.5` | 回答温度 |
+| `CHAT_TEMPERATURE` | `0.6` | 回答温度 |
 | `AGENT_TITLE_MODEL` | `deepseek-v4-flash` | 标题生成模型 |
 | `HISTORY_MAX_MESSAGES` | `400` | 历史窗口行数上限（超 1.5× 才压缩到该条数，粘滞窗口） |
 | `HISTORY_MAX_TOKENS` | `400000` | 历史 token 预算兜底（未绑定模板/未知模板类别） |
@@ -604,7 +649,8 @@ CI（`.github/workflows/ci.yml`）：push / PR 自动跑全量 pytest（3.11 + 3
 | `CHILD_CHUNK_SIZE` / `CHILD_OVERLAP` | `320` / `64` | Child 切分参数 |
 | `MAX_PARENTS` | `10` | 返回给模型的 Parent 数量 |
 | `RECALL_K` / `CANDIDATE_POOL` / `RERANK_TOP_K` | `60` / `32` / `6` | 召回/融合/精排参数 |
-| `PDF_LAYOUT_ENABLED` / `PDF_VISION_OCR_ENABLED` | `1` / `0` | 布局 PDF 解析 / 扫描件视觉 OCR |
+| `PDF_LAYOUT_ENABLED` / `PDF_VISION_OCR_ENABLED` | `1` / `0` | 布局 PDF 解析 / 扫描件视觉 OCR 总开关 |
+| `PDF_VISION_OCR_FULL` / `PDF_VISION_OCR_MAX_PAGES` | `0` / `20` | 无 Paddle 时整本扫描件 VLM OCR / auto 模式单文件页数上限（0=不限；`vlm` 模式按整本处理） |
 | `EMBEDDING_FP16` / `EMBED_BATCH_SIZE` | `1` / `128` | 嵌入精度 / 批大小 |
 | `MAX_CONCURRENCY` | `4` | GPU（检索/重排）并发上限 |
 | `LLM_MAX_CONCURRENCY` | `8` | LLM API 调用并发上限 |
@@ -649,6 +695,13 @@ CI（`.github/workflows/ci.yml`）：push / PR 自动跑全量 pytest（3.11 + 3
 | POST | `/api/documents/upload` | 上传文档（multipart） |
 | DELETE | `/api/documents/{path}` | 删除文档并移除其向量块（per-doc，无需重建） |
 | POST/GET | `/api/index/rebuild` / `/api/index/status` | 重建索引 / 索引状态 |
+| GET | `/api/index/jobs` | 索引任务历史（最近 50 条：重建 / 增量 / 单文件重解析） |
+| POST | `/api/index/jobs/{id}/cancel` | 请求取消运行中的索引任务（协作式：下一个解析/嵌入检查点退出） |
+| GET | `/api/doctor` | 运行自检（依赖 / 索引 / OCR / 模型 / 供应商 / 磁盘 / 认证 / 成本） |
+| GET / POST | `/api/storage` / `/api/storage/cleanup` | 存储占用 / 按保留策略清理（`{"dry_run":true}` 只预览） |
+| GET | `/api/cost/summary` | 当月成本护栏状态（预算 / 已用估算 / 比例 / 动作） |
+| GET | `/api/conversations/export` · `/api/conversations/{id}/export` | 导出全部会话 JSON / 单会话 md·json（附件下载） |
+| GET | `/api/settings/export?include_keys=0` | 导出设置覆盖项（默认脱敏；include_keys=1 含明文） |
 | GET/PUT | `/api/settings` | 读取（脱敏）/ 保存运行时配置（供应商、温度、联网、技能开关） |
 | GET/PUT | `/api/hooks` | 生命周期 hooks 配置（PreToolUse / PostToolUse 用户脚本回调） |
 | GET | `/api/conversations/{id}/timeline[/{checkpoint_id}]` | 原生 checkpointer 快照时间线 / 快照详情 |

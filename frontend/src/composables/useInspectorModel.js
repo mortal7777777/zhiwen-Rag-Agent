@@ -268,6 +268,257 @@ export function deriveChanges(messages = []) {
  * 行级 diff（复用 promptDiff 的 LCS，但先裁掉公共前后缀并限制输入规模，
  * 避免整文件替换时 O(n²) 卡死）。返回 { lines, truncated, skippedPrefix, skippedSuffix }。
  */
+/**
+ * 上下文组成分类元信息（顺序 = 堆叠条从左到右顺序）。
+ * 与后端 context_stats.context_breakdown 的键一一对应。
+ */
+export const CONTEXT_CATEGORY_META = [
+  { key: 'system_prompt', label: '系统提示词', hint: '模板 + 全局约束 + 工具规则' },
+  { key: 'tools', label: '工具定义', hint: '工具 schema（核心 + MCP）' },
+  { key: 'skills_catalog', label: '技能目录', hint: '已启用技能索引与使用说明' },
+  { key: 'kb_inventory', label: '知识库清单', hint: '已索引文档清单与检索引导' },
+  {
+    key: 'context_injections',
+    label: '上下文注入',
+    hint: 'D 块与轮内提示（项目记忆/待办/摘要/记忆/附件等）',
+  },
+  { key: 'history', label: '历史消息', hint: '发送窗口内的用户/助手/工具消息' },
+  { key: 'question', label: '当前问题', hint: '本轮用户提问' },
+]
+
+export const INJECTION_KIND_LABELS = {
+  project_memory: '项目记忆',
+  todos: '任务清单',
+  trajectory: '任务过程摘要',
+  summary: '滚动摘要',
+  memory_profile: '长期记忆画像',
+  memory_index: '长期记忆索引',
+  memory_hits: '相关记忆召回',
+  mcp_hint: 'MCP 使用提示',
+  handoff: '会话交接状态',
+  vision: '图片识别结果',
+  attachments: '本轮附件',
+  runtime_time: '当前时间',
+  kb_scope: '知识库检索范围',
+  quote: '划选原文',
+  turn_notices: '轮内提示',
+}
+
+export const HISTORY_ROLE_LABELS = {
+  user: '用户消息',
+  assistant: '助手回复',
+  tool: '工具输出',
+  other: '其他',
+}
+
+function compactCount(n) {
+  const value = Number(n) || 0
+  if (value >= 1000000) return `${(value / 1000000).toFixed(1)}M`
+  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`
+  return String(value)
+}
+
+/**
+ * 把 context_stats.context_breakdown 归一成面板直接可渲染的视图模型。
+ * 兼容旧后端：缺少 skills_catalog/kb_inventory/kinds/by_role 时回退为 0/空。
+ */
+export function buildContextBreakdownView(stats) {
+  const b = stats?.context_breakdown || null
+  const safeNum = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+  const categories = []
+  let sum = 0
+  if (b) {
+    for (const meta of CONTEXT_CATEGORY_META) {
+      const raw = b[meta.key] || {}
+      const tokens = safeNum(raw.tokens)
+      sum += tokens
+      const item = { ...meta, tokens, chars: safeNum(raw.chars), sub: '' }
+      if (meta.key === 'tools') {
+        const parts = []
+        if (raw.count) parts.push(`${raw.count} 个工具`)
+        if (raw.core_chars) parts.push(`核心 ${compactCount(raw.core_chars)} 字符`)
+        if (raw.mcp_chars) parts.push(`MCP ${compactCount(raw.mcp_chars)} 字符`)
+        else if (raw.mcp_count) parts.push(`MCP ${raw.mcp_count} 个`)
+        item.sub = parts.join(' · ')
+      } else if (meta.key === 'skills_catalog') {
+        const parts = []
+        if (raw.visible) parts.push(`${raw.visible} 个技能`)
+        if (raw.names_only) parts.push('仅名称模式')
+        item.sub = parts.join(' · ')
+      } else if (meta.key === 'kb_inventory') {
+        const totalDocs = safeNum(raw.documents_total)
+        if (totalDocs) {
+          const shown = safeNum(raw.documents_shown)
+          item.sub =
+            shown && shown < totalDocs
+              ? `${shown} / ${totalDocs} 篇文档`
+              : `${totalDocs} 篇文档`
+        }
+      } else if (meta.key === 'context_injections') {
+        const kinds = []
+        for (const [kind, bucket] of Object.entries(raw.kinds || {})) {
+          const t = safeNum(bucket?.tokens)
+          const msgs = safeNum(bucket?.messages)
+          if (t <= 0 && msgs <= 0) continue
+          kinds.push({
+            key: kind,
+            label: INJECTION_KIND_LABELS[kind] || kind,
+            tokens: t,
+            messages: msgs,
+          })
+        }
+        kinds.sort((a, c) => c.tokens - a.tokens)
+        item.kinds = kinds
+        item.messages = safeNum(raw.messages)
+        item.sub = item.messages ? `${item.messages} 条注入` : ''
+      } else if (meta.key === 'history') {
+        const roles = []
+        const rawRoles = raw.by_role || {}
+        for (const role of ['user', 'assistant', 'tool', 'other']) {
+          const bucket = rawRoles[role]
+          if (!bucket) continue
+          const msgs = safeNum(bucket.messages)
+          const t = safeNum(bucket.tokens)
+          if (!msgs && !t) continue
+          roles.push({
+            key: role,
+            label: HISTORY_ROLE_LABELS[role] || role,
+            messages: msgs,
+            tokens: t,
+          })
+        }
+        item.roles = roles
+        item.messages = safeNum(raw.messages)
+        item.sub = item.messages ? `${item.messages} 条消息` : ''
+      }
+      categories.push(item)
+    }
+  }
+  const declaredTotal = safeNum(b?.total)
+  return {
+    categories,
+    total: declaredTotal || sum,
+    hasData: categories.some((c) => c.tokens > 0),
+  }
+}
+
+function applyEditText(content, oldText, newText, replaceAll = false) {
+  const source = String(content ?? '')
+  const from = String(oldText ?? '')
+  const to = String(newText ?? '')
+  if (!from) return source
+  if (!source.includes(from)) return null
+  if (replaceAll) return source.split(from).join(to)
+  return source.replace(from, () => to)
+}
+
+/**
+ * 每个改动的「撤销」目标（按时间顺序的 deriveChanges 输入）：
+ * - edit：reverse-edit（读当前文件后把 newText 反向替换回 oldText）；
+ * - write / delete：只有该文件更早的改动留下了完整内容（之前有过 write）时，
+ *   才能确定「改动前内容」→ content（写回旧内容）或 delete（旧状态是文件不存在）；
+ * - 首次 write（文件最初状态未知）/ 首次 delete → 返回 null，并在 reason 说明。
+ * 返回与 changes 等长的数组：[{ undoable, mode, oldText?, newText?, replaceAll?, content?, reason }]
+ */
+export function deriveChangeUndoTargets(changes = []) {
+  const state = new Map() // path → { known: boolean, content: string|null }
+  const out = []
+  for (const change of changes || []) {
+    const path = String(change.path || '')
+    const before = state.get(path)
+    if (change.action === 'edit') {
+      out.push({
+        undoable: true,
+        mode: 'reverse-edit',
+        oldText: String(change.oldText ?? ''),
+        newText: String(change.newText ?? ''),
+        replaceAll: !!change.replaceAll,
+        reason: '',
+      })
+      if (before?.known) {
+        const next = applyEditText(
+          before.content ?? '',
+          change.oldText,
+          change.newText,
+          change.replaceAll,
+        )
+        state.set(path, { known: next != null, content: next })
+      }
+      continue
+    }
+    if (change.action === 'write') {
+      if (before?.known) {
+        out.push({
+          undoable: true,
+          mode: before.content == null ? 'delete' : 'content',
+          content: before.content ?? '',
+          reason: '',
+        })
+      } else {
+        out.push({
+          undoable: false,
+          mode: 'none',
+          reason: '未记录写入前内容（该文件首次写入或历史已被截断），无法自动撤销',
+        })
+      }
+      state.set(path, { known: true, content: String(change.content ?? '') })
+      continue
+    }
+    if (change.action === 'delete') {
+      if (before?.known && before.content != null) {
+        out.push({
+          undoable: true,
+          mode: 'content',
+          content: before.content,
+          reason: '',
+        })
+      } else {
+        out.push({
+          undoable: false,
+          mode: 'none',
+          reason: '未记录删除前内容，无法自动恢复',
+        })
+      }
+      state.set(path, { known: true, content: null })
+      continue
+    }
+    out.push({ undoable: false, mode: 'none', reason: '不支持的改动类型' })
+  }
+  return out
+}
+
+/**
+ * 把撤销目标应用到「当前文件内容」：
+ * - content / delete 直接成立；
+ * - reverse-edit 要求当前内容仍含 newText（否则文件已被改动，拒绝误写）。
+ * 返回 { ok, content?, delete?, error? }。
+ */
+export function applyUndoTarget(currentContent, target) {
+  if (!target || !target.undoable) {
+    return { ok: false, error: target?.reason || '没有可用的改动前内容' }
+  }
+  if (target.mode === 'content') {
+    return { ok: true, content: String(target.content ?? '') }
+  }
+  if (target.mode === 'delete') {
+    return { ok: true, delete: true }
+  }
+  if (target.mode === 'reverse-edit') {
+    const current = String(currentContent ?? '')
+    const from = String(target.newText ?? '')
+    const to = String(target.oldText ?? '')
+    if (!from) return { ok: false, error: '该编辑记录缺少新内容，无法反向撤销' }
+    if (!current.includes(from)) {
+      return { ok: false, error: '文件当前内容已变化（找不到要撤销的片段），已停止写入' }
+    }
+    const content = target.replaceAll
+      ? current.split(from).join(to)
+      : current.replace(from, () => to)
+    return { ok: true, content }
+  }
+  return { ok: false, error: '不支持的撤销方式' }
+}
+
 export function buildChangeDiff(
   oldText,
   newText,
@@ -311,4 +562,28 @@ export function buildChangeDiff(
     truncated = true
   }
   return { lines, truncated, skippedPrefix: start, skippedSuffix }
+}
+
+/** 给 diff 行补齐旧/新文件行号（跳过公共前后缀后从 startLine 起算）。 */
+export function numberDiffLines(lines = [], startLine = 1) {
+  let oldNo = Math.max(1, Number(startLine) || 1)
+  let newNo = oldNo
+  return (lines || []).map((line) => {
+    const type = line?.type || 'same'
+    let oldLine = ''
+    let newLine = ''
+    if (type === 'same') {
+      oldLine = oldNo
+      newLine = newNo
+      oldNo += 1
+      newNo += 1
+    } else if (type === 'del') {
+      oldLine = oldNo
+      oldNo += 1
+    } else {
+      newLine = newNo
+      newNo += 1
+    }
+    return { ...line, oldLine, newLine }
+  })
 }

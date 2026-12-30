@@ -1,16 +1,106 @@
 :root {
-  color-scheme: dark;
-  --bg: #0e1014;
-  --card: #151922;
-  --card-2: #1b2130;
-  --line: #2a3140;
-  --text: #e8ecf3;
-  --muted: #98a2b3;
-  --accent: #409eff;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --bad: #f85149;
-  --radius: 12px;
+  color-scheme: light;
+  /* 与 frontend/src/styles/theme.css 同源；主进程会把主界面实际 token 注入为内联变量 */
+  --bg-app: #f3f4f8;
+  --bg-sidebar: #ffffff;
+  --bg-panel: #fbfcfe;
+  --bg-chat: #ffffff;
+  --bg-card: #f7f8fc;
+  --bg-card-2: #fafbfe;
+  --border: #e8ebf1;
+  --border-strong: #dde1ea;
+  --text-1: #23262d;
+  --text-2: #4c515b;
+  --text-3: #646b78;
+  --primary: #1677ff;
+  --primary-text: #0958d9;
+  --primary-grad: linear-gradient(135deg, #0f62d9 0%, #5b4fd6 100%);
+  --primary-solid: #0f62d9;
+  --primary-soft: rgba(22, 119, 255, 0.08);
+  --text-on-brand: #ffffff;
+  --success: #2eb872;
+  --success-text: #0f7a4a;
+  --warning: #e8912d;
+  --warning-text: #8a5210;
+  --warning-bg: #fff7e8;
+  --warning-border: #f0d9b8;
+  --danger: #f56c6c;
+  --danger-text: #c22d10;
+  --danger-bg: #fef0f0;
+  --danger-border: #fde2e2;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --font-ui: "Microsoft YaHei UI", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-display: var(--font-ui);
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --shadow-soft: 0 1px 2px rgba(31, 35, 41, 0.04), 0 2px 8px rgba(31, 35, 41, 0.05);
+  --shadow-pop: 0 2px 10px rgba(31, 35, 41, 0.06), 0 8px 24px rgba(22, 119, 255, 0.14);
+  --shadow-modal: 0 12px 32px rgba(31, 35, 41, 0.16), 0 2px 8px rgba(31, 35, 41, 0.08);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent);
+
+  /* 兼容旧规则名的语义别名，全部指向主应用 token */
+  --bg: var(--bg-app);
+  --card: var(--bg-panel);
+  --card-2: var(--bg-card);
+  --line: var(--border);
+  --text: var(--text-1);
+  --muted: var(--text-3);
+  --accent: var(--primary);
+  --accent-contrast: var(--text-on-brand);
+  --accent-soft: var(--primary-soft);
+  --ok: var(--success);
+  --warn: var(--warning);
+  --bad: var(--danger);
+  --ok-border: color-mix(in srgb, var(--success) 35%, var(--border));
+  --warn-border: var(--warning-border);
+  --bad-border: var(--danger-border);
+  --input-bg: var(--bg-chat);
+  --code-bg: var(--bg-card);
+  --code-text: var(--text-2);
+  --badge-bg: var(--bg-panel);
+  --card-glow: transparent;
+  --body-glow: transparent;
+  --shadow: var(--shadow-modal);
+  --error-border: var(--danger-border);
+  --error-bg: var(--danger-bg);
+  --radius: var(--radius-md);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg-app: #0e1014;
+    --bg-sidebar: #14161b;
+    --bg-panel: #171a20;
+    --bg-chat: #1a1d24;
+    --bg-card: #20242d;
+    --bg-card-2: #1d2129;
+    --border: #262b34;
+    --border-strong: #313845;
+    --text-1: #e6e8ec;
+    --text-2: #c4c9d2;
+    --text-3: #8d93a0;
+    --primary: #4a94ff;
+    --primary-text: #4a94ff;
+    --primary-grad: linear-gradient(135deg, #1f6fe0 0%, #5b4fd6 100%);
+    --primary-solid: #1f6fe0;
+    --primary-soft: rgba(74, 148, 255, 0.14);
+    --text-on-brand: #ffffff;
+    --success: #4bd08a;
+    --success-text: #4bd08a;
+    --warning: #e8a33d;
+    --warning-text: #e8a33d;
+    --warning-bg: #3a2f1f;
+    --warning-border: #4a3a24;
+    --danger: #f78989;
+    --danger-text: #f78989;
+    --danger-bg: #3a2326;
+    --danger-border: #4a2b2f;
+    --shadow-soft: 0 2px 10px rgba(0, 0, 0, 0.35);
+    --shadow-pop: 0 2px 10px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(74, 148, 255, 0.16);
+    --shadow-modal: 0 12px 32px rgba(0, 0, 0, 0.5);
+  }
 }
 
 * {
@@ -24,9 +114,9 @@ body {
 
 body {
   margin: 0;
-  font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-  background: radial-gradient(1200px 700px at 20% 0%, #17203a 0%, var(--bg) 55%);
-  color: var(--text);
+  font-family: var(--font-ui);
+  background: var(--bg-app);
+  color: var(--text-1);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -35,12 +125,12 @@ body {
 
 .card {
   width: 100%;
-  max-width: 680px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent), var(--card);
-  border: 1px solid var(--line);
-  border-radius: 16px;
+  max-width: 720px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
   padding: 26px 28px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-modal);
 }
 
 .head {
@@ -57,22 +147,26 @@ html[data-desktop] .head {
 }
 
 .logo {
-  width: 46px;
-  height: 46px;
-  border-radius: 12px;
-  background: linear-gradient(135deg, #409eff, #7b5cff);
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-md);
+  background: var(--primary-grad);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 24px;
+  font-family: var(--font-display);
+  font-size: 22px;
   font-weight: 700;
-  color: #fff;
+  color: var(--text-on-brand);
+  box-shadow: var(--shadow-pop);
 }
 
 h1 {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 20px;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.3px;
+  color: var(--text-1);
 }
 
 .sub {
@@ -91,10 +185,10 @@ h1 {
 .mode {
   text-align: left;
   cursor: pointer;
-  background: var(--card-2);
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+  background: var(--bg-card);
+  color: var(--text-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   padding: 12px 14px;
   font: inherit;
   transition: border-color 0.15s, background 0.15s;
@@ -113,8 +207,8 @@ h1 {
 }
 
 .mode.selected {
-  border-color: var(--accent);
-  background: rgba(64, 158, 255, 0.08);
+  border-color: var(--primary);
+  background: var(--primary-soft);
 }
 
 .mode:disabled {
@@ -139,10 +233,10 @@ h1 {
 }
 
 input {
-  background: #0f131b;
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--text-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
   padding: 9px 11px;
   font: inherit;
   font-size: 13px;
@@ -151,6 +245,16 @@ input {
 
 input:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.mode:focus-visible,
+.primary:focus-visible,
+.ghost:focus-visible,
+details.advanced summary:focus-visible,
+.check input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 input:disabled {
@@ -219,22 +323,22 @@ details.advanced .field {
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 4px 10px;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--badge-bg);
 }
 
 .badge.ok {
   color: var(--ok);
-  border-color: rgba(63, 185, 80, 0.4);
+  border-color: var(--ok-border);
 }
 
 .badge.warn {
   color: var(--warn);
-  border-color: rgba(210, 153, 34, 0.4);
+  border-color: var(--warn-border);
 }
 
 .badge.bad {
   color: var(--bad);
-  border-color: rgba(248, 81, 73, 0.4);
+  border-color: var(--bad-border);
 }
 
 .steps {
@@ -302,8 +406,8 @@ details.advanced .field {
 
 .error {
   margin: 14px 0 0;
-  border: 1px solid rgba(248, 81, 73, 0.45);
-  background: rgba(248, 81, 73, 0.06);
+  border: 1px solid var(--error-border);
+  background: var(--error-bg);
   border-radius: 10px;
   padding: 12px 14px;
 }
@@ -326,13 +430,13 @@ details.advanced .field {
   margin: 10px 0 0;
   max-height: 180px;
   overflow: auto;
-  background: #0b0e13;
+  background: var(--code-bg);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px;
   font-size: 11.5px;
   line-height: 1.5;
-  color: #c3cbd8;
+  color: var(--code-text);
   white-space: pre-wrap;
   word-break: break-all;
 }
@@ -350,10 +454,10 @@ button {
 
 .primary {
   flex: 1;
-  background: var(--accent);
-  color: #fff;
+  background: var(--primary-solid);
+  color: var(--text-on-brand);
   border: none;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   padding: 11px 18px;
   font-size: 14px;
   font-weight: 600;
@@ -370,9 +474,9 @@ button {
 
 .ghost {
   background: transparent;
-  color: var(--muted);
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   padding: 11px 16px;
   font-size: 13px;
 }

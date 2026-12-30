@@ -9,6 +9,7 @@ from .base import ContextServiceBase, estimate_tokens, context_window_for, trim_
 from .compact import CompactMixin
 from .memory import (
     MEMORY_CATEGORIES,
+    MEMORY_CUE_PATTERNS,
     MEMORY_INTENT_PATTERNS,
     ConsolidateOutput,
     FactItem,
@@ -26,6 +27,7 @@ class ContextService(CompactMixin, MemoryMixin, ContextServiceBase):
 __all__ = [
     "ContextService",
     "MEMORY_CATEGORIES",
+    "MEMORY_CUE_PATTERNS",
     "MEMORY_INTENT_PATTERNS",
     "ConsolidateOutput",
     "FactItem",

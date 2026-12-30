@@ -91,7 +91,9 @@ export function usePromptAdmin({ activeId, currentTitle, loading, templateId }) 
   }
 
   function clearConversationPrompt() {
+    promptReq += 1
     conversationPrompt.value = null
+    conversationPromptLoading.value = false
   }
 
   async function loadTemplates() {
@@ -107,16 +109,26 @@ export function usePromptAdmin({ activeId, currentTitle, loading, templateId }) 
     loadTemplates()
   }
 
+  let promptReq = 0
+
   async function loadConversationPrompt(id = activeId.value) {
+    const req = ++promptReq
     conversationPrompt.value = null
-    if (!id) return
+    if (!id) {
+      conversationPromptLoading.value = false
+      return
+    }
     conversationPromptLoading.value = true
     try {
-      conversationPrompt.value = await getConversationPrompt(id)
+      const result = await getConversationPrompt(id)
+      // 过期请求或用户已切到别的会话：不能把旧会话的提示词锁写进当前视图
+      if (req !== promptReq) return
+      if (String(activeId.value) !== String(id)) return
+      conversationPrompt.value = result
     } catch {
       // 状态读取失败不影响对话
     } finally {
-      conversationPromptLoading.value = false
+      if (req === promptReq) conversationPromptLoading.value = false
     }
   }
 

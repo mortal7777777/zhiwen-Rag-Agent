@@ -1,0 +1,268 @@
+/* ============================================================================
+   窄屏（≤768px）移动壳
+   ----------------------------------------------------------------------------
+   桌面优先的六套布局在 375px 宽度下会把主区压到只剩几十像素：这里统一把
+   全局导航改成左侧抽屉（顶栏「菜单」按钮开关），会话列表：
+   - 单列布局（claude/hermes/合并）：随导航抽屉展示（原本就是同一列）；
+   - 其余布局：折叠成 44px 窄条，展开时为浮层抽屉。
+   右侧会话面板在窄屏同样改为浮层，保证聊天区拿到接近整屏的宽度。
+   本文件在 App.vue 中最后加载，用 html[data-layout][data-sidebar] 提高
+   特异性覆盖各布局的 !important 宽度/高度规则。
+   ========================================================================= */
+
+.mobile-topbar,
+.mobile-nav-backdrop {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .mobile-topbar {
+    flex: 0 0 auto;
+    position: relative;
+    z-index: 1205;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 48px;
+    padding: 0 8px;
+    background: var(--bg-sidebar);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .mobile-topbar-brand {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--font-base);
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: var(--text-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mobile-nav-toggle,
+  .mobile-topbar-settings {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text-2);
+    cursor: pointer;
+  }
+
+  .mobile-nav-toggle:hover,
+  .mobile-topbar-settings:hover {
+    background: var(--bg-hover);
+    color: var(--primary-text);
+  }
+
+  .mobile-nav-toggle:focus-visible,
+  .mobile-topbar-settings:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 1px;
+  }
+
+  .mobile-nav-backdrop {
+    display: block;
+    position: fixed;
+    top: 48px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1203;
+    background: rgba(0, 0, 0, 0.42);
+  }
+
+  /* 全局导航抽屉（六种布局 + 合并/收起态统一覆盖） */
+  html[data-layout][data-sidebar] .app-aside {
+    position: fixed !important;
+    top: 48px !important;
+    bottom: 0 !important;
+    left: 0 !important;
+    right: auto !important;
+    width: min(84vw, 300px) !important;
+    height: auto !important;
+    min-height: 0;
+    margin: 0 !important;
+    padding: 0 !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 0 !important;
+    border: none !important;
+    border-right: 1px solid var(--border) !important;
+    border-radius: 0 var(--radius-lg) var(--radius-lg) 0 !important;
+    box-shadow: var(--shadow-modal) !important;
+    background: var(--bg-sidebar) !important;
+    transform: translateX(-105%) !important;
+    transition: transform var(--dur-base) var(--ease-out) !important;
+    z-index: 1204 !important;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  html[data-layout][data-sidebar] .app-aside.mobile-open {
+    transform: translateX(0) !important;
+    pointer-events: auto;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .logo {
+    height: 52px;
+    padding: 0 14px;
+    justify-content: flex-start;
+    gap: 10px;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .logo-text {
+    display: inline !important;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .app-menu {
+    display: flex !important;
+    flex: 0 0 auto !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    width: 100% !important;
+    padding: 4px 8px !important;
+    overflow: visible !important;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .app-menu .el-menu-item,
+  html[data-layout][data-sidebar] .app-aside.is-collapsed .app-menu .el-menu-item {
+    width: 100% !important;
+    height: 42px !important;
+    justify-content: flex-start !important;
+    gap: 10px;
+    margin: 0 0 2px !important;
+    padding: 0 12px !important;
+    border-radius: var(--radius-md) !important;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .app-menu .menu-title {
+    display: inline !important;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .app-menu .el-menu-item .el-icon {
+    margin-right: 0 !important;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .app-menu .el-menu-item:hover {
+    transform: none !important;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .aside-footer {
+    margin-top: auto !important;
+    flex-direction: row !important;
+    justify-content: flex-start !important;
+    align-items: center !important;
+    gap: 6px !important;
+    padding: 8px 10px !important;
+  }
+
+  /* 单列布局（Claude/Hermes/合并）：会话列表在抽屉里占满剩余高度 */
+  html[data-layout][data-sidebar] .app-aside .nav-session-slot {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  html[data-layout][data-sidebar] .app-aside .nav-session-slot .session-panel {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    max-height: none !important;
+    z-index: auto !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    border: none !important;
+    background: transparent !important;
+  }
+
+  /* 主区占满整宽（导航已脱离文档流） */
+  html[data-layout][data-sidebar] .app-main,
+  html[data-layout] .app-main {
+    padding: 8px !important;
+    min-width: 0;
+  }
+
+  /* 主区高度 = 视口 - 顶栏 48px - 上下内边距 16px（覆盖各布局的 100vh 计算） */
+  html[data-layout][data-sidebar] .chat-page,
+  html[data-layout] .chat-page {
+    height: calc(100vh - 48px - 16px) !important;
+    height: calc(100dvh - 48px - 16px) !important;
+    gap: 8px !important;
+  }
+
+  /* 非单列布局：会话栏折叠成窄条；展开时为浮层抽屉（不遮住顶栏） */
+  html[data-layout][data-sidebar] .chat-page .session-panel.collapsed {
+    width: 44px !important;
+    min-width: 44px !important;
+    max-width: 44px !important;
+    flex: 0 0 44px !important;
+  }
+
+  html[data-layout][data-sidebar] .chat-page .session-panel:not(.collapsed) {
+    position: fixed !important;
+    top: 56px !important;
+    bottom: 8px !important;
+    left: 8px !important;
+    width: min(84vw, 280px) !important;
+    z-index: var(--z-overlay) !important;
+    box-shadow: var(--shadow-modal);
+  }
+
+  /* 页头更紧凑：隐藏次要文案，保留标题与操作（仍可横向滚动） */
+  html[data-layout] .chat-header {
+    height: 44px;
+    padding: 0 8px !important;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  html[data-layout] .chat-header::-webkit-scrollbar {
+    display: none;
+  }
+
+  html[data-layout] .chat-header .header-toggle,
+  html[data-layout] .chat-header .fork-chip,
+  html[data-layout] .chat-header .model-switch-model,
+  html[data-layout] .chat-header .model-switch-thinking {
+    display: none;
+  }
+
+  html[data-layout] .chat-header .header-actions {
+    gap: 0;
+  }
+
+  html[data-layout] .chat-header .chat-title {
+    max-width: 42vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-base);
+  }
+
+  /* 右侧会话面板在窄屏改为右侧浮层，避免挤占聊天宽度 */
+  html[data-layout][data-sidebar] .chat-inspector {
+    position: fixed !important;
+    top: 56px !important;
+    right: 8px !important;
+    bottom: 8px !important;
+    width: min(86vw, 360px) !important;
+    z-index: var(--z-overlay) !important;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-modal);
+  }
+
+  html[data-layout][data-sidebar] .chat-page .resize-handle {
+    display: none;
+  }
+}

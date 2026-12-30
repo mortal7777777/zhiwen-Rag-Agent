@@ -156,6 +156,24 @@ def test_user_allowlist_requires_token_boundary():
     assert command_allowed(settings, "pytest_evil")[0] is False
 
 
+def test_allowlist_eligible_rejects_commands_that_can_never_match():
+    """复合/多行/解释器/高危命令永远匹配不到白名单，不能写入「永久允许」。"""
+    from app.command_risk import allowlist_eligible
+
+    assert allowlist_eligible("git status") is None
+    assert allowlist_eligible("pytest -q") is None
+    for command, word in [
+        ("echo hi; rm -rf x", "串联"),
+        ("ls | xargs rm", "管道"),
+        ("python x.py", "解释器"),
+        ("ls\nrm -rf x", "多行"),
+        ("rm -rf /", "高危"),
+        ("", "空"),
+    ]:
+        reason = allowlist_eligible(command)
+        assert reason and word in reason, (command, reason)
+
+
 def test_high_risk_file_operation_detection():
     from app.command_risk import high_risk_file_operation
 

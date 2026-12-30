@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from langchain_core.documents import Document
 
 from app.config import Settings
@@ -111,6 +113,7 @@ class _StubStore:
     def __init__(self):
         self.deleted: list[str] = []
         self.bulk_sizes: list[int] = []
+        self.refreshes = 0
         self.count = 0
 
     def delete_by_document(self, relative_path: str, **kw) -> int:
@@ -118,11 +121,20 @@ class _StubStore:
         return 2
 
     def bulk_index(
-        self, chunks, embeddings, batch_size=64, target=None, batch_guard=None
+        self,
+        chunks,
+        embeddings,
+        batch_size=64,
+        target=None,
+        batch_guard=None,
+        refresh=True,
     ) -> int:
         self.bulk_sizes.append(len(chunks))
         self.count += len(chunks)
         return len(chunks)
+
+    def refresh_index(self, target=None) -> None:
+        self.refreshes += 1
 
     def doc_count(self, index=None) -> int:
         return self.count
@@ -183,6 +195,7 @@ def test_apply_incremental_delete_modify_add(tmp_path):
     # 删除与修改都先删旧块；只有新增/修改才重嵌（逐文件写入以便失败隔离）
     assert set(store.deleted) == {"mod.md", "gone.md"}
     assert len(store.bulk_sizes) == 2 and all(n > 0 for n in store.bulk_sizes)
+    assert store.refreshes == 1, "整批只 refresh 一次"
 
     # 账本文件集 = 当前 data/ 内容；已删文件的 parent 副本被移除
     manifest = json.loads(service._manifest_file().read_text(encoding="utf-8"))
@@ -214,6 +227,7 @@ def test_apply_incremental_removal_only_never_embeds(tmp_path):
 
     assert store.deleted == ["gone.md"]
     assert store.bulk_sizes == []  # 零嵌入
+    assert store.refreshes == 0, "没有写入就不 refresh"
     manifest = json.loads(service._manifest_file().read_text(encoding="utf-8"))
     assert set(manifest["files"]) == {"keep.md"}
 
@@ -257,3 +271,180 @@ def test_apply_incremental_isolates_bad_file(tmp_path, monkeypatch):
     manifest = json.loads(service._manifest_file().read_text(encoding="utf-8"))
     assert manifest["files"]["good.md"] == file_fps["good.md"]
     assert manifest["files"]["bad.md"] == "old-bad", "失败文件保留旧指纹以便重试"
+
+
+# ---------------- store：原生检索/聚合能力 ----------------
+
+
+class _PayloadClient(_RecorderClient):
+    """按调用顺序返回预设 JSON 的桩客户端（用于解析类方法单测）。"""
+
+    def __init__(self, payloads: list[dict] | None = None):
+        super().__init__()
+        self.payloads = list(payloads or [])
+
+    def _next(self) -> dict:
+        return self.payloads.pop(0) if self.payloads else {}
+
+    def request(self, method, path, **kw):
+        self.calls.append((method, path, kw))
+        return _Resp(payload=self._next())
+
+    def post(self, path, **kw):
+        self.calls.append(("POST", path, kw))
+        return _Resp(payload=self._next())
+
+
+class _TwoDimEmbeddings:
+    dimension = 2
+
+    def embed_documents(self, texts, batch_size=64):
+        return [[0.1, 0.2] for _ in texts]
+
+
+def test_search_bodies_exclude_source_and_add_highlight():
+    client = _PayloadClient([{"hits": {"hits": []}}, {"hits": {"hits": []}}])
+    store = _store_with(client)
+
+    store.search_vector([0.1, 0.2], 5)
+    vector_body = client.calls[-1][2]["json"]
+    assert vector_body["_source"] == {"excludes": ["vector", "content_seg"]}
+    assert vector_body["track_total_hits"] is False
+
+    store.search_bm25("检索", 5)
+    bm25_body = client.calls[-1][2]["json"]
+    assert bm25_body["_source"] == {"excludes": ["vector", "content_seg"]}
+    highlight = bm25_body["highlight"]
+    assert highlight["fields"]["content_seg"]["number_of_fragments"] == 2
+    assert highlight["pre_tags"] == ["[[hl]]"]
+    assert highlight["post_tags"] == ["[[/hl]]"]
+
+
+def test_msearch_builds_ndjson_and_parses_responses():
+    client = _PayloadClient(
+        [
+            {
+                "responses": [
+                    {"hits": {"hits": [{"_id": "c1", "_source": {"content": "x", "metadata": {}}}]}},
+                    {"hits": {"hits": []}},
+                ]
+            }
+        ]
+    )
+    store = _store_with(client)
+
+    dense, sparse = store.search_hybrid([0.1, 0.2], "RAG", 3)
+
+    method, path, kw = client.calls[-1]
+    assert (method, path) == ("POST", "/_msearch")
+    lines = kw["content"].decode("utf-8").strip().split("\n")
+    assert len(lines) == 4
+    assert lines[0] == '{"index": "kb_alias"}'
+    assert dense[0].metadata["_id"] == "c1"
+    assert sparse == []
+
+
+def test_msearch_error_raises():
+    client = _PayloadClient(
+        [{"responses": [{"error": {"type": "x"}}, {"hits": {"hits": []}}]}]
+    )
+    store = _store_with(client)
+    with pytest.raises(RuntimeError):
+        store.msearch([{"body": {"query": {}}}, {"body": {"query": {}}}])
+
+
+def test_bulk_index_refresh_flag():
+    client = _RecorderClient()
+    store = _store_with(client)
+    chunk = Document(page_content="内容", metadata={"relative_path": "a.md"})
+
+    store.bulk_index([chunk], _TwoDimEmbeddings(), batch_size=4, refresh=False)
+    assert not any("_refresh" in path for _m, path, _k in client.calls)
+
+    store.bulk_index([chunk], _TwoDimEmbeddings(), batch_size=4, refresh=True)
+    refresh_calls = [c for c in client.calls if "_refresh" in c[1]]
+    assert len(refresh_calls) == 1
+
+
+def test_related_documents_uses_mlt_and_collapse():
+    seed = {"hits": {"hits": [{"_id": "c1"}, {"_id": "c2"}]}}
+    related = {
+        "hits": {
+            "hits": [
+                {
+                    "_score": 1.2,
+                    "_source": {"content": "外层", "metadata": {"relative_path": "b.md"}},
+                    "inner_hits": {
+                        "best": {
+                            "hits": {
+                                "hits": [
+                                    {
+                                        "_source": {
+                                            "content": "命中片段",
+                                            "metadata": {
+                                                "relative_path": "b.md",
+                                                "source": "b.md",
+                                                "page": 3,
+                                            },
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                }
+            ]
+        }
+    }
+    client = _PayloadClient([seed, related])
+    store = _store_with(client)
+
+    result = store.related_documents("a.md", limit=5)
+
+    seed_body = client.calls[0][2]["json"]
+    assert seed_body["query"] == {"term": {"metadata_relative_path": "a.md"}}
+    mlt_body = client.calls[1][2]["json"]
+    mlt = mlt_body["query"]["bool"]["must"][0]["more_like_this"]
+    assert mlt["fields"] == ["content_seg"]
+    assert mlt["like"][0]["_id"] == "c1"
+    assert mlt_body["collapse"]["field"] == "metadata_relative_path"
+    assert result["items"][0]["page"] == 3
+    assert result["items"][0]["snippet"] == "命中片段"
+
+
+def test_tag_suggestions_filters_numeric_and_stats_aggregation():
+    tag_payload = {
+        "hits": {"total": {"value": 2}},
+        "aggregations": {
+            "sig": {
+                "buckets": [
+                    {"key": "检索增强", "score": 0.5, "doc_count": 3, "bg_count": 5},
+                    {"key": "12", "score": 0.1, "doc_count": 1, "bg_count": 2},
+                ]
+            }
+        },
+    }
+    stats_payload = {
+        "hits": {"total": {"value": 7}},
+        "aggregations": {
+            "by_path": {
+                "buckets": [
+                    {"key": "a.md", "doc_count": 5, "max_page": {"value": 9}}
+                ]
+            },
+            "by_parse_backend": {"buckets": [{"key": "paddle", "doc_count": 4}]},
+        },
+    }
+    client = _PayloadClient([tag_payload, stats_payload])
+    store = _store_with(client)
+
+    tags = store.tag_suggestions("a.md", size=5)
+    assert [t["tag"] for t in tags["tags"]] == ["检索增强"]
+    assert tags["indexed"] is True
+    tag_body = client.calls[0][2]["json"]["aggs"]["sig"]["significant_text"]
+    assert tag_body["field"] == "content_seg"
+
+    stats = store.stats(top_docs=10)
+    assert stats["doc_count"] == 7
+    assert stats["by_path"][0]["max_page"] == 9
+    assert stats["by_parse_backend"][0]["backend"] == "paddle"

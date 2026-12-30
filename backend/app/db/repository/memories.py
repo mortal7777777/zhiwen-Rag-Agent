@@ -18,32 +18,70 @@ def list_memories(
     db: Session,
     limit: int = 500,
     category: str | None = None,
-    status: str = "active",
+    status: str | None = "active",
     order: str = "updated",
+    q: str | None = None,
 ) -> list[dict]:
-    """按状态列出记忆。
+    """按状态/分类/关键词列出记忆（过滤在 SQL 内完成，先过滤再截断）。
 
     order="updated"（默认）：内容最近修改在前——记忆面板、AGENTS.md 导出用；
     order="created"：录入时间最新在前——召回兜底要的是"最近的事实"，而不是
       "最近被编辑过的"（updated_at 只反映内容编辑，与事实新旧无关）。
+
+    status 传 None（管理接口的 "all"）：不过滤状态，生效 + 已归档都返回。
+    q：内容关键词（不区分大小写的子串匹配，`%`/`_` 按字面量处理）。
 
     两种排序都以 id 降序兜底：updated_at 可能大量并列（批量恢复、合并会把多行
     写成同一时间戳），没有 tiebreaker 时返回顺序不确定，"取前 N 条"会取到任意
     条目（实测 46 条里 44 条并列，兜底取到的是两条随机的旧记忆）。
     """
     key = Memory.created_at if order == "created" else Memory.updated_at
+    stmt = select(Memory)
+    if status:
+        stmt = stmt.where(Memory.status == status)
+    if category:
+        stmt = stmt.where(Memory.category == category)
+    text = str(q or "").strip()
+    if text:
+        stmt = stmt.where(Memory.content.contains(text, autoescape=True))
     rows = (
-        db.execute(
-            select(Memory)
-            .where(Memory.status == status)
-            .order_by(key.desc(), Memory.id.desc())
-            .limit(limit)
-        )
+        db.execute(stmt.order_by(key.desc(), Memory.id.desc()).limit(limit))
         .scalars()
         .all()
     )
-    if category:
-        rows = [m for m in rows if m.category == category]
+    return [
+        {
+            "id": m.id,
+            "content": m.content,
+            "category": m.category,
+            "status": m.status,
+            "source_conversation_id": m.source_conversation_id,
+            "hit_count": m.hit_count or 0,
+            "last_hit_at": m.last_hit_at,
+            "created_at": m.created_at,
+            "updated_at": m.updated_at,
+        }
+        for m in rows
+    ]
+
+
+def get_memories_by_ids(
+    db: Session,
+    ids: list[int],
+    status: str | None = "active",
+) -> list[dict]:
+    """按 id 批量取记忆（memory_read 用）。
+
+    status 默认只取生效条目；传 None 时连归档一起返回，由调用方区分
+    "已归档，未返回"与"不存在"。返回顺序不保证，调用方按输入 id 重排。
+    """
+    clean = sorted({int(i) for i in (ids or []) if i})
+    if not clean:
+        return []
+    stmt = select(Memory).where(Memory.id.in_(clean))
+    if status:
+        stmt = stmt.where(Memory.status == status)
+    rows = db.execute(stmt).scalars().all()
     return [
         {
             "id": m.id,
@@ -182,3 +220,31 @@ def set_meta(db: Session, key: str, value: str) -> None:
 def get_meta(db: Session, key: str) -> str | None:
     row = db.get(AppMeta, key)
     return row.value if row is not None else None
+
+
+def delete_meta(db: Session, key: str) -> bool:
+    """删除一条 app_meta 记录（会话回退/删除时清理派生状态用）。"""
+    row = db.get(AppMeta, key)
+    if row is None:
+        return False
+    db.delete(row)
+    db.commit()
+    return True
+
+
+def delete_meta_by_prefix(db: Session, prefix: str) -> int:
+    """按键前缀批量删除 app_meta 记录，返回删除条数。"""
+    if not prefix:
+        return 0
+    rows = (
+        db.execute(
+            select(AppMeta).where(AppMeta.key.like(f"{prefix}%"))
+        )
+        .scalars()
+        .all()
+    )
+    for row in rows:
+        db.delete(row)
+    if rows:
+        db.commit()
+    return len(rows)

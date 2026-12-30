@@ -48,6 +48,10 @@ class DocumentInfo(BaseModel):
     modified: str
     category: str = ""
     tags: str = ""
+    description: str = ""
+    auto_tags: str = ""
+    ai_category: str = ""
+    ai_status: str = ""
 
 
 class DocumentMetaIn(BaseModel):
@@ -57,6 +61,38 @@ class DocumentMetaIn(BaseModel):
     category: str = Field(default="", max_length=100)
     tags: str = Field(default="", max_length=500)
     notes: str | None = Field(default=None, max_length=4000)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class DocumentMetaBatchIn(BaseModel):
+    """批量维护文档分类/标签：只对显式传入的字段生效。"""
+
+    relative_paths: list[str] = Field(..., min_length=1, max_length=500)
+    category: str | None = Field(
+        default=None,
+        max_length=100,
+        description="None=不修改分类；空串=清空分类",
+    )
+    add_tags: list[str] = Field(default_factory=list, max_length=50)
+    remove_tags: list[str] = Field(default_factory=list, max_length=50)
+    replace_tags: list[str] | None = Field(
+        default=None,
+        max_length=50,
+        description="None=不整体替换标签；空列表=清空标签",
+    )
+
+
+class DocumentPathIn(BaseModel):
+    """按相对路径操作单个文档（AI 元数据重生成 / 分类建议采纳）。"""
+
+    relative_path: str = Field(..., min_length=1, max_length=500)
+
+
+class AiMetaBackfillIn(BaseModel):
+    """批量补全 AI 元数据：默认只补未生成的文档，可指定路径。"""
+
+    only_missing: bool = True
+    paths: list[str] | None = None
 
 
 class UploadConflictItem(BaseModel):
@@ -83,6 +119,36 @@ class UploadCheckOut(BaseModel):
 
     files: list[UploadFileCheckOut] = Field(default_factory=list)
     has_conflict: bool = False
+
+
+class WebImportIn(BaseModel):
+    """网页剪藏导入请求。"""
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    title: str | None = Field(default=None, max_length=200)
+    archive_note: str = Field(default="", max_length=500)
+
+
+class WebImportHtmlIn(BaseModel):
+    """浏览器粘贴导入请求（html/text 至少一项非空）。"""
+
+    url: str = Field(default="", max_length=2048)
+    title: str | None = Field(default=None, max_length=200)
+    html: str = Field(default="", max_length=5_000_000)
+    text: str = Field(default="", max_length=5_000_000)
+    archive_note: str = Field(default="", max_length=500)
+
+
+class WebImportOut(BaseModel):
+    """网页剪藏导入结果（imported=新建 / replaced=同名归档后更新 / duplicate=内容已存在）。"""
+
+    status: str
+    relative_path: str
+    title: str
+    char_count: int
+    archived_version_no: str | None = None
+    duplicate_of: str | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class DocumentRenameIn(BaseModel):
@@ -144,10 +210,19 @@ class DocumentVersionRestoreIn(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+class IndexSearchIn(BaseModel):
+    """只读检索的可选范围：限定在这些文档内检索（空=全库）。"""
+
+    paths: list[str] = Field(default_factory=list, max_length=1000)
+
+
 class IndexStatus(BaseModel):
     """索引状态。"""
 
     index_name: str
+    alias: str = ""
+    active_embedding_model: str | None = None
+    serving_embedding_model: str | None = None
     physical_index: str | None = None
     doc_count: int = 0
     chunk_count: int = 0
@@ -171,10 +246,24 @@ class IndexHealth(IndexStatus):
     last_built_at: str | None = None
     parse_version: str = ""
     parse_upgrade_required: bool = False
+    rebuild_required: bool = False
+    rebuild_reasons: list[str] = []
+    schema_upgrade_required: bool = False
+    dimension_mismatch: bool = False
+    schema_version: int | None = None
+    current_schema_version: int | None = None
+    index_dimension: int | None = None
+    model_dimension: int | None = None
     parse_reports: dict = Field(default_factory=dict)
     rebuild: dict = Field(default_factory=dict)
     ingest: dict = Field(default_factory=dict)
+    ai_meta: dict = Field(default_factory=dict)
     paddle_ocr: dict = Field(default_factory=dict)
+    last_job: dict | None = None
+    jobs: list[dict] = Field(default_factory=list)
+    # 多模型多索引：每个 embedding 模型条目的索引状态 + 待切换标记
+    embedding_models: list[dict] = Field(default_factory=list)
+    embedding_switch_pending: bool = False
 
 
 # ---------------- Agent ----------------
@@ -210,7 +299,7 @@ class AgentKbScope(BaseModel):
     )
     values: list[str] = Field(
         default_factory=list,
-        max_length=100,
+        max_length=500,
         description="type=docs 时的文档相对路径列表",
     )
 
@@ -304,8 +393,13 @@ class AgentApprovalDecision(BaseModel):
     call_id: str = Field(..., description="待审批项的 call_id")
     approve: bool = True
     reason: str = Field(default="", max_length=200)
-    remember_session: bool = Field(default=False, description="本会话内同命令不再询问")
-    remember_forever: bool = Field(default=False, description="写入命令白名单，永久放行")
+    remember_session: bool = Field(default=False, description="本会话内记住（会话作用域规则）")
+    remember_workspace: bool = Field(
+        default=False, description="本工作区记住（工作区作用域规则，默认 30 天）"
+    )
+    remember_forever: bool = Field(
+        default=False, description="已废弃（权限模型 v2 去掉全局永久；服务端忽略）"
+    )
 
 
 class AgentPlanDecision(BaseModel):
@@ -316,6 +410,14 @@ class AgentPlanDecision(BaseModel):
         default_factory=list, description="确认/编辑后的步骤（不传则用挂起时的原计划）"
     )
     reason: str = Field(default="", max_length=200)
+    bundle: bool | dict | list | None = Field(
+        default=None,
+        description=(
+            "计划确认权限包（Phase 2）：true=授予本次计划执行段建议权限包"
+            "（工作区内写文件 + 常见开发命令）；不传/false=不授予。"
+            "作用域仅限本次计划执行段，不改变全局权限模式。"
+        ),
+    )
 
 
 class AgentAnswerItem(BaseModel):
@@ -346,6 +448,10 @@ class AgentResumeRequest(BaseModel):
     )
     answers: list[AgentAnswer] = Field(
         default_factory=list, description="用户提问的回答；缺省项按跳过处理"
+    )
+    mcp_trust: dict[str, bool] = Field(
+        default_factory=dict,
+        description="首次 MCP 信任配置卡决定 {server_id: true=信任只读工具 / false=拒绝}",
     )
     stopped: bool = Field(
         default=False, description="用户在挂起期间点了停止：全拒收尾，不再执行"
@@ -398,6 +504,7 @@ class ConversationUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     template_id: int | None = Field(default=None, description="绑定的提示词模板 ID（0=默认）")
     pinned: bool | None = Field(default=None, description="置顶（置顶组排列表最前）")
+    archived: bool | None = Field(default=None, description="归档（软隐藏，可恢复）")
     project_dir: str | None = Field(
         default=None,
         max_length=500,
@@ -416,7 +523,14 @@ class ConversationOut(BaseModel):
     # 会话级 fork 来源（6.9）：普通会话为 None
     forked_from_conversation_id: int | None = None
     forked_from_message_id: int | None = None
+    # 会话树（fork 与 handoff 共用）：handoff_kind=task 表示交接子会话
+    parent_conversation_id: int | None = None
+    handoff_kind: str | None = None
+    handoff_status: str | None = None
+    handoff_depth: int = 0
     pinned: bool = False
+    archived: bool = False
+    archived_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     message_count: int = 0
@@ -436,7 +550,27 @@ class MessageOut(BaseModel):
     content: str
     tool_trace: list[dict] | None = None
     sources: list[dict] | None = None
+    # 本轮运行摘要（用量折叠行）：{id, latency_ms, status, token_usage}；无关联为 None
+    run: dict | None = None
+    # 回答质量反馈：{rating: 1|-1, reason, run_id}；未反馈为 None
+    feedback: dict | None = None
+    # 学习闭环摘要：最近一条学习记录（record_id/status/question/actions/applied_count）
+    learning: dict | None = None
     created_at: datetime
+
+
+class MessageFeedbackIn(BaseModel):
+    """回答质量反馈：rating=1 👍 / -1 👎 / 0 撤销；reason 可选简短原因。"""
+
+    rating: int = Field(..., ge=-1, le=1)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class ConversationBatchIn(BaseModel):
+    """批量会话操作：ids + action（archive / unarchive / delete）。"""
+
+    ids: list[int] = Field(default_factory=list)
+    action: str = Field(..., pattern="^(archive|unarchive|delete)$")
 
 
 class RewindRequest(BaseModel):

@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from app.tools_extra import (
     _BG_JOBS,
     _bg_kill,
@@ -12,6 +14,14 @@ from app.tools_extra import (
     _bg_start,
     _run_command,
 )
+
+
+@pytest.fixture(autouse=True)
+def _allow_background_start(monkeypatch):
+    """本文件只测进程管理；权限引擎拦截由 test_permission_phase2 覆盖。"""
+    from app.tools_extra import bg_jobs
+
+    monkeypatch.setattr(bg_jobs, "_bg_permission_check", lambda *a, **k: None)
 
 
 def _settings(tmp_path):

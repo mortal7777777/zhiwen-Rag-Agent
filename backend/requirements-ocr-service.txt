@@ -1,0 +1,13 @@
+# OCR sidecar 独立依赖（Dockerfile.ocr 使用；不装 torch/langchain）
+# paddlepaddle 由 Dockerfile.ocr 先从官方 CPU index 安装：
+#   paddlepaddle==3.2.2 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+# 本清单只列 Worker 运行时（FastAPI/PyMuPDF/Pillow + PP-StructureV3）。
+fastapi==0.137.1
+uvicorn==0.49.0
+pymupdf==1.28.2
+pillow==12.2.0
+pydantic==2.13.4
+numpy>=1.24,<2.4
+PyYAML==6.0.2
+chardet>=5.0,<6
+paddleocr[doc-parser]==3.7.0

@@ -20,6 +20,17 @@ logger = logging.getLogger(__name__)
 # 单次查询总数上限，避免检索耗时和候选噪声失控
 MAX_QUERIES = 4
 
+# 扩展调用的历史只取最近 3 轮（6 条消息）：/api/chat 会把前端传来的全量
+# 会话历史透传到这里，长会话下每次扩展的输入会随历史线性膨胀；指代消解
+# 与改写只需要最近语境。
+HISTORY_MAX_MESSAGES = 6
+
+
+def _trim_history(history: list[dict] | None) -> list[dict] | None:
+    if not history:
+        return history
+    return history[-HISTORY_MAX_MESSAGES:]
+
 # 常见复杂任务词：命中即视为需要扩展
 COMPLEX_KEYWORDS = (
     "总结", "分析", "对比", "区别", "原理", "步骤", "方案", "如何", "为什么",
@@ -61,6 +72,7 @@ class QueryExpander:
         history: list[dict] | None = None,
     ) -> list[str]:
         """返回扩展后的查询列表，原问题永远排第一。"""
+        history = _trim_history(history)
         cache_key = self._cache_key(question, history)
         hit = self._cache.get(cache_key)
         if hit and time.time() - hit[0] < self._cache_ttl:
@@ -139,6 +151,7 @@ class QueryExpander:
         失败时 by_book 为空，调用方退回 P0 的“原问题+全局扩展”书内检索。
         """
         titles = [str(t).strip() for t in (titles or []) if str(t).strip()]
+        history = _trim_history(history)
         if not titles:
             return self.expand(question, history), {}
         cache_key = self._cache_key(question, history) + "|" + "|".join(titles)

@@ -5,16 +5,31 @@
 #   3. 打开 http://localhost:5173
 #
 # full 模式（本地 BGE 模型 + GPU）：docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
+#
+# 个人服务器建议叠加 docker-compose.prod.yml（强制 API Token、关闭 /docs、
+# MySQL 非 root），公网 HTTPS 再叠加 docker-compose.tls.yml（Caddy 自动证书）。
+# 本地 Paddle OCR：叠加 docker-compose.ocr.yml --profile ocr（见 docs/SERVER_OPS.md）。
+# 运维手册见 docs/SERVER_OPS.md。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-restart: &default-restart unless-stopped
+
 services:
   opensearch:
     # 保持 2.x：就地大版本升级到 3.x 不受支持（需清理数据卷重建索引），本机开发
     # 用 3.5；如需对齐大版本请单独验证后再升（2026-10-14 审计决定，先保数据）
     image: opensearchproject/opensearch:2.19.0
+    restart: *default-restart
+    logging: *default-logging
     environment:
       - discovery.type=single-node
       - DISABLE_SECURITY_PLUGIN=true
       - http.port=9200
-      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - OPENSEARCH_JAVA_OPTS=${OPENSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
     # 不向宿主暴露端口（安全插件已禁用，9200 直连可读全文库）；
     # 调试经内部网络：docker exec opensearch curl -s localhost:9200
     volumes:
@@ -26,7 +41,13 @@ services:
       retries: 30
 
   searxng:
-    image: searxng/searxng:latest
+    # 可选：默认不启动（DuckDuckGo 免 key 即可用）。需要自托管搜索时：
+    #   docker compose --profile search up -d
+    # image 可用 SEARXNG_IMAGE 锁定版本/digest，避免 latest 漂移。
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    profiles: ["search"]
+    restart: *default-restart
+    logging: *default-logging
     environment:
       # 容器内监听端口：官方镜像里 settings.yml 的 server.port 不生效，必须用 env
       # （2026-10-14 修正：此前 backend 连 8888、容器实际听 8080，healthcheck 却查 8080 显绿）
@@ -39,10 +60,13 @@ services:
     volumes:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
       - searxng-data:/etc/searxng
-    # 仅供后端容器内网调用（SEARXNG_BASE_URL=http://searxng:8888），不暴露宿主端口；
-    # 手动调试可临时加 -p 映射
+    # 后端容器内网用 http://searxng:8888；同时发布到宿主回环 8888，
+    # 本机开发（npm run dev + 本机后端）与设置页「启动容器」/ start_all -WithSearch
+    # 才能直接访问 http://localhost:8888（2026-12 起；旧配置未发布宿主端口）。
+    ports:
+      - "127.0.0.1:8888:8888"
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8888/ || exit 1"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8888/ || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 20
@@ -50,6 +74,8 @@ services:
   mysql:
     # 8.4 LTS（8.0 已于 2026-04 EOL）；旧 8.0 数据卷由 8.4 首次启动自动升级
     image: mysql:8.4
+    restart: *default-restart
+    logging: *default-logging
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-ragassistant123}
       MYSQL_DATABASE: rag_assistant
@@ -64,6 +90,8 @@ services:
       retries: 30
 
   backend:
+    # 固定镜像名：不同 COMPOSE_PROJECT_NAME（如恢复演练）复用同一镜像，避免重复构建 4GB
+    image: ${BACKEND_IMAGE:-rag_knowledge_base-backend:latest}
     build:
       context: .
       dockerfile: Dockerfile
@@ -71,6 +99,8 @@ services:
       target: lite
       args:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+    restart: *default-restart
+    logging: *default-logging
     environment:
       # 必填：对话模型 API Key（OpenAI 兼容，也可在设置页改供应商）
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?请在 .env 中设置 DEEPSEEK_API_KEY}
@@ -78,9 +108,18 @@ services:
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-v4-flash}
       # 可选：视觉模型（识图/OCR）
       SENSENOVA_API_KEY: ${SENSENOVA_API_KEY:-}
+      # 无 Paddle/Worker 时的降级 OCR：用视觉模型识别扫描页（默认关，按页计费）
+      PDF_VISION_OCR_ENABLED: ${PDF_VISION_OCR_ENABLED:-0}
+      PDF_VISION_OCR_FULL: ${PDF_VISION_OCR_FULL:-0}
+      PDF_VISION_OCR_MAX_PAGES: ${PDF_VISION_OCR_MAX_PAGES:-20}
       # 容器内没有 Paddle/OCR Worker：默认只用原生文本层解析（auto 会先尝试
       # 拉起 Worker 再回退）。需要 PP-Structure 时指向外部 Worker 并改为 paddle/auto
       PDF_PARSE_BACKEND: ${PDF_PARSE_BACKEND:-pymupdf}
+      # 可选扩展：容器部署默认保留完整知识库；OCR 由 docker-compose.ocr.yml 开启
+      KNOWLEDGE_BASE_ENABLED: ${KNOWLEDGE_BASE_ENABLED:-1}
+      OCR_ENABLED: ${OCR_ENABLED:-0}
+      # 容器/远程部署由外部编排服务（OpenSearch / OCR 容器），关闭后端本地扩展拉起
+      ZHIWEN_SUPERVISE_EXTENSIONS: "0"
       # 依赖服务
       MYSQL_URL: mysql+pymysql://root:${MYSQL_ROOT_PASSWORD:-ragassistant123}@mysql:3306/rag_assistant?charset=utf8mb4
       OPENSEARCH_URL: http://opensearch:9200
@@ -115,9 +154,13 @@ services:
       # 需携带 Authorization: Bearer（探针 /api/livez、/api/readyz 除外）。
       # 前端首次 401 会弹窗索取；CLI 需 export ZHIWEN_API_TOKEN。
       ZHIWEN_API_TOKEN: ${ZHIWEN_API_TOKEN:-}
+      # 结构化日志：1 = 每行 JSON（含 ts/level/logger/request_id）
+      LOG_JSON: ${LOG_JSON:-0}
     volumes:
       - app-data:/data
       - app-meta:/meta
+      # 同名重传的历史版本归档（data 的兄弟目录；独立卷避免跨设备 rename）
+      - app-versions:/data_versions
     # 不向宿主暴露端口：对外只经 frontend nginx（/api 内部转发）。
     # 本机想直调 API 时用：docker exec -it $CONTAINER_ID python -c "..."，
     # 或临时加 -p 绑定，用完即删。
@@ -136,12 +179,23 @@ services:
         condition: service_healthy
 
   frontend:
+    image: ${FRONTEND_IMAGE:-rag_knowledge_base-frontend:latest}
     build:
       context: ./frontend
       dockerfile: Dockerfile
+    restart: *default-restart
+    logging: *default-logging
     ports:
-      # 本机访问；需要局域网/演示时改回 "0.0.0.0:${FRONTEND_PORT:-5173}:80"
-      - "127.0.0.1:${FRONTEND_PORT:-5173}:80"
+      # 默认只绑本机；远程访问优先 Tailscale / Caddy，不要直接把 5173 暴露公网。
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-5173}:80"
+    healthcheck:
+      # 用 127.0.0.1 而非 localhost：容器内 localhost 会先解析到 ::1，
+      # 而 nginx `listen 80` 只绑 IPv4，healthcheck 会误报 unhealthy（caddy 依赖它）
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     depends_on:
       backend:
         condition: service_healthy
@@ -152,3 +206,4 @@ volumes:
   searxng-data:
   app-data:
   app-meta:
+  app-versions:

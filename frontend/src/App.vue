@@ -7,21 +7,76 @@
       <span class="dtb-mark">知</span>
       <span class="dtb-name">知问 ZhiWen</span>
     </header>
+    <!-- 窄屏移动壳：顶栏 + 抽屉导航（仅 ≤768px 显示） -->
+    <header class="mobile-topbar" aria-label="移动端导航栏">
+      <button
+        type="button"
+        class="mobile-nav-toggle"
+        aria-label="打开导航菜单"
+        aria-controls="app-nav-aside"
+        :aria-expanded="mobileNavOpen ? 'true' : 'false'"
+        @click="mobileNavOpen = !mobileNavOpen"
+      >
+        <el-icon :size="18">
+          <Fold v-if="mobileNavOpen" />
+          <Expand v-else />
+        </el-icon>
+      </button>
+      <span class="mobile-topbar-brand">知问智库</span>
+      <button
+        type="button"
+        class="mobile-topbar-settings"
+        aria-label="打开设置"
+        title="设置"
+        @click="settingsVisible = true"
+      >
+        <el-icon :size="18"><Setting /></el-icon>
+      </button>
+    </header>
+    <div
+      v-if="mobileNavOpen"
+      class="mobile-nav-backdrop"
+      @click="mobileNavOpen = false"
+    ></div>
+    <!-- 启动状态横幅：核心已可用，OpenSearch / 知识库仍在后台启动时提示进度 -->
+    <div
+      v-if="startupBanner.visible"
+      class="startup-banner"
+      :class="`is-${startupBanner.tone}`"
+      role="status"
+      aria-live="polite"
+    >
+      <span v-if="startupBanner.busy" class="startup-spinner" aria-hidden="true"></span>
+      <el-icon v-else :size="15"><WarningFilled /></el-icon>
+      <span class="startup-banner-text">{{ startupBanner.text }}</span>
+      <button
+        v-if="!startupBanner.busy"
+        type="button"
+        class="startup-banner-close"
+        aria-label="关闭提示"
+        @click="dismissStartupBanner"
+      >
+        ×
+      </button>
+    </div>
     <el-container class="app-container">
     <!-- 左侧全局导航（可折叠） -->
     <!-- 收起态的左边缘感应条：鼠标移上来把整列悬浮出来 -->
     <div class="aside-peek" aria-hidden="true" @mouseenter="onPeekEnter"></div>
     <el-aside
+      id="app-nav-aside"
       width="212px"
-      class="app-aside"
+      :class="['app-aside', { 'mobile-open': mobileNavOpen }]"
+      :inert="isMobile && !mobileNavOpen ? '' : undefined"
       @mouseleave="onAsideLeave"
+      @click="onMobileAsideClick"
     >
       <button type="button" class="logo" aria-label="回到知问首页" @click="$router.push('/')">
         <div class="logo-mark">
           <el-icon :size="20"><component :is="logoIcon" /></el-icon>
         </div>
         <transition name="fade">
-          <span v-if="!navCollapsed" class="logo-text">AI 知识助手</span>
+          <span v-if="!navCollapsed" class="logo-text">知问智库</span>
         </transition>
       </button>
 
@@ -31,12 +86,12 @@
       <!-- 图标随布局切换（见 NAV_ICONS）：导轨偏线性、浮岛偏方块、顶栏偏实心 -->
       <el-menu :default-active="$route.path" router class="app-menu">
         <el-menu-item
-          v-for="(item, i) in navRoutes"
+          v-for="item in navRoutes"
           :key="item.path"
           :index="item.path"
           :title="navCollapsed || layoutMode === 'rail' ? item.title : undefined"
         >
-          <el-icon :size="18"><component :is="navIcons[i]" /></el-icon>
+          <el-icon :size="18"><component :is="navIcons[item.key]" /></el-icon>
           <template #title><span class="menu-title">{{ item.label }}</span></template>
         </el-menu-item>
       </el-menu>
@@ -84,8 +139,11 @@
       </div>
     </el-aside>
 
-    <!-- 拖动调宽：写 --nav-width，各布局用各自 min/max 限幅 -->
+    <!-- 拖动调宽：写 --nav-width，各布局用各自 min/max 限幅。
+         导轨/顶栏布局的导航宽度由 CSS 固定（76px / 60px），拖拽条只会多出一条
+         无效竖线，直接不渲染。 -->
     <ResizeHandle
+      v-if="layoutMode !== 'rail' && layoutMode !== 'topbar'"
       var-name="--nav-width"
       :min="navWidthMin"
       :max="navWidthMax"
@@ -103,6 +161,12 @@
       </router-view>
     </el-main>
 
+    <!-- 文档查看器：全应用唯一实例（跨路由共享 → 悬浮书图标永远指向最后打开的书） -->
+    <DocumentViewer ref="docViewerRef" @ask-selection="onViewerAskSelection" />
+
+    <!-- 桌面端本地文件预览：全局唯一实例，供正文文件引用使用 -->
+    <DesktopFilePreview />
+
     <!-- ================= 设置：居中圆角卡片 + 背景模糊 ================= -->
     <el-dialog
       v-model="settingsVisible"
@@ -111,6 +175,7 @@
       width="min(940px, calc(100vw - 32px))"
       align-center
       :show-close="false"
+      :before-close="handleSettingsBeforeClose"
       append-to-body
     >
       <div class="settings-card">
@@ -121,6 +186,9 @@
               <el-icon :size="16"><Setting /></el-icon>
             </div>
             <span class="brand-title">设置</span>
+            <span class="settings-env-badge" :title="settingsEnvTitle">
+              {{ isDesktopShell ? '桌面端' : '网页版' }}
+            </span>
           </div>
           <nav class="settings-tabs">
             <button
@@ -129,59 +197,124 @@
               type="button"
               :class="['settings-tab', { active: activeTab === item.key }]"
               :aria-current="activeTab === item.key ? 'true' : null"
+              :aria-label="isDirtyTab(item.key) ? `${item.label}（有未保存修改）` : undefined"
               @click="activeTab = item.key"
             >
               <el-tooltip :show-after="1000" :content="item.desc" placement="bottom" :offset="6" :hide-after="800">
                 <span class="settings-tab-inner">
                   <el-icon :size="15"><component :is="item.icon" /></el-icon>
                   <span>{{ item.label }}</span>
+                  <span
+                    v-if="isDirtyTab(item.key)"
+                    class="settings-tab-dot"
+                    aria-hidden="true"
+                  ></span>
                 </span>
               </el-tooltip>
             </button>
           </nav>
-          <el-button circle text class="settings-close" @click="settingsVisible = false">
+          <el-button
+            circle
+            text
+            class="settings-close"
+            aria-label="关闭设置"
+            title="关闭设置"
+            @click="requestCloseSettings"
+          >
             <el-icon :size="16"><Close /></el-icon>
           </el-button>
+
+          <!-- 搜索：放在导航列最下方 -->
+          <div class="settings-toolbar">
+          <div class="settings-search-wrap">
+            <el-input
+              v-model="settingsSearch"
+              size="small"
+              clearable
+              :prefix-icon="Search"
+              class="settings-search-input"
+              placeholder="搜索设置项（温度 / OCR / 白名单）"
+              title="搜索设置项（如：温度 / OCR / 白名单）"
+              aria-label="搜索设置项"
+              @focus="onSettingsSearchFocus"
+              @input="runSettingsSearch"
+              @clear="runSettingsSearch"
+              @keydown.enter.prevent="pickSettingsMatch(settingsMatches[0])"
+              @keydown.esc.stop="closeSettingsSearch"
+            />
+            <div
+              v-if="settingsSearchFocused && settingsSearch.trim()"
+              class="settings-search-results"
+              role="listbox"
+              aria-label="设置搜索结果"
+            >
+              <button
+                v-for="match in settingsMatches"
+                :key="match.id"
+                type="button"
+                class="settings-search-hit"
+                @mousedown.prevent="pickSettingsMatch(match)"
+              >
+                <span class="settings-search-pane">{{ match.paneLabel }}</span>
+                <span class="settings-search-label">{{ match.label }}</span>
+                <span class="settings-search-snippet">{{ truncateSnippet(match.text, settingsSearch) }}</span>
+              </button>
+              <div v-if="!settingsMatches.length" class="settings-search-empty">
+                没有匹配的设置项（试试更短的关键词）
+              </div>
+            </div>
+          </div>
+          </div>
         </header>
 
         <!-- 右侧内容 -->
-        <main class="settings-content">
+        <main ref="settingsContentRef" class="settings-content">
           <!-- ============ 外观 ============ -->
-          <AppearancePane v-show="activeTab === 'appearance'" />
+          <AppearancePane v-show="activeTab === 'appearance'" data-pane="appearance" />
 
           <!-- ============ 模型与供应商 ============ -->
-          <ModelSettingsPane v-show="activeTab === 'models'" />
+          <ModelSettingsPane v-show="activeTab === 'models'" data-pane="models" />
 
           <!-- ============ 技能 ============ -->
-          <SkillsPane v-show="activeTab === 'skills'" />
+          <SkillsPane v-show="activeTab === 'skills'" data-pane="skills" />
 
-          <!-- ============ 工具与集成 ============ -->
-          <ToolsPane v-show="activeTab === 'tools'" />
+          <!-- ============ 工具与审批（含审批与安全、联网搜索子页签） ============ -->
+          <ToolsPane v-show="activeTab === 'tools'" data-pane="tools" />
 
-          <!-- ============ 审批与安全 ============ -->
-          <ApprovalPane v-show="activeTab === 'approval'" />
-
-          <!-- ============ 检索与联网 ============ -->
-          <SearchPane v-show="activeTab === 'search'" />
+          <!-- ============ 知识库（随知识库扩展启用；检索参数 / 嵌入重排 / 文档解析） ============ -->
+          <KnowledgePane v-if="kbCapabilityOn" v-show="activeTab === 'knowledge'" data-pane="knowledge" />
 
           <!-- ============ 上下文与记忆 ============ -->
-          <MemoryPane v-show="activeTab === 'memory'" />
+          <MemoryPane v-show="activeTab === 'memory'" data-pane="memory" />
 
-          <!-- ============ 应用设置（桌面客户端） ============ -->
-          <DesktopPane v-show="activeTab === 'desktop'" />
+          <!-- ============ 扩展 ============ -->
+          <ExtensionsPane v-show="activeTab === 'extensions'" data-pane="extensions" />
+
+          <!-- ============ 系统与维护 ============ -->
+          <MaintenancePane v-show="activeTab === 'maintenance'" data-pane="maintenance" />
+
+          <!-- ============ 应用设置（桌面客户端专属） ============ -->
+          <DesktopPane v-show="activeTab === 'desktop'" data-pane="desktop" />
         </main>
+
+        <!-- 未保存修改仅在关闭设置（含刷新/关闭页面）时提醒，不再常驻底栏；
+             共享表单只给实际改动字段所在页签亮圆点 -->
       </div>
     </el-dialog>
 
+    <!-- 更新后首次启动 What's New（C1） -->
+    <WhatsNewDialog v-model="whatsNewOpen" :entry="whatsNewEntry" @dismiss="dismissWhatsNew" />
+    <ContextMenu />
     </el-container>
     </div>
   </el-config-provider>
 </template>
 
 <script setup>
-import { computed, onMounted, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import { seedChat } from './composables/useChatSeed'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import {
   Aim,
@@ -210,7 +343,6 @@ import {
   FolderOpened,
   Grid,
   Histogram,
-  Lock,
   MagicStick,
   Management,
   Memo,
@@ -225,26 +357,54 @@ import {
   Sunny,
   Tickets,
   TrendCharts,
+  WarningFilled,
 } from '@element-plus/icons-vue'
 
 // 桌面客户端（preload-main 注入 window.zhiwenShell）：渲染品牌标题条
 const isDesktopShell = typeof window !== 'undefined' && !!window.zhiwenShell
 import { getSettings } from './api'
 import AppearancePane from './components/settings/AppearancePane.vue'
-import ApprovalPane from './components/settings/ApprovalPane.vue'
+import DocumentViewer from './components/DocumentViewer.vue'
+import DesktopFilePreview from './components/DesktopFilePreview.vue'
+import WhatsNewDialog from './components/WhatsNewDialog.vue'
+import changelogRaw from '../../CHANGELOG.md?raw'
+import {
+  markWhatsNewSeen,
+  normalizeVersion,
+  resolveWhatsNewEntry,
+  shouldShowWhatsNew,
+} from './utils/whatsNew.js'
+import { desktopShell } from './utils/desktopShell.js'
+import { settingsTabHasDirtyField } from './utils/settingsDirty.js'
+import client from './api/client.js'
+import KnowledgePane from './components/settings/KnowledgePane.vue'
 import MemoryPane from './components/settings/MemoryPane.vue'
+import ContextMenu from './components/ContextMenu.vue'
+import MaintenancePane from './components/settings/MaintenancePane.vue'
 import DesktopPane from './components/settings/DesktopPane.vue'
 import ToolsPane from './components/settings/ToolsPane.vue'
 import ModelSettingsPane from './components/settings/ModelSettingsPane.vue'
-import SearchPane from './components/settings/SearchPane.vue'
 import SkillsPane from './components/settings/SkillsPane.vue'
 import ResizeHandle from './components/ResizeHandle.vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import ExtensionsPane from './components/settings/ExtensionsPane.vue'
 import { useAppearance } from './composables/useAppearance'
 import { useSettingsForm } from './composables/useSettingsForm'
 import { useMcpServers } from './composables/useMcpServers'
 import { useModelSettings } from './composables/useModelSettings'
 import { useSkillsAdmin } from './composables/useSkillsAdmin'
+import { capabilityEnabled } from './composables/useCapabilities'
+import {
+  collectDomSections,
+  findSettingsMatches,
+  truncateSnippet,
+} from './utils/settingsSearch.js'
+import {
+  dismissStartupBanner,
+  startStartupStatusPolling,
+  startupBanner,
+  stopStartupStatusPolling,
+} from './composables/useStartupStatus'
 
 // 导航恒为"图标 + 文字"：窄屏/悬浮态都靠整列收起（sidebarCollapsed）处理，
 // 不再有"只留图标"的中间态（它和整列收起两个图标挨在一起，视觉重复且容易误判）
@@ -252,22 +412,166 @@ const navCollapsed = ref(false)
 const settingsVisible = ref(false)
 const activeTab = ref('appearance')
 
-// 左侧功能导航
+// ---------------- 设置搜索 ----------------
+const settingsContentRef = ref(null)
+const settingsSearch = ref('')
+const settingsSearchFocused = ref(false)
+const settingsMatches = ref([])
+const searchElementMap = new Map()
+
+function runSettingsSearch() {
+  const query = settingsSearch.value.trim()
+  searchElementMap.clear()
+  if (!query || !settingsContentRef.value) {
+    settingsMatches.value = []
+    return
+  }
+  const paneLabels = Object.fromEntries(navItems.map((item) => [item.key, item.label]))
+  const sections = collectDomSections(settingsContentRef.value, paneLabels)
+  for (const section of sections) {
+    if (section.el) searchElementMap.set(section.id, section.el)
+  }
+  settingsMatches.value = findSettingsMatches(sections, query)
+}
+
+function onSettingsSearchFocus() {
+  settingsSearchFocused.value = true
+  // 面板 v-show 渲染完成后补跑一次（首次打开设置时 DOM 可能刚挂载）
+  nextTick(() => {
+    if (settingsSearch.value.trim()) runSettingsSearch()
+  })
+}
+
+function closeSettingsSearch() {
+  settingsSearchFocused.value = false
+}
+
+// ---------------- 更新后 What's New（C1） ----------------
+// 版本号必须取实际运行版本：桌面端 app.getVersion()；网页版 /api/health.version。
+// 之前固定取 CHANGELOG 最新段（1.0.0），桌面 0.3.x 也会显示「v1.0.0 已更新」。
+const whatsNewEntry = ref(null)
+const whatsNewOpen = ref(false)
+let whatsNewVersion = ''
+async function resolveAppVersion() {
+  try {
+    const desktopVersion = await desktopShell.getAppVersion()
+    if (desktopVersion) return normalizeVersion(desktopVersion)
+  } catch {
+    // 忽略，回退后端版本
+  }
+  try {
+    const res = await client.get('/health', { timeout: 8000 })
+    return normalizeVersion(res?.data?.version || '')
+  } catch {
+    return ''
+  }
+}
+async function initWhatsNew() {
+  const version = await resolveAppVersion()
+  const entry = resolveWhatsNewEntry(changelogRaw, version)
+  if (!entry) return
+  whatsNewEntry.value = entry
+  whatsNewVersion = normalizeVersion(version || entry.version)
+  if (whatsNewVersion && shouldShowWhatsNew(whatsNewVersion)) {
+    whatsNewOpen.value = true
+    markWhatsNewSeen(whatsNewVersion)
+  }
+}
+function openWhatsNew() {
+  if (whatsNewEntry.value) whatsNewOpen.value = true
+}
+function dismissWhatsNew() {
+  if (whatsNewVersion) markWhatsNewSeen(whatsNewVersion)
+}
+
+function pickSettingsMatch(match) {
+  if (!match) return
+  openSettingsTab(match.pane, match.subtab || '')
+  const el = searchElementMap.get(match.id)
+  settingsMatches.value = []
+  settingsSearchFocused.value = false
+  if (!el) return
+  nextTick(() => {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    el.classList.add('settings-hit-flash')
+    setTimeout(() => el.classList.remove('settings-hit-flash'), 1800)
+  })
+}
+
+// ---------------- 窄屏（≤768px）抽屉导航 ----------------
+const mobileNavOpen = ref(false)
+const isMobile = ref(false)
+let mobileMq = null
+
+function syncMobileState(matches) {
+  isMobile.value = matches
+  if (!matches) mobileNavOpen.value = false
+}
+
+function onMobileMqChange(event) {
+  syncMobileState(event.matches)
+}
+
+function syncMobileOnResize() {
+  if (mobileMq) syncMobileState(mobileMq.matches)
+}
+
+/** 点抽屉里的导航/会话/新建对话/设置后自动收起抽屉 */
+function onMobileAsideClick(event) {
+  if (!mobileNavOpen.value) return
+  const target = event?.target instanceof Element ? event.target : null
+  if (
+    target?.closest(
+      '.el-menu-item, .session-item, .logo, .new-chat-btn, .new-chat-btn-mini, .ws-new-chat, .aside-footer .collapse-btn',
+    )
+  ) {
+    mobileNavOpen.value = false
+  }
+}
+
+// 设置页签（2026-12-21 按能力与部署形态重排）：
+// - 桌面端专属：desktop（应用设置，浏览器环境隐藏）
+// - 能力门控：knowledge（知识库设置，仅知识库扩展启用时显示）
+// - 其余页签两端一致：模型 / 技能 / 工具与审批（内含审批、联网搜索）/ 记忆 / 扩展 / 系统与维护
 const navItems = [
   { key: 'appearance', label: '外观', desc: '主题与内容布局', icon: Brush },
-  { key: 'models', label: '模型', desc: '对话 / 视觉 / 嵌入 / 重排 + 供应商', icon: Cpu },
-  { key: 'skills', label: '技能', desc: '本机 Skills 管理', icon: MagicStick },
-  { key: 'tools', label: '工具', desc: '受控执行 / 子代理 / 计划模式 / MCP', icon: Connection },
-  { key: 'approval', label: '审批', desc: '敏感操作确认 / 命令白名单 / 沙箱', icon: Lock },
-  { key: 'search', label: '检索', desc: '联网搜索 / 知识库检索参数', icon: Search },
-  { key: 'memory', label: '记忆', desc: '上下文窗口 / 长期记忆 / 项目记忆 / 检查点', icon: Memo },
-  { key: 'desktop', label: '应用设置', desc: '版本更新 / 启动项 / 通知与托盘 / 本机后端', icon: Monitor },
+  { key: 'models', label: '模型', desc: '对话 / 视觉 / 子代理模型 + 供应商', icon: Cpu },
+  { key: 'skills', label: '技能', desc: '本机 Skills 管理 / 索引与沙箱', icon: MagicStick },
+  { key: 'tools', label: '工具与审批', desc: '受控执行 / 审批与安全 / 联网搜索 / 预算 / MCP', icon: Connection },
+  {
+    key: 'knowledge',
+    label: '知识库',
+    desc: '检索参数 / 嵌入与重排模型 / 文档解析',
+    icon: Collection,
+    requiresCapability: 'knowledge_base',
+  },
+  { key: 'memory', label: '认知与学习', desc: '学习与复盘 / 认知库索引 / 技能消化 / 上下文窗口', icon: Memo },
+  { key: 'extensions', label: '扩展', desc: '按需启用知识库 / OCR 等能力', icon: Grid },
+  { key: 'maintenance', label: '系统与维护', desc: '运行自检 / 存储占用 / 保留策略 / 访问令牌', icon: DataBoard },
+  { key: 'desktop', label: '应用设置', desc: '桌面客户端：版本更新 / 启动项 / 快捷键与全局热键 / 通知 / 本机后端', icon: Monitor },
 ]
 
-// 浏览器环境隐藏"应用设置"（仅桌面客户端可用）
+const kbCapabilityOn = computed(() => capabilityEnabled('knowledge_base'))
+
+// 按部署形态（桌面壳 / 网页服务器）与扩展能力过滤页签：
+// - 浏览器访问（网页服务器版）没有桌面壳能力 → 隐藏「应用设置」
+// - 知识库扩展未启用 → 隐藏「知识库」（其设置页不挂载，搜索也不会命中）
 const visibleNavItems = computed(() =>
-  isDesktopShell ? navItems : navItems.filter((item) => item.key !== 'desktop')
+  navItems.filter((item) => {
+    if (item.key === 'desktop' && !isDesktopShell) return false
+    if (item.requiresCapability && !capabilityEnabled(item.requiresCapability)) return false
+    return true
+  })
 )
+watch(kbCapabilityOn, (enabled) => {
+  if (!enabled && activeTab.value === 'knowledge') activeTab.value = 'appearance'
+})
+
+// 顶部部署形态徽标（与设置页能力差异对应）
+const settingsEnvTitle = isDesktopShell
+  ? '桌面客户端：本机后端或远程服务器连接，含托盘 / 热键 / 本地终端 / 自动更新等桌面能力'
+  : '网页服务器版：浏览器访问，不含桌面托盘 / 热键 / 本机终端等桌面壳能力'
+
 
 // ---------------- 外观 ----------------
 // 主题/内容宽度/界面风格的状态与即时应用抽到 composables/useAppearance.js
@@ -277,20 +581,24 @@ provide('settingsAppearance', appearance)
 // 模板里要用布局值：顶层解构 ref，模板自动解包（对象内的 ref 不会）
 const layoutMode = appearance.layoutMode
 
-// 导航项：图标按布局取不同一套，视觉上能区分"我是哪种布局"
-const navRoutes = [
-  { path: '/', label: '知问 ZhiWen', title: '知问 ZhiWen' },
-  { path: '/knowledge', label: '知识库', title: '知识库' },
-  { path: '/runs', label: '运行记录', title: '运行记录' },
-  { path: '/prompts', label: '提示词', title: '提示词' },
+// 导航项：图标按布局取不同一套，视觉上能区分"我是哪种布局"。
+// 可选扩展关闭时（知识库）对应导航项从 navRoutes 过滤掉，图标按 key 查表而非下标。
+const ALL_NAV_ROUTES = [
+  { key: 'chat', path: '/', label: '知问 ZhiWen', title: '知问 ZhiWen' },
+  { key: 'knowledge', path: '/knowledge', label: '知识库', title: '知识库', requiresCapability: 'knowledge_base' },
+  { key: 'runs', path: '/runs', label: '运行记录', title: '运行记录' },
+  { key: 'prompts', path: '/prompts', label: '提示词', title: '提示词' },
 ]
+const navRoutes = computed(() =>
+  ALL_NAV_ROUTES.filter((item) => !item.requiresCapability || capabilityEnabled(item.requiresCapability)),
+)
 const NAV_ICONS = {
-  standard: [ChatDotRound, FolderOpened, DataAnalysis, Operation],
-  rail: [ChatLineRound, Files, TrendCharts, Notebook],
-  island: [ChatDotSquare, Collection, Histogram, EditPen],
-  topbar: [Comment, Folder, DataLine, Tickets],
-  claude: [ChatRound, Document, PieChart, Edit],
-  hermes: [MessageBox, FolderAdd, DataBoard, Management],
+  standard: { chat: ChatDotRound, knowledge: FolderOpened, runs: DataAnalysis, prompts: Operation },
+  rail: { chat: ChatLineRound, knowledge: Files, runs: TrendCharts, prompts: Notebook },
+  island: { chat: ChatDotSquare, knowledge: Collection, runs: Histogram, prompts: EditPen },
+  topbar: { chat: Comment, knowledge: Folder, runs: DataLine, prompts: Tickets },
+  claude: { chat: ChatRound, knowledge: Document, runs: PieChart, prompts: Edit },
+  hermes: { chat: MessageBox, knowledge: FolderAdd, runs: DataBoard, prompts: Management },
 }
 const navIcons = computed(() => NAV_ICONS[appearance.layoutMode.value] || NAV_ICONS.standard)
 const LOGO_ICONS = {
@@ -317,7 +625,66 @@ const { sidebarCollapsed, mergedSidebar } = appearance
 
 // 对话页的侧栏开关在 chat-header 里；其余页面放在设置图标旁
 const appRoute = useRoute()
+const router = useRouter()
 const isChatRoute = computed(() => appRoute.path === '/' || appRoute.name === 'chat')
+
+// 扩展被关闭时（包括在设置页刚切换完）立刻离开受控路由
+watch(
+  () => capabilityEnabled('knowledge_base'),
+  (enabled) => {
+    if (!enabled && (appRoute.path === '/knowledge' || appRoute.path.startsWith('/knowledge/'))) {
+      router.replace('/')
+    }
+  },
+)
+
+watch(
+  () => appRoute.fullPath,
+  () => {
+    mobileNavOpen.value = false
+  },
+)
+
+// ---------------- 全局文档查看器（唯一实例，跨路由共享） ----------------
+// 收起后的悬浮书图标永远指向"最后打开的书"；对话/知识库各自不再挂实例，
+// 否则 keep-alive 下两个实例的悬浮按钮会叠在一起、点到旧的那本。
+const docViewerRef = ref(null)
+provide('docViewerApi', {
+  open: (path, locator = null) => docViewerRef.value?.open?.(path, locator),
+  openLocal: (file, baseDir = '') => docViewerRef.value?.openLocal?.(file, baseDir),
+  close: () => docViewerRef.value?.close?.(),
+})
+
+/** 查看器划选后的「解释/翻译/总结」：统一带到对话页（引用原文 + 范围 + 预填问题） */
+function onViewerAskSelection(payload) {
+  if (!payload?.text) return
+  const intents = {
+    explain: '请解释这段内容',
+    translate: '请翻译这段内容',
+    summarize: '请总结这段内容',
+  }
+  // 桌面壳本地文件是绝对路径，不属于知识库文档范围：只带引用原文，不注入 kb_scope
+  const isLocalSource = /^([a-zA-Z]:[\\/]|[\\/])/.test(String(payload.source || ''))
+  seedChat({
+    quote: {
+      text: payload.text,
+      context: payload.context || '',
+      source: payload.source || '',
+      page: payload.page ?? null,
+    },
+    scope:
+      payload.source && !isLocalSource
+        ? {
+            type: 'doc',
+            value: payload.source,
+            label: payload.source.split('/').pop(),
+          }
+        : null,
+    question: intents[payload.intent] || intents.explain,
+  })
+  docViewerRef.value?.close?.()
+  router.push('/')
+}
 
 /* 收起后的"悬浮展开"改由 JS 控制：
    CSS :hover 版本下，收起按钮就在侧栏内部，按下瞬间仍是 hover 态，
@@ -398,6 +765,8 @@ provide('settingsModel', settingsModel)
 // toolsForm / 保存 / 测试按钮抽到 composables/useSettingsForm.js
 // （工具/审批/检索/记忆四页共用， provide 注入）
 const settingsForm = useSettingsForm(() => loadSettings())
+// 维护面板导入/恢复默认后刷新整份设置快照（含模型面板）
+settingsForm.reloadSettings = loadSettings
 provide('settingsForm', settingsForm)
 // MCP 服务器管理抽到 composables/useMcpServers.js（工具面板经 inject 使用）
 const settingsMcp = useMcpServers()
@@ -406,13 +775,43 @@ provide('settingsMcp', settingsMcp)
 const settingsSkills = useSkillsAdmin()
 provide('settingsSkills', settingsSkills)
 
-// 跨组件打开设置指定标签（如 ChatView 的「管理供应商…」→ 模型面板）
-function openSettingsTab(key = 'models') {
-  activeTab.value = key
+// 跨组件打开设置指定页签（如 ChatView 的「管理供应商…」→ 模型面板）
+// 兼容旧 key：approval → 工具与审批/审批与安全；search → 工具与审批/联网搜索；
+// permissions / rules → 工具与审批/高级选项（原独立「权限与规则」页已并入设置）
+const SETTINGS_TAB_ALIASES = {
+  approval: { key: 'tools', tab: 'approval' },
+  search: { key: 'tools', tab: 'websearch' },
+  permissions: { key: 'tools', tab: 'advanced' },
+  rules: { key: 'tools', tab: 'advanced' },
+}
+// 子页签跳转请求（ToolsPane / KnowledgePane 等监听后切换内部 SettingsSubnav）
+const settingsSubTabRequest = ref({ pane: '', tab: '', seq: 0 })
+provide('settingsSubTabRequest', settingsSubTabRequest)
+function openSettingsTab(key = 'models', subTab = '') {
+  const alias = SETTINGS_TAB_ALIASES[key]
+  let targetKey = alias ? alias.key : key
+  const targetTab = alias ? alias.tab : subTab
+  if (targetKey === 'knowledge' && !capabilityEnabled('knowledge_base')) targetKey = 'extensions'
+  if (targetKey === 'desktop' && !isDesktopShell) targetKey = 'appearance'
+  activeTab.value = targetKey
   settingsVisible.value = true
+  if (targetTab) {
+    settingsSubTabRequest.value = {
+      pane: targetKey,
+      tab: targetTab,
+      seq: settingsSubTabRequest.value.seq + 1,
+    }
+  }
 }
 provide('openSettingsTab', openSettingsTab)
-
+// 设置面板的导航/关闭控制（维护面板体检修复项跳转用）
+provide('settingsControls', {
+  openTab: openSettingsTab,
+  close: () => {
+    requestCloseSettings()
+  },
+  openWhatsNew,
+})
 async function loadSettings() {
   try {
     const snapshot = await getSettings()
@@ -432,6 +831,55 @@ watch(settingsVisible, (visible) => {
   }
 })
 
+// ---------------- 设置弹窗未保存保护 ----------------
+// 工具/审批/检索/记忆/技能/维护面板共用 toolsForm（单一 saveToolsSettings 提交整份表单）
+const settingsDirty = computed(() => settingsForm.toolsDirty.value)
+
+function isDirtyTab(key) {
+  return settingsTabHasDirtyField(key, settingsForm.dirtyKeys?.value || [])
+}
+
+/** 刷新/关闭页面时仍有未保存设置：交给浏览器原生离开确认 */
+function handleBeforeUnload(event) {
+  if (!settingsVisible.value || !settingsDirty.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+function confirmDiscardSettings() {
+  return ElMessageBox.confirm(
+    '有尚未保存的设置修改，关闭后将丢失。是否放弃这些修改？',
+    '未保存的修改',
+    {
+      type: 'warning',
+      confirmButtonText: '放弃修改',
+      cancelButtonText: '继续编辑',
+    },
+  )
+    .then(() => true)
+    .catch(() => false)
+}
+
+/** 自定义关闭按钮：有未保存修改先确认，确认后回滚共享表单草稿再关闭 */
+async function requestCloseSettings() {
+  if (settingsDirty.value) {
+    const ok = await confirmDiscardSettings()
+    if (!ok) return
+    settingsForm.resetToolsForm()
+  }
+  settingsVisible.value = false
+}
+
+/** el-dialog before-close（Esc / 点击遮罩）：与关闭按钮同一套未保存保护 */
+async function handleSettingsBeforeClose(done) {
+  if (settingsDirty.value) {
+    const ok = await confirmDiscardSettings()
+    if (!ok) return
+    settingsForm.resetToolsForm()
+  }
+  done()
+}
+
 // 折叠状态持久化：仅记录用户显式切换（初始窄屏强制值不落盘，见 navCollapsed 声明）
 watch(navCollapsed, (value) => {
   try {
@@ -444,9 +892,23 @@ watch(navCollapsed, (value) => {
 appearance.init()
 
 onMounted(() => {
+  initWhatsNew()
+  startStartupStatusPolling()
   document.addEventListener('pointermove', onDocPointerMove)
   appearance.mount()
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', appearance.applyTheme)
+  mobileMq = window.matchMedia('(max-width: 768px)')
+  syncMobileState(mobileMq.matches)
+  mobileMq.addEventListener('change', onMobileMqChange)
+  window.addEventListener('resize', syncMobileOnResize)
+  window.addEventListener('beforeunload', handleBeforeUnload)
+})
+
+onBeforeUnmount(() => {
+  stopStartupStatusPolling()
+  if (mobileMq) mobileMq.removeEventListener('change', onMobileMqChange)
+  window.removeEventListener('resize', syncMobileOnResize)
+  window.removeEventListener('beforeunload', handleBeforeUnload)
 })
 </script>
 
@@ -458,3 +920,5 @@ onMounted(() => {
 <style src="./styles/inspector.css"></style>
 <style src="./styles/style-signatures.css"></style>
 <style src="./styles/desktop-shell.css"></style>
+<style src="./styles/context-menu.css"></style>
+<style src="./styles/mobile.css"></style>

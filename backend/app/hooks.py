@@ -74,6 +74,8 @@ def _run_one(
     try:
         # 不经过 shell，避免注入/管道副作用；复杂脚本请自行包装成可执行命令
         parts = shlex.split(str(hook.get("command")), posix=False)
+        from .permission.env import build_subprocess_env
+
         proc = subprocess.run(
             parts,
             input=input_json,
@@ -82,6 +84,7 @@ def _run_one(
             timeout=timeout,
             encoding="utf-8",
             errors="replace",
+            env=build_subprocess_env(),
         )
         out = (proc.stdout or "").strip()
         try:

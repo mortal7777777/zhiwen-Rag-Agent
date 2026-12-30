@@ -85,6 +85,103 @@
   color: var(--text-3);
 }
 
+/* 未信任工作区提示：解释只读/逐次确认，并提供一键信任 */
+.inspector-trust {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+}
+
+.inspector-trust-text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--font-2xs);
+  line-height: 1.55;
+  color: var(--warning-text);
+  word-break: break-word;
+}
+
+.inspector-trust .el-button {
+  flex-shrink: 0;
+}
+
+/* 项目分支行（工作区 Git 信息）：紧凑一行，不抢工作区按钮的层级 */
+.inspector-git {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 18px;
+  padding: 0 2px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: var(--font-2xs);
+  color: var(--text-3);
+}
+
+.inspector-git .git-icon {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+
+.git-branch {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.git-tag {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-card-2);
+  color: var(--text-3);
+  line-height: 14px;
+}
+
+.git-dirty {
+  flex-shrink: 0;
+  color: var(--warning-text);
+}
+
+.git-clean {
+  flex-shrink: 0;
+  color: var(--success-text);
+}
+
+.git-sync {
+  flex-shrink: 0;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.git-commit {
+  flex-shrink: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: var(--font-2xs);
+  color: var(--text-3);
+}
+
+.git-muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+}
+
+.git-warn {
+  color: var(--warning-text);
+}
+
 .inspector-tags {
   display: flex;
   align-items: center;
@@ -729,48 +826,108 @@
 }
 
 .ichg-diff {
-  max-height: 260px;
+  max-height: 360px;
   overflow: auto;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
-  background: var(--bg-card-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--code-border);
+  background: var(--code-bg);
+  color: var(--code-fg);
 }
 
 .ichg-line {
   display: flex;
-  gap: 6px;
-  padding: 0 6px;
+  align-items: flex-start;
+  width: max-content;
+  min-width: 100%;
+  min-height: 1.6em;
   font-family: var(--font-mono);
   font-size: var(--font-2xs);
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-all;
+  line-height: 1.6;
+  white-space: pre;
 }
 
 .ichg-line.add {
-  background: var(--success-bg);
-  color: var(--success-text);
+  background: var(--code-add-bg);
 }
 
 .ichg-line.del {
-  background: var(--danger-bg);
-  color: var(--danger-text);
+  background: var(--code-del-bg);
 }
 
 .ichg-line.same {
-  color: var(--text-3);
+  color: var(--code-fg);
+}
+
+.ichg-no {
+  flex: none;
+  width: 32px;
+  padding: 0 6px;
+  text-align: right;
+  color: var(--code-gutter);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
 }
 
 .ichg-sign {
-  flex-shrink: 0;
-  width: 10px;
+  flex: none;
+  width: 16px;
   text-align: center;
   user-select: none;
+  color: var(--code-muted);
+}
+
+.ichg-line.add .ichg-sign {
+  color: var(--code-add-sign);
+}
+
+.ichg-line.del .ichg-sign {
+  color: var(--code-del-sign);
 }
 
 .ichg-text {
   flex: 1;
   min-width: 0;
+  padding-right: 10px;
+  white-space: pre;
+}
+
+/* 改动审查 diff 编译器风格语法着色（固定深色编辑器底，双主题一致） */
+.ichg-text .hl-kw {
+  color: var(--code-kw);
+  font-weight: 600;
+}
+
+.ichg-text .hl-key {
+  color: var(--code-key);
+}
+
+.ichg-text .hl-str {
+  color: var(--code-str);
+}
+
+.ichg-text .hl-num {
+  color: var(--code-num);
+}
+
+.ichg-text .hl-tag {
+  color: var(--code-tag);
+}
+
+.ichg-text .hl-com {
+  color: var(--code-com);
+  font-style: italic;
+}
+
+.ichg-text .hl-fn {
+  color: var(--code-fn);
+}
+
+.ichg-text .hl-attr {
+  color: var(--code-attr);
+}
+
+.ichg-text .hl-lit {
+  color: var(--code-lit);
 }
 
 /* ---------- 上下文 ---------- */
@@ -839,6 +996,16 @@
   background: var(--accent);
 }
 
+.ictx-seg.skills_catalog,
+.ictx-dot.skills_catalog {
+  background: var(--primary-2);
+}
+
+.ictx-seg.kb_inventory,
+.ictx-dot.kb_inventory {
+  background: var(--info);
+}
+
 .ictx-seg.context_injections,
 .ictx-dot.context_injections {
   background: var(--el-color-warning);
@@ -857,7 +1024,14 @@
 .ictx-legend {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
+}
+
+.ictx-legend-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .ictx-legend-row {
@@ -866,6 +1040,53 @@
   gap: 6px;
   font-size: var(--font-2xs);
   color: var(--text-3);
+}
+
+.ictx-legend-sub {
+  padding-left: 13px;
+  font-size: var(--font-2xs);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ictx-kinds {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 2px 13px;
+  padding-left: 8px;
+  border-left: 1px dashed var(--border);
+}
+
+.ictx-kind-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--font-2xs);
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.ictx-kind-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ictx-kind-val {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ictx-hint {
+  font-size: var(--font-2xs);
+  line-height: 1.5;
+  color: var(--text-3);
+  opacity: 0.85;
 }
 
 .ictx-dot {

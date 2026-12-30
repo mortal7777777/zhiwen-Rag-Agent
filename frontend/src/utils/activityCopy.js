@@ -9,7 +9,6 @@
 export const ACTIVITY_COPY = {
   prepare: ['正在翻聊天记录和记忆…', '把资料摆上桌…', '整理工具与文档清单…'],
   thinking: ['琢磨一下…', '推演下一步…', '核对相关依据…', '在脑子里过一遍…'],
-  reasoning: ['想得再深一点…', '拆解问题中…', '梳理推理链…'],
   vision: ['看看这张图…', '读一下图片内容…'],
   answering: ['开始动笔…', '组织语言中…', '把结论写清楚…'],
   finalizing: ['检查引用…', '快好了…', '收个尾…'],
@@ -22,7 +21,11 @@ export const ACTIVITY_COPY = {
 }
 
 export function pickActivityLabel(phase, detail, elapsedSeconds = 0) {
-  if (phase === 'tool' && detail) return detail
+  // 具体明细优先：工具提示（检索什么/读哪个文件）、子代理进度，
+  // 状态条要说"正在做什么"，而不是一直轮换同义短句
+  if (detail && (phase === 'tool' || phase === 'subagent')) {
+    return detail
+  }
   const list = ACTIVITY_COPY[phase]
   if (!list || list.length === 0) return detail || ''
   const index = Math.floor(Math.max(0, Number(elapsedSeconds) || 0) / 8) % list.length

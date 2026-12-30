@@ -54,6 +54,19 @@ check('空选择 = 全库', buildScopeFromSelection([]) === null)
   check('两项标签用顿号连接', scope.label === 'A、B', scope.label)
 }
 
+{
+  const scope = buildScopeFromSelection([
+    { type: 'docs', label: '标签：RAG（2 篇）', paths: ['a.md', 'b.md', 'a.md'] },
+  ])
+  check(
+    '单个文档组选项展开为 docs 范围',
+    scope.type === 'docs' && scope.values.join(',') === 'a.md,b.md',
+    JSON.stringify(scope),
+  )
+  const payload = scopePayloadFromScope(scope)
+  check('文档组 payload 带 values', payload.type === 'docs' && payload.values.length === 2)
+}
+
 check('空 scope payload 为 null', scopePayloadFromScope(null) === null)
 
 if (failures.length) {

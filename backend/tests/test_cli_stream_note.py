@@ -57,3 +57,11 @@ def test_activity_copy_retry_and_plan():
 
     assert "重试" in _activity_copy("retry", "", 0)
     assert _activity_copy("plan", "第 2/5 步 · 核对引用", 0) == "第 2/5 步 · 核对引用"
+
+
+def test_thinking_snippet_takes_latest_line():
+    from cli.stream import _thinking_snippet
+
+    assert _thinking_snippet("第一行\n- 第二行：核对引用") == "第二行：核对引用"
+    assert _thinking_snippet("甲" * 80, 10) == "…" + "甲" * 10
+    assert _thinking_snippet("") == ""

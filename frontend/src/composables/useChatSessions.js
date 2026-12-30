@@ -12,14 +12,17 @@ import { nextTick, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import {
+  batchConversations,
   deleteConversation,
   forkConversation,
   getConversationMessages,
   getTodos,
+  listArchivedConversations,
   listConversations,
   pinConversation,
   renameConversation,
   rewindConversation,
+  updateConversation,
 } from '../api'
 import { mapHistoryMessage } from './useChatUtils'
 
@@ -38,6 +41,10 @@ export function useChatSessions({
   hooks = {},
 }) {
   const sessions = ref([])
+  // B3 会话管理：已归档（软隐藏可恢复）列表 + 批量操作
+  const archivedSessions = ref([])
+  const archivedLoading = ref(false)
+  const archivedLoaded = ref(false)
 
   /** 缓存当前会话消息（LRU：重新插入刷新访问序，超限淘汰最旧）。 */
   function cacheMessages(key) {
@@ -64,12 +71,141 @@ export function useChatSessions({
     drafts.value[currentDraftKey()] = ''
   }
 
-  async function loadSessions() {
+  async function loadSessions({ silent = false } = {}) {
     try {
       sessions.value = await listConversations()
     } catch (error) {
-      ElMessage.error(error.response?.data?.detail || '加载会话失败')
+      // silent：后台轮询用，失败不弹提示（避免每 8 秒一条错误 toast）
+      if (!silent) {
+        ElMessage.error(error.response?.data?.detail || '加载会话失败')
+      }
     }
+  }
+
+  async function loadArchivedSessions({ silent = false } = {}) {
+    archivedLoading.value = true
+    try {
+      const items = await listArchivedConversations()
+      archivedSessions.value = Array.isArray(items) ? items : []
+      archivedLoaded.value = true
+    } catch (error) {
+      if (!silent) {
+        ElMessage.error(error.response?.data?.detail || '加载已归档会话失败')
+      }
+    } finally {
+      archivedLoading.value = false
+    }
+  }
+
+  /** 归档单个会话（软隐藏，可在「已归档」恢复）；运行中的会话先拒绝。 */
+  async function handleArchive(session) {
+    if (!session) return
+    if (hooks.isRunningSession?.(session.id)) {
+      ElMessage.warning('会话正在运行，停止或等待完成后再归档')
+      return
+    }
+    try {
+      const updated = await updateConversation(session.id, { archived: true })
+      if (session.id === activeId.value) {
+        // 归档当前会话：切回新对话（草稿与缓存由 startNewChat 保存）
+        startNewChat()
+      }
+      sessions.value = sessions.value.filter((s) => s.id !== session.id)
+      const archivedItem = updated || { ...session, archived: true, archived_at: new Date().toISOString() }
+      archivedSessions.value = [
+        archivedItem,
+        ...archivedSessions.value.filter((s) => s.id !== session.id),
+      ]
+      archivedLoaded.value = true
+      ElMessage.success(`已归档「${session.title}」，可在「已归档」恢复`)
+    } catch (error) {
+      ElMessage.error(error.response?.data?.detail || '归档失败')
+    }
+  }
+
+  /** 恢复已归档会话：重新进入活动列表并切到该会话。 */
+  async function handleUnarchive(session) {
+    if (!session) return
+    try {
+      await updateConversation(session.id, { archived: false })
+      archivedSessions.value = archivedSessions.value.filter((s) => s.id !== session.id)
+      await loadSessions({ silent: true })
+      ElMessage.success(`已恢复「${session.title}」`)
+    } catch (error) {
+      ElMessage.error(error.response?.data?.detail || '恢复会话失败')
+    }
+  }
+
+  /** 批量归档 / 取消归档 / 删除（删除确认由会话列表弹窗完成）。 */
+  async function handleBatch(action, rawIds) {
+    let ids = [...new Set((rawIds || []).map(Number).filter(Number.isFinite))]
+    if (!ids.length) return
+    if (action === 'archive') {
+      const running = ids.filter((id) => hooks.isRunningSession?.(id))
+      if (running.length) {
+        ids = ids.filter((id) => !running.includes(id))
+        if (!ids.length) {
+          ElMessage.warning('所选会话正在运行，停止或等待完成后再归档')
+          return
+        }
+        ElMessage.info(`已跳过 ${running.length} 个运行中的会话`)
+      }
+    }
+    if (action === 'delete') {
+      for (const id of ids) {
+        try {
+          await hooks.stopSessionProcesses?.(id)
+        } catch {
+          // 停止进程失败不阻塞删除（删除接口会再尝试终止并清理登记）
+        }
+      }
+    }
+    try {
+      const result = await batchConversations(ids, action)
+      const deleted = new Set(result?.deleted || [])
+      const failed = new Set(
+        (result?.results || []).filter((r) => !r.ok).map((r) => r.id),
+      )
+      const okCount = ids.length - failed.size
+      if (action === 'delete') {
+        for (const id of deleted) {
+          sessionMessagesCache.delete(id)
+          delete drafts.value[id]
+          dropSessionUiState(id)
+        }
+        if (activeId.value != null && deleted.has(activeId.value)) {
+          startNewChat()
+        }
+      } else if (action === 'archive') {
+        if (activeId.value != null && ids.includes(activeId.value) && !failed.has(activeId.value)) {
+          startNewChat()
+        }
+        for (const id of ids) {
+          if (!failed.has(id)) sessions.value = sessions.value.filter((s) => s.id !== id)
+        }
+      }
+      await loadSessions({ silent: true })
+      if (action !== 'unarchive' || archivedLoaded.value) {
+        await loadArchivedSessions({ silent: true })
+      }
+      if (action === 'archive') {
+        ElMessage.success(`已归档 ${okCount} 个会话`)
+      } else if (action === 'unarchive') {
+        ElMessage.success(`已恢复 ${okCount} 个会话`)
+      } else if (action === 'delete') {
+        const skipped = result?.skipped_active?.length || 0
+        ElMessage.success(
+          `已删除 ${okCount} 个会话${skipped ? `，跳过 ${skipped} 个运行中` : ''}`,
+        )
+      }
+    } catch (error) {
+      ElMessage.error(error.response?.data?.detail || '批量操作失败')
+    }
+  }
+
+  /** 删除后清理会话相关 UI 状态（作用域缓存等由 onSessionDeleted 钩子处理）。 */
+  function dropSessionUiState(id) {
+    hooks.onSessionDeleted?.(id)
   }
 
   function startNewChat() {
@@ -167,14 +303,59 @@ export function useChatSessions({
   }
 
   async function handleDelete(session) {
+    // 生成中的会话 / 仍有终端或后台进程运行：确认框明确告知会同时停止
+    const running = !!hooks.isRunningSession?.(session.id)
+    let processCount = 0
+    try {
+      processCount = Number(await hooks.countRunningProcesses?.(session.id)) || 0
+    } catch {
+      // 查询失败按无运行进程处理
+    }
+    const reasons = []
+    if (running) reasons.push('正在生成回答')
+    if (processCount > 0) reasons.push(`还有 ${processCount} 个终端/后台进程正在运行`)
+    const hasWork = reasons.length > 0
+    const stopText =
+      running && processCount > 0
+        ? '停止生成与这些进程'
+        : running
+          ? '停止生成'
+          : '停止这些进程'
+    const title = running && processCount > 0
+      ? '删除正在运行的会话'
+      : running
+        ? '删除正在生成的会话'
+        : processCount > 0
+          ? '删除仍有进程运行的会话'
+          : '提示'
     try {
       await ElMessageBox.confirm(
-        `确定删除「${session.title}」吗？其全部对话记录将被删除。`,
-        '提示',
-        { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+        hasWork
+          ? `「${session.title}」${reasons.join('，')}。删除将同时${stopText}，并删除全部对话记录，确定继续吗？`
+          : `确定删除「${session.title}」吗？其全部对话记录将被删除。`,
+        title,
+        {
+          type: 'warning',
+          confirmButtonText: hasWork ? '停止并删除' : '删除',
+          cancelButtonText: '取消',
+        },
       )
     } catch {
       return
+    }
+    if (running) {
+      try {
+        await hooks.stopRunningSession?.(session.id)
+      } catch {
+        // 停止失败不阻塞删除：删除接口会结束该会话
+      }
+    }
+    if (processCount > 0) {
+      try {
+        await hooks.stopSessionProcesses?.(session.id)
+      } catch {
+        // 停止失败不阻塞删除：删除接口会再终止并清理登记
+      }
     }
     try {
       await deleteConversation(session.id)
@@ -262,7 +443,14 @@ export function useChatSessions({
 
   return {
     sessions,
+    archivedSessions,
+    archivedLoading,
+    archivedLoaded,
     loadSessions,
+    loadArchivedSessions,
+    handleArchive,
+    handleUnarchive,
+    handleBatch,
     startNewChat,
     switchSession,
     handleRename,

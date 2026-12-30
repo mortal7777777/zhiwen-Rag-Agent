@@ -36,6 +36,7 @@ const TOOL_LABELS = {
   enter_plan_mode: '进入计划模式',
   exit_plan_mode: '提交计划',
   ask_user_question: '向你提问',
+  memory_read: '读取长期记忆',
   verify: '验证结果',
 }
 
@@ -83,12 +84,25 @@ export function sortSources(sources) {
 
 /** 后端历史消息 → 前端消息对象（含 id：消息级回退要用） */
 export function mapHistoryMessage(m) {
+  const feedback = m.feedback && m.feedback.rating
+    ? {
+        rating: Number(m.feedback.rating) || 0,
+        reason: m.feedback.reason || '',
+        run_id: m.feedback.run_id ?? null,
+      }
+    : null
   return {
     id: m.id,
     role: m.role,
     content: m.content,
     tool_trace: (m.tool_trace || []).map((t) => ({ ...t, _open: false })),
     sources: sortSources(m.sources),
+    // 每轮用量折叠行 / 回答质量反馈（后端消息接口附带）
+    run: m.run || null,
+    feedback,
+    // 学习闭环摘要（最近一条学习记录；轮询更新）
+    learning: m.learning || null,
+    error: null,
     permissions: [],
     todos: [],
     plan: [],
@@ -99,7 +113,9 @@ export function mapHistoryMessage(m) {
 }
 
 export function isFailed(content) {
-  return content && content.startsWith('请求失败')
+  return Boolean(
+    content && /^(请求失败|恢复失败|续跑失败)/.test(String(content)),
+  )
 }
 
 export function formatCheckpointTime(ts) {

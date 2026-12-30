@@ -232,27 +232,9 @@ html[data-layout="topbar"] .app-main {
   }
 }
 
-/* ==================== 聊天页高度补偿 ====================
-   .chat-page 默认按 calc(100vh - 32px) 算（标准布局：上下各 16px）。
-   浮岛把主区内边距加到 20px，顶栏把主区整体下推 72px，都要跟着收，
-   否则会话面板底部会溢出视口。 */
-html[data-layout="island"] .chat-page {
-  height: calc(100vh - 40px);
-}
-
-html[data-layout="topbar"] .chat-page {
-  height: calc(100vh - 100px);
-}
-
-@media (max-width: 768px) {
-  html[data-layout="island"] .chat-page {
-    height: calc(100vh - 24px);
-  }
-
-  html[data-layout="topbar"] .chat-page {
-    height: calc(100vh - 88px);
-  }
-}
+/* 聊天页高度统一由 .chat-page { height: 100% } 跟随 .app-main 的内容盒：
+   桌面标题条、顶栏下推、浮岛/单列布局的内边距都由 flex 容器自动扣除，
+   不在各布局里手算 100vh（手算在桌面壳多出 40px 标题条时会裁掉底部图标）。 */
 /* ==================== Claude 风（claude） ====================
    参考 Claude 桌面端：侧栏与页面同底、贴边无卡片、收起圆角与投影；
    导航是扁平行（选中＝浅底，无渐变条），主区整幅平铺、内容居中。
@@ -278,7 +260,7 @@ html[data-layout="claude"] .logo-mark {
   height: 26px;
   border-radius: 8px;
   background: transparent;
-  color: var(--primary);
+  color: var(--primary-text);
   box-shadow: none;
 }
 
@@ -342,7 +324,6 @@ html[data-layout="claude"] .app-main {
 }
 
 html[data-layout="claude"] .chat-page {
-  height: 100vh;
   gap: 0;
 }
 
@@ -397,12 +378,13 @@ html[data-layout="hermes"] .settings-dialog {
 html[data-layout="claude"] .settings-card,
 html[data-layout="hermes"] .settings-card {
   flex-direction: row;
-  height: min(780px, 88vh);
+  height: min(780px, calc(100vh - 48px));
 }
 
 html[data-layout="claude"] .settings-topbar,
 html[data-layout="hermes"] .settings-topbar {
   flex-direction: column;
+  flex-wrap: nowrap;
   align-items: stretch;
   justify-content: flex-start;
   width: 212px;
@@ -418,10 +400,14 @@ html[data-layout="claude"] .settings-brand {
 
 html[data-layout="claude"] .settings-tabs,
 html[data-layout="hermes"] .settings-tabs {
-  flex: none;
+  flex: 1 1 auto;
+  min-height: 0;
   flex-direction: column;
   justify-content: flex-start;
   gap: 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 0;
 }
 
 html[data-layout="claude"] .settings-tab,
@@ -453,6 +439,37 @@ html[data-layout="hermes"] .settings-close {
 html[data-layout="claude"] .settings-content,
 html[data-layout="hermes"] .settings-content {
   padding: 26px 30px 34px;
+}
+
+/* 搜索栏贴导航列最底部（.settings-tabs 已 flex:1 撑开）
+   图标按钮窄列：搜索框整行铺满 */
+html[data-layout="claude"] .settings-toolbar,
+html[data-layout="hermes"] .settings-toolbar {
+  order: 0;
+  flex: 0 0 auto;
+  width: 100%;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--border);
+}
+
+html[data-layout="claude"] .settings-search-wrap,
+html[data-layout="hermes"] .settings-search-wrap {
+  flex: 0 0 auto;
+  max-width: none;
+  width: 100%;
+}
+
+/* 窄侧栏里结果弹层向上展开、略宽于搜索框（盖在导航列/内容区上方，不裁切） */
+html[data-layout="claude"] .settings-search-results,
+html[data-layout="hermes"] .settings-search-results {
+  top: auto;
+  bottom: calc(100% + 6px);
+  right: auto;
+  width: 300px;
+  max-height: 300px;
 }
 
 /* ==================== Hermes 风（hermes） ====================
@@ -543,10 +560,6 @@ html[data-layout="hermes"] .aside-footer {
 
 html[data-layout="hermes"] .app-main {
   padding: 0 16px 16px;
-}
-
-html[data-layout="hermes"] .chat-page {
-  height: calc(100vh - 16px);
 }
 
 html[data-layout="hermes"] .chat-main {
@@ -698,7 +711,7 @@ html[data-layout="hermes"] .session-search {
 html[data-layout="claude"] .session-group-label,
 html[data-layout="hermes"] .session-group-label {
   padding: 6px 8px 4px;
-  font-size: 11px;
+  font-size: var(--font-2xs);
   font-weight: 600;
   letter-spacing: 0.06em;
   color: var(--text-3);
@@ -1046,4 +1059,16 @@ html[data-sidebar-collapsed="0"] .app-main {
 /* 未合并时插槽常驻但不可见（Teleport 需要目标存在） */
 .nav-session-slot.is-off {
   display: none;
+}
+
+/* 会话内查找（Ctrl+F）命中高亮：CSS Custom Highlight API，不修改 DOM。
+   用固定半透明琥珀色保证深/浅主题都清晰可辨（::highlight 无法读主题令牌的可靠性有限）。 */
+::highlight(rag-find) {
+  background-color: rgba(245, 158, 11, 0.35);
+  color: inherit;
+}
+
+::highlight(rag-find-active) {
+  background-color: rgba(245, 158, 11, 0.85);
+  color: #1f2329;
 }

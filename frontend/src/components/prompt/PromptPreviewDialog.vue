@@ -119,12 +119,12 @@ async function load() {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 18px;
-  font-size: 13px;
+  font-size: var(--font-sm);
   color: var(--el-text-color-regular);
 }
 .pp-sub {
   margin-top: 4px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--el-text-color-secondary);
 }
 .pp-tabs {
@@ -140,12 +140,12 @@ async function load() {
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--font-xs);
   line-height: 1.65;
 }
 .pp-note {
   margin-top: 10px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--el-text-color-secondary);
 }
 </style>

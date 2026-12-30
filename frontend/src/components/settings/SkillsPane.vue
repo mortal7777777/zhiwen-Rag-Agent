@@ -31,7 +31,7 @@
       label="技能设置分组"
     />
 
-    <div class="settings-section" v-show="activeSkillsTab === 'params'">
+    <div class="settings-section" v-show="activeSkillsTab === 'params'" data-subtab="params">
       <div class="settings-label">索引与加载参数</div>
       <el-form label-width="190px" size="small" class="skill-advanced-form">
           <el-form-item label="索引字符预算">
@@ -65,6 +65,10 @@
               :max="3650"
             />
           </el-form-item>
+          <el-form-item label="技能命令沙箱">
+            <el-switch v-model="toolsForm.skill_sandbox_enabled" />
+            <span class="skill-advanced-hint">开启后可在技能页预览并执行 SKILL.md 中的命令，仍受命令白名单与超时限制</span>
+          </el-form-item>
           <el-form-item>
             <el-button
               type="primary"
@@ -78,7 +82,7 @@
         </el-form>
     </div>
 
-    <div class="settings-section" v-show="activeSkillsTab === 'library'">
+    <div class="settings-section" v-show="activeSkillsTab === 'library'" data-subtab="library">
     <div class="skill-filter-row">
       <el-input
         v-model="skillQuery"
@@ -125,7 +129,9 @@
       </span>
     </div>
 
-    <div v-if="skillsLoading" class="skills-loading">加载中…</div>
+    <div v-if="skillsLoading" class="skills-loading" aria-label="加载技能列表">
+      <el-skeleton :rows="5" animated />
+    </div>
     <div v-else-if="!filteredSkills.length" class="skills-empty">没有匹配的技能</div>
     <div v-else class="skill-list">
       <div v-for="s in filteredSkills" :key="s.name" class="skill-item">
@@ -153,6 +159,7 @@
         </div>
         <div class="skill-ops">
           <el-switch v-model="s.enabled" size="small" @change="persistSkills" />
+          <el-button link size="small" @click="openSkillCommands(s)">命令</el-button>
           <template v-if="isAgentSkill(s)">
             <el-button link type="primary" size="small" @click="viewAgentSkill(s)">
               查看
@@ -183,7 +190,7 @@
     </div>
     </div>
 
-    <div class="settings-section" v-show="activeSkillsTab === 'hidden'">
+    <div class="settings-section" v-show="activeSkillsTab === 'hidden'" data-subtab="hidden">
       <div v-if="!hiddenSkills.length" class="skills-empty">没有已移除的技能</div>
       <template v-else>
         <div class="hidden-head">
@@ -217,6 +224,48 @@
         <el-button size="small" @click="agentPreviewVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <!-- 技能命令预览 / 沙箱执行 -->
+    <el-dialog
+      v-model="skillCommandsVisible"
+      :title="`技能命令 · ${skillCommandsName}`"
+      width="640px"
+      append-to-body
+    >
+      <div class="skill-command-hint">
+        从 SKILL.md 代码块提取（最多 8 条）。运行需开启「工具 → 技能沙箱」且命令在白名单内；
+        命令在临时目录执行，有超时限制。
+      </div>
+      <div v-if="skillCommandsLoading" class="skills-loading">读取中…</div>
+      <div v-else-if="!skillCommands.length" class="skills-empty">
+        该技能没有可提取的命令
+      </div>
+      <div v-else class="skill-command-list">
+        <div v-for="(cmd, i) in skillCommands" :key="i" class="skill-command-item">
+          <pre class="skill-command-code">{{ cmd }}</pre>
+          <el-tooltip
+            :disabled="sandboxEnabled"
+            content="先在「工具 → 技能沙箱」开启"
+            placement="top"
+          >
+            <span>
+              <el-button
+                size="small"
+                :disabled="!sandboxEnabled"
+                :loading="runningCommand === cmd"
+                @click="runSkillCmd(cmd)"
+              >
+                运行
+              </el-button>
+            </span>
+          </el-tooltip>
+        </div>
+      </div>
+      <pre v-if="commandOutput" class="skill-command-output">{{ commandOutput }}</pre>
+      <template #footer>
+        <el-button size="small" @click="skillCommandsVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -227,7 +276,10 @@
  * 自创技能预览对话框随本面板走（append-to-body 已传送，不受 v-show 影响）。
  */
 import { computed, inject, ref } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { Hide, MagicStick, Search, Setting } from '@element-plus/icons-vue'
+import { getSkillCommands, runSkillCommand } from '../../api'
 import SettingsSubnav from './SettingsSubnav.vue'
 
 const { toolsForm, toolsSaving, saveToolsSettings } = inject('settingsForm')
@@ -270,6 +322,62 @@ const {
 /** 当前技能设置分组（记忆上次选择由 SettingsSubnav 负责） */
 const activeSkillsTab = ref('library')
 
+// ---------------- 技能命令（预览 / 沙箱执行） ----------------
+
+const skillCommandsVisible = ref(false)
+const skillCommandsName = ref('')
+const skillCommands = ref([])
+const skillCommandsLoading = ref(false)
+const runningCommand = ref('')
+const commandOutput = ref('')
+
+const sandboxEnabled = computed(() => !!toolsForm.value?.skill_sandbox_enabled)
+
+async function openSkillCommands(skill) {
+  skillCommandsVisible.value = true
+  skillCommandsName.value = skill.name
+  skillCommands.value = []
+  commandOutput.value = ''
+  skillCommandsLoading.value = true
+  try {
+    const data = await getSkillCommands(skill.name)
+    skillCommands.value = data.commands || []
+  } catch (error) {
+    ElMessage.error(error.response?.data?.detail || '读取技能命令失败')
+  } finally {
+    skillCommandsLoading.value = false
+  }
+}
+
+async function runSkillCmd(command) {
+  try {
+    await ElMessageBox.confirm(
+      `将在临时目录执行以下命令：\n${command}`,
+      '运行技能命令',
+      { type: 'warning', confirmButtonText: '运行', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  runningCommand.value = command
+  commandOutput.value = ''
+  try {
+    const result = await runSkillCommand(skillCommandsName.value, command)
+    if (result.ok) {
+      commandOutput.value = `退出码 ${result.exit_code ?? 0}\n${result.output || '（无输出）'}`
+      ElMessage.success('命令执行完成')
+    } else {
+      commandOutput.value = `未执行：${result.error || '未知错误'}`
+      ElMessage.warning(result.error || '命令未执行')
+    }
+  } catch (error) {
+    commandOutput.value = `执行失败：${error.response?.data?.detail || error.message}`
+    ElMessage.error(error.response?.data?.detail || '命令执行失败')
+  } finally {
+    runningCommand.value = ''
+  }
+}
+
 const skillTabs = computed(() => [
   {
     key: 'library',
@@ -294,6 +402,52 @@ const skillTabs = computed(() => [
 .skill-advanced-hint {
   margin-left: 10px;
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--font-xs);
+}
+
+.skill-command-hint {
+  margin-bottom: 10px;
+  color: var(--text-3);
+  font-size: var(--font-xs);
+  line-height: 1.6;
+}
+
+.skill-command-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-command-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.skill-command-code {
+  flex: 1;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover, rgba(128, 128, 128, 0.08));
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.skill-command-output {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover, rgba(128, 128, 128, 0.08));
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 220px;
+  overflow: auto;
 }
 </style>

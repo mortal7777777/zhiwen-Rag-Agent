@@ -378,3 +378,36 @@ def test_read_line_ctrl_c_with_text_keeps_input(monkeypatch):
         assert False, "应抛出 Interrupted"
     except c.Interrupted as exc:
         assert exc.had_text is True
+
+
+def test_draft_buffer_type_ahead_edits_in_place():
+    """生成中暂存的键入：字符/退格/回车/光标移动都保留顺序。"""
+    d = cli_input.DraftBuffer()
+    d.feed(cli_input.Key("char", "你"))
+    d.feed(cli_input.Key("char", "好"))
+    d.feed(cli_input.Key("backspace"))
+    d.feed(cli_input.Key("char", "问"))
+    d.feed(cli_input.Key("enter"))
+    d.feed(cli_input.Key("char", "x"))
+    d.feed(cli_input.Key("left"))
+    d.feed(cli_input.Key("char", "!"))
+    assert d.text() == "你问\n!x"
+    assert d.count() == 5
+    assert d.take() == "你问\n!x"
+    assert d.count() == 0
+
+
+def test_key_reader_decodes_utf8_bytes():
+    """Unix 原始字节流按 UTF-8 增量解码，中文键入不拆成乱码。"""
+    import codecs
+    import collections
+    import threading
+
+    r = cli_input.KeyReader.__new__(cli_input.KeyReader)
+    r._cond = threading.Condition()
+    r._items = collections.deque()
+    r._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    r._push_bytes("你好".encode("utf-8"))
+    keys = list(r._items)
+    assert [k.name for k in keys] == ["char", "char"]
+    assert "".join(k.data for k in keys) == "你好"

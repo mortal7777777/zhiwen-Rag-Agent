@@ -1,19 +1,25 @@
-"""数据库引擎与会话管理（SQLAlchemy 2.0 + PyMySQL）。
+"""数据库引擎与会话管理（SQLAlchemy 2.0）。
+
+数据库按配置自动选择方言（2026-12-16 阶段 2A）：
+- 显式配置 MYSQL_URL（或 DB_BACKEND=mysql）→ MySQL（服务端 / Docker / 本机开发）；
+- 未配置（或 DB_BACKEND=sqlite）→ 本地 SQLite：``<data_dir>/zhiwen.db``
+  （桌面基础版自包含，文件库开启 WAL + busy_timeout + check_same_thread=False）。
 
 设计说明：
 - 启动时做一次"尽力连接"：成功则建表并写入种子提示词模板；
 - 连接失败不阻塞服务启动，对话仍可用（仅记忆/模板功能降级），
-  日志中会给出明确的错误提示，方便排查 MYSQL_URL 配置。
+  日志中会给出明确的错误提示，方便排查数据库配置。
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import sys
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine, inspect as sa_inspect, text
+from sqlalchemy import create_engine, event, inspect as sa_inspect, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -27,67 +33,162 @@ engine = None
 SessionLocal: sessionmaker | None = None
 db_ready = False
 
+# SQLite 单写者：写入串行等待上限（秒）。本地单人使用足够；配合 WAL 读不阻塞写。
+SQLITE_BUSY_TIMEOUT_S = 30.0
 
-def init_db() -> bool:
-    """初始化数据库：连接、建表、写入种子模板。失败时返回 False。"""
-    global engine, SessionLocal, db_ready
-    settings = get_settings()
-    engine_options = dict(
+
+def _sqlite_url_for(settings) -> str:
+    """本地 SQLite 数据库文件：``<data_dir>/zhiwen.db``。"""
+    path = Path(settings.data_dir).expanduser().resolve() / "zhiwen.db"
+    return URL.create("sqlite", database=path.as_posix()).render_as_string(
+        hide_password=False
+    )
+
+
+def database_url(settings) -> str:
+    """解析数据库连接串：显式 MYSQL_URL → MySQL；未配置 → 本地 SQLite。"""
+    backend = str(getattr(settings, "db_backend", "") or "").strip().lower()
+    mysql_url = str(getattr(settings, "mysql_url", "") or "").strip()
+    if backend == "sqlite":
+        return _sqlite_url_for(settings)
+    if backend == "mysql":
+        if not mysql_url:
+            raise ValueError("DB_BACKEND=mysql 需要同时配置 MYSQL_URL")
+        return mysql_url
+    if backend:
+        raise ValueError(f"不支持的 DB_BACKEND：{backend}（可选 mysql / sqlite）")
+    if mysql_url:
+        return mysql_url
+    return _sqlite_url_for(settings)
+
+
+def _apply_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+    """每个 SQLite 文件连接：WAL（读写并发）+ busy_timeout + 外键级联。
+
+    WAL 下落盘读不阻塞写；busy_timeout 让并发写等待而不是立即
+    ``database is locked``；foreign_keys=ON 让 ORM 的 ondelete CASCADE 生效。
+    """
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(
+            f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_S * 1000)}"
+        )
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cursor.close()
+
+
+def create_db_engine(url: str):
+    """按方言创建引擎：SQLite 文件库带并发配置与 PRAGMA；MySQL 保持原参数。"""
+    parsed = make_url(url)
+    if parsed.get_backend_name() == "sqlite":
+        database = parsed.database or ""
+        is_memory = database in ("", ":memory:") or str(
+            parsed.query.get("mode", "")
+        ) == "memory"
+        options: dict = {
+            "connect_args": {
+                "check_same_thread": False,
+                "timeout": SQLITE_BUSY_TIMEOUT_S,
+            },
+            "pool_pre_ping": True,
+        }
+        if not is_memory:
+            options.update(pool_recycle=3600, pool_size=5, max_overflow=10)
+        new_engine = create_engine(url, **options)
+        if not is_memory:
+            event.listen(new_engine, "connect", _apply_sqlite_pragmas)
+        return new_engine
+    return create_engine(
+        url,
         pool_pre_ping=True,
         pool_recycle=3600,
         pool_size=5,
         max_overflow=10,
     )
+
+
+def init_db(settings=None) -> bool:
+    """初始化数据库：连接、建表、写入种子模板。失败时返回 False。"""
+    global engine, SessionLocal, db_ready
+    if settings is None:
+        settings = get_settings()
     try:
-        engine = create_engine(settings.mysql_url, **engine_options)
-        with engine.connect() as conn:
+        url = database_url(settings)
+        parsed = make_url(url)
+    except Exception as exc:
+        db_ready = False
+        logger.warning("数据库配置无效，会话记忆/模板功能不可用：%s", exc)
+        return False
+    backend = parsed.get_backend_name()
+    try:
+        if backend == "sqlite":
+            Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
+        new_engine = create_db_engine(url)
+        with new_engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        _activate_engine(engine, settings)
+        _activate_engine(new_engine, settings)
         return True
     except Exception as exc:
-        # 常见原因：数据库还不存在 -> 尝试自动创建
-        try:
-            url = make_url(settings.mysql_url)
-            db_name = url.database
-            if not db_name:
-                raise ValueError("MYSQL_URL 未指定数据库名")
-            if not db_name.replace("_", "").isalnum():
-                raise ValueError(f"数据库名不合法：{db_name}")
-            # 注意：url.set(database=None) 在该版本下不会真正去掉库名，
-            # 必须用 URL.create 显式重建"无库名"的服务级连接串
-            server_url = URL.create(
-                drivername=url.drivername,
-                username=url.username,
-                password=url.password,
-                host=url.host,
-                port=url.port,
-                database=None,
-                query=url.query,
-            )
-            with create_engine(server_url).connect() as conn:
-                conn.execute(
-                    text(
-                        f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-                        "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-                    )
+        if backend == "mysql":
+            # 常见原因：数据库还不存在 -> 尝试自动创建
+            return _init_mysql_create_database(url, settings, exc)
+        db_ready = False
+        logger.warning(
+            "SQLite 初始化失败，会话记忆/模板功能不可用：%s（数据库：%s）",
+            exc,
+            parsed.render_as_string(hide_password=False),
+        )
+        return False
+
+
+def _init_mysql_create_database(url: str, settings, first_exc: Exception) -> bool:
+    """MySQL 连接失败时按原有逻辑自动创建数据库后再激活。"""
+    global engine, SessionLocal, db_ready
+    try:
+        parsed = make_url(url)
+        db_name = parsed.database
+        if not db_name:
+            raise ValueError("MYSQL_URL 未指定数据库名")
+        if not db_name.replace("_", "").isalnum():
+            raise ValueError(f"数据库名不合法：{db_name}")
+        # 注意：url.set(database=None) 在该版本下不会真正去掉库名，
+        # 必须用 URL.create 显式重建"无库名"的服务级连接串
+        server_url = URL.create(
+            drivername=parsed.drivername,
+            username=parsed.username,
+            password=parsed.password,
+            host=parsed.host,
+            port=parsed.port,
+            database=None,
+            query=parsed.query,
+        )
+        with create_engine(server_url).connect() as conn:
+            conn.execute(
+                text(
+                    f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
                 )
-                conn.commit()
-            engine = create_engine(settings.mysql_url, **engine_options)
-            with engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
-            _activate_engine(engine, settings)
-            logger.info("已自动创建数据库 %s 并初始化完成", db_name)
-            return True
-        except Exception as exc2:
-            db_ready = False
-            logger.warning(
-                "MySQL 初始化失败，会话记忆/模板功能不可用。原因：%s。"
-                "若为 Access denied，请确认 MYSQL_URL 使用了正确密码；"
-                "可直接运行 start_backend.ps1，或在 backend/.env.local 中"
-                "写入 MYSQL_URL=mysql+pymysql://root:你的密码@127.0.0.1:3306/rag_assistant?charset=utf8mb4",
-                exc2,
             )
-            return False
+            conn.commit()
+        new_engine = create_db_engine(url)
+        with new_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        _activate_engine(new_engine, settings)
+        logger.info("已自动创建数据库 %s 并初始化完成", db_name)
+        return True
+    except Exception as exc2:
+        db_ready = False
+        logger.warning(
+            "MySQL 初始化失败，会话记忆/模板功能不可用。原因：%s。"
+            "若为 Access denied，请确认 MYSQL_URL 使用了正确密码；"
+            "可直接运行 start_backend.ps1，或在 backend/.env.local 中"
+            "写入 MYSQL_URL=mysql+pymysql://root:你的密码@127.0.0.1:3306/rag_assistant?charset=utf8mb4",
+            exc2,
+        )
+        return False
 
 
 def _activate_engine(new_engine, settings) -> None:
@@ -134,7 +235,12 @@ def _activate_engine(new_engine, settings) -> None:
             refresh_registry(db)
         except Exception as exc:
             logger.warning("子代理类型初始化失败（使用代码默认）：%s", exc)
-    logger.info("MySQL 初始化完成：%s", settings.mysql_url.split("@")[-1])
+    if engine.dialect.name == "sqlite":
+        logger.info("SQLite 初始化完成：%s", engine.url.database)
+    else:
+        logger.info(
+            "%s 初始化完成：%s", engine.dialect.name, str(engine.url).split("@")[-1]
+        )
 
 
 def _migrate(engine) -> list[str]:
@@ -144,8 +250,17 @@ def _migrate(engine) -> list[str]:
     _legacy_migrate_if_unmanaged）。逐条 try：单条 DDL 失败只记录并以
     ERROR 汇总，不阻断启动，但保证"迁移失败没人知道"不会再发生。
     返回失败的标签列表（空 = 全部成功）。
+
+    仅 MySQL 适用（依赖 information_schema）；SQLite 等方言直接跳过
+    （SQLite 本地库由 create_all + Alembic 管理，新建库不存在旧表补列）。
     """
     failures: list[str] = []
+    if engine.dialect.name != "mysql":
+        logger.debug(
+            "非 MySQL 方言（%s）：跳过 MySQL 专属增量补列 _migrate",
+            engine.dialect.name,
+        )
+        return failures
 
     def _ddl(conn, label: str, sql: str) -> None:
         try:
@@ -289,6 +404,10 @@ def _migrate(engine) -> list[str]:
 
 
 def _alembic_versions_dir() -> Path:
+    """alembic/versions 目录：源码布局 backend/alembic/versions；冻结后随包数据。"""
+    if getattr(sys, "frozen", False):
+        bundle = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        return bundle / "alembic" / "versions"
     # database.py 位于 backend/app/db/ → backend/alembic/versions
     return Path(__file__).resolve().parent.parent.parent / "alembic" / "versions"
 
@@ -397,6 +516,26 @@ def _upgrade_alembic_head(engine) -> None:
             os.environ["ALEMBIC_DATABASE_URL"] = saved
 
 
+def _schema_matches_metadata(engine) -> bool:
+    """库中已有表的列是否已覆盖当前模型全部列（用于非 MySQL 旧库直接 stamp head）。"""
+    try:
+        from . import models  # noqa: F401 - 确保 Base.metadata 已注册全部模型
+
+        inspector = sa_inspect(engine)
+        tables = list(Base.metadata.sorted_tables)
+        if not tables:
+            return False
+        for table in tables:
+            if not inspector.has_table(table.name):
+                return False
+            existing = {col["name"] for col in inspector.get_columns(table.name)}
+            if not {col.name for col in table.columns} <= existing:
+                return False
+        return True
+    except Exception:  # noqa: BLE001 - 检测失败按不匹配处理
+        return False
+
+
 def _legacy_migrate_if_unmanaged(engine) -> None:
     """旧库一次性收编进 Alembic（2026-11-19 双轨收敛）。
 
@@ -429,6 +568,15 @@ def _legacy_migrate_if_unmanaged(engine) -> None:
             len(failures),
         )
         return
+    if engine.dialect.name != "mysql" and _schema_matches_metadata(engine):
+        # 非 MySQL 旧库（如 SQLite 早期版本建过表但缺标记）：结构已与当前模型一致，
+        # 直接标 head；否则走基线→upgrade 会重复 ADD COLUMN 报错。
+        try:
+            stamp = _stamp_alembic_head(engine)
+            logger.info("非 MySQL 旧库结构已与当前模型一致，直接写入 Alembic head %s", stamp)
+        except Exception as exc:  # noqa: BLE001 - 标记失败不阻断启动
+            logger.warning("旧库写入 Alembic 标记失败：%s", exc)
+        return
     baseline = _alembic_baseline_revision()
     head = _alembic_head_revision()
     _stamp_alembic_version(engine, baseline)
@@ -450,7 +598,7 @@ def get_db():
     if not db_ready or SessionLocal is None:
         raise HTTPException(
             status_code=503,
-            detail="数据库未连接：请检查 MYSQL_URL 配置后重启服务",
+            detail="数据库未连接：请检查 MYSQL_URL 配置（本地模式检查 data_dir 写权限）后重启服务",
         )
     db = SessionLocal()
     try:
@@ -460,7 +608,7 @@ def get_db():
 
 
 def get_db_optional():
-    """软依赖：DB 未连接时 yield None（普通上传不应因 MySQL 宕机而失效；
+    """软依赖：DB 未连接时 yield None（普通上传不应因数据库宕机而失效；
     只有"同名归档 / 版本管理"这类必须落库的分支再显式报错）。"""
     if not db_ready or SessionLocal is None:
         yield None

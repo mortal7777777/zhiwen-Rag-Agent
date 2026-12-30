@@ -83,11 +83,11 @@ defineProps({
 
 .plan-step.running .plan-step-icon {
   background: var(--bg-active);
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .plan-step.running .plan-step-text {
-  color: var(--primary);
+  color: var(--primary-text);
   font-weight: 600;
 }
 

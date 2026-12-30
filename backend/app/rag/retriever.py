@@ -16,7 +16,7 @@ RRF_K = 60  # RRF 平滑常数：排名越靠前，融合分越高
 
 # 检索代码版本：改检索逻辑时 +1（eval_ragas 检索缓存指纹的一部分，
 # 保证代码改动后评测不会命中旧检索缓存）。
-RETRIEVAL_VERSION = 9
+RETRIEVAL_VERSION = 10
 
 # ---- 书名感知路由（S1，2026-09-11）----
 # 问题含《书名》时，命中该书的候选在跨查询融合中加权（TITLE_BOOST），且在
@@ -244,8 +244,16 @@ def book_scoped_children(
     多本书共享同一问题向量：传入 query_vector 时跳过重复编码。"""
     if query_vector is None:
         query_vector = embeddings.embed_query(question)
-    dense = store.search_vector(query_vector, per_leg, filter_rel_path=rel_path)
-    sparse = store.search_bm25(question, per_leg, filter_rel_path=rel_path)
+    hybrid = getattr(store, "search_hybrid", None)
+    if callable(hybrid):
+        dense, sparse = hybrid(
+            query_vector, question, per_leg, filter_rel_path=rel_path
+        )
+    else:
+        dense = store.search_vector(
+            query_vector, per_leg, filter_rel_path=rel_path
+        )
+        sparse = store.search_bm25(question, per_leg, filter_rel_path=rel_path)
     merged: dict[str, dict] = {}
     for docs in (dense, sparse):
         for rank, doc in enumerate(docs, 1):
@@ -329,12 +337,21 @@ def hybrid_search(
     """
     if query_vector is None:
         query_vector = embeddings.embed_query(question)
-    dense_docs = store.search_vector(
-        query_vector, recall_k, filter_rel_paths=filter_rel_paths
-    )
-    sparse_docs = store.search_bm25(
-        question, recall_k, filter_rel_paths=filter_rel_paths
-    )
+    hybrid = getattr(store, "search_hybrid", None)
+    if callable(hybrid):
+        dense_docs, sparse_docs = hybrid(
+            query_vector,
+            question,
+            recall_k,
+            filter_rel_paths=filter_rel_paths,
+        )
+    else:
+        dense_docs = store.search_vector(
+            query_vector, recall_k, filter_rel_paths=filter_rel_paths
+        )
+        sparse_docs = store.search_bm25(
+            question, recall_k, filter_rel_paths=filter_rel_paths
+        )
 
     merged: dict[str, dict] = {}
     for docs in (dense_docs, sparse_docs):

@@ -87,6 +87,15 @@ DEFAULT_ROOTS = [
 
 
 _SOURCE_PRIORITY = {"codex": 0, "zhiwen": 0.4, "agent": 0.5, "hermes": 1, "claude": 3}
+_SOURCE_LABEL_ORDER = ["codex", "zhiwen", "agent", "hermes", "claude"]
+
+
+def _ordered_sources(sources) -> list[str]:
+    """去重并按固定来源顺序排列（标签/路径/id 渲染确定性的基础）。"""
+    seen = {str(s) for s in sources if s}
+    ordered = [s for s in _SOURCE_LABEL_ORDER if s in seen]
+    ordered.extend(sorted(seen - set(ordered)))
+    return ordered
 
 
 SKIP_NAMES = {
@@ -325,23 +334,48 @@ def _parse_frontmatter(text: str) -> tuple[str, str, list[str], dict]:
         end = text.find("\n---", 3)
         if end != -1:
             block = text[3:end]
-            for line in block.splitlines():
-                if ":" in line:
-                    key, _, value = line.partition(":")
-                    value = value.strip().strip('"\'')
-                    key = key.strip().lower()
-                    if key == "name" and not name:
-                        name = value
-                    elif key in ("description", "desc") and not description:
-                        description = value
-                    elif key in (
-                        "origin",
-                        "created_at",
-                        "when_to_use",
-                        "when_not_to_use",
-                        "platforms",
-                    ) and value:
-                        extra[key] = value
+            block_lines = block.splitlines()
+            i = 0
+            while i < len(block_lines):
+                line = block_lines[i]
+                i += 1
+                if ":" not in line:
+                    continue
+                key, _, raw_value = line.partition(":")
+                key = key.strip().lower()
+                value = raw_value.strip()
+                # YAML 块标量（>- / | 等）：折叠后续缩进行，避免 description 只剩 ">-"
+                if value in (">", ">-", ">+", "|", "|-", "|+"):
+                    style = value[0]
+                    parts: list[str] = []
+                    while i < len(block_lines):
+                        nxt = block_lines[i]
+                        if not nxt.strip():
+                            parts.append("")
+                            i += 1
+                            continue
+                        if not nxt[:1].isspace():
+                            break
+                        parts.append(nxt.strip())
+                        i += 1
+                    value = (
+                        " ".join(p for p in parts if p)
+                        if style == ">"
+                        else "\n".join(parts).strip()
+                    )
+                value = value.strip().strip('"\'')
+                if key == "name" and not name:
+                    name = value
+                elif key in ("description", "desc") and not description:
+                    description = value
+                elif key in (
+                    "origin",
+                    "created_at",
+                    "when_to_use",
+                    "when_not_to_use",
+                    "platforms",
+                ) and value:
+                    extra[key] = value
             tag_match = re.search(r"tags:\s*\[([^\]]*)\]", block)
             if tag_match:
                 tags = [
@@ -402,6 +436,11 @@ def scan_skills(force: bool = False) -> list[dict]:
                         "dir_name": skill_dir.name,
                         "description": description or "暂无描述",
                         "source": source,
+                        # 主来源：始终是单个原始来源值（按 _SOURCE_PRIORITY 胜出），
+                        # 同名多来源合并只改 sources/source_label，不改主来源
+                        "primary_source": source,
+                        "sources": [source],
+                        "source_label": source,
                         "category": category or source,
                         "group": "",
                         "path": str(skill_md),
@@ -416,7 +455,6 @@ def scan_skills(force: bool = False) -> list[dict]:
                         "tags": tags,
                         "origin": extra.get("origin", ""),
                         "created_at": extra.get("created_at", ""),
-                        "sources": [source],
                         "has_commands": bool(
                             re.search(r"```(?:bash|sh|powershell|cmd)", text)
                         ),
@@ -435,18 +473,30 @@ def scan_skills(force: bool = False) -> list[dict]:
                     item["group"] = _group_for(item)
                     key = _norm_name(name)
                     prev = by_name.get(key)
-                    if prev is None or _SOURCE_PRIORITY.get(source, 9) < _SOURCE_PRIORITY.get(
-                        prev["source"], 9
+                    if prev is None:
+                        by_name[key] = item
+                        continue
+                    # 同名技能合并：主来源按原始单值 primary_source 的优先级判定
+                    # （历史 bug：把 prev["source"] 改成 "codex + hermes" 复合串后
+                    # 再查优先级得 9，后续任何来源都"更优先"而整条替换、丢掉旧 sources）。
+                    prev_primary = prev.get("primary_source") or prev["source"]
+                    if _SOURCE_PRIORITY.get(source, 9) < _SOURCE_PRIORITY.get(
+                        prev_primary, 9
                     ):
+                        # 新副本主来源优先级更高：保留旧 sources 并集，主文件换成新副本
+                        merged = list(prev.get("sources") or [prev_primary])
+                        if source not in merged:
+                            merged.append(source)
+                        item["sources"] = _ordered_sources(merged)
+                        item["source_label"] = " + ".join(item["sources"])
                         by_name[key] = item
                     else:
-                        # 同名技能：合并来源标签（如 codex + hermes），保留高优先级副本
-                        if source not in prev["sources"]:
-                            prev["sources"].append(source)
-                            prev["source"] = " + ".join(
-                                s for s in ["codex", "agent", "hermes", "claude"]
-                                if s in prev["sources"]
-                            )
+                        # 保留现有高优先级副本：只把新来源并进 sources（主来源不变）
+                        merged = list(prev.get("sources") or [prev_primary])
+                        if source not in merged:
+                            merged.append(source)
+                        prev["sources"] = _ordered_sources(merged)
+                        prev["source_label"] = " + ".join(prev["sources"])
                 except Exception as exc:
                     logger.warning("解析技能 %s 失败：%s", skill_dir, exc)
 

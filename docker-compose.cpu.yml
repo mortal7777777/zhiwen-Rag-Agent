@@ -1,0 +1,12 @@
+# full 模式的 CPU 覆盖层：不申请 GPU，嵌入/重排走 CPU（慢但可用）。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.full.yml -f docker-compose.cpu.yml up -d
+#
+# 不再需要手动删除 docker-compose.full.yml 里的 deploy.resources：
+# `!reset`（Compose >= 2.24）会把 GPU 预留整段移除。
+# CPU 上关闭 fp16（半精度在 CPU 上通常更慢且部分算子不支持）。
+services:
+  backend:
+    deploy: !reset null
+    environment:
+      EMBEDDING_FP16: "0"

@@ -91,6 +91,76 @@ def test_expand_missing_file_is_ignored(monkeypatch, tmp_path):
     assert ids == [] and images == []
 
 
+def test_double_esc_window():
+    assert input_mod.double_esc_clears(0.0, 10.0) == (False, 10.0)
+    assert input_mod.double_esc_clears(10.0, 10.5) == (True, 0.0)
+    assert input_mod.double_esc_clears(10.0, 11.5) == (False, 11.5)
+
+
+def test_run_shell_uses_resolved_backend_shell(monkeypatch, capsys):
+    calls = []
+
+    class _Proc:
+        returncode = 0
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return _Proc()
+
+    monkeypatch.setattr(
+        commands,
+        "resolve_shell",
+        lambda base: {"backend": "gitbash", "path": "C:/Git/bin/bash.exe"},
+    )
+    monkeypatch.setattr(commands.subprocess, "run", fake_run)
+    commands.run_shell("echo hi", base_url="http://x")
+    assert calls[-1] == (["C:/Git/bin/bash.exe", "-c", "echo hi"], {"timeout": 300})
+    assert "[gitbash]" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        commands, "resolve_shell", lambda base: {"backend": "default", "path": ""}
+    )
+    commands.run_shell("echo hi")
+    cmd, kwargs = calls[-1]
+    assert cmd == "echo hi" and kwargs.get("shell") is True
+    out = capsys.readouterr().out
+    assert ("[cmd]" in out) or ("[sh]" in out)
+
+
+def test_run_shell_reports_missing_shell(monkeypatch, capsys):
+    monkeypatch.setattr(
+        commands, "resolve_shell", lambda base: {"backend": "missing", "path": ""}
+    )
+    monkeypatch.setattr(
+        commands.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应执行")),
+    )
+    commands.run_shell("echo hi")
+    assert "未找到" in capsys.readouterr().out
+
+
+def test_resolve_shell_prefers_backend_health(monkeypatch):
+    monkeypatch.setattr(
+        commands,
+        "http_json",
+        lambda *a, **k: {
+            "shell": {"backend": "wsl", "path": "C:/Windows/System32/wsl.exe"}
+        },
+    )
+    assert commands.resolve_shell("http://x")["backend"] == "wsl"
+
+    monkeypatch.setattr(
+        commands,
+        "http_json",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")),
+    )
+    monkeypatch.setattr(
+        commands, "_detect_local_shell", lambda choice="auto": {"backend": "default"}
+    )
+    assert commands.resolve_shell("http://x")["backend"] == "default"
+
+
 def test_command_menu_replaces_whole_token_with_meta():
     candidates = completion_candidates("/mo")
     match = next(item for item in candidates if item[0] == "/model")
@@ -384,3 +454,60 @@ def test_export_conversation_writes_markdown(monkeypatch, tmp_path):
     assert "## 助手\n\n答一下" in text
     assert "docs/a.md · p.2" in text
     assert "隐藏" not in text
+
+
+def test_toolbar_shows_status_row(monkeypatch):
+    import prompt_toolkit.application as pt_app
+
+    class _Buf:
+        text = ""
+
+    class _App:
+        current_buffer = _Buf()
+
+    monkeypatch.setattr(pt_app, "get_app", lambda: _App())
+    input_mod.STATUS["text"] = "模型 x · 会话 1"
+    try:
+        lines = input_mod._toolbar_text()
+        assert ("class:tbstatus", " 模型 x · 会话 1\n") in lines
+    finally:
+        input_mod.STATUS["text"] = ""
+
+
+def test_complete_theme_and_icons_args():
+    assert input_mod.complete("/theme l") == (["light"], "ight")
+    assert input_mod.complete("/icons a") == (["ascii"], "scii")
+
+
+def test_command_aliases_and_extra_arg_completion():
+    assert input_mod.resolve_command("/q") == "/exit"
+    assert input_mod.resolve_command("/s") == "/status"
+    assert input_mod.resolve_command("/tools") == "/tools"
+    assert input_mod.complete("/export j") == (["json"], "son")
+    assert input_mod.complete("/verbose of") == (["off"], "f")
+
+
+def test_exact_alias_wins_over_prefix_menu():
+    # /s 同时是 /sandbox /skills /status 的前缀，回车应按别名执行 /status
+    assert input_mod.selected_command("/s") == "/s"
+    assert input_mod.selected_command("/sa") == "/sandbox"
+    assert input_mod.menu_matches("/s") == []
+    assert input_mod.complete("/s") == ([], "")
+
+
+def test_auto_suggest_shows_theme_arg_ghost():
+    import asyncio
+
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.document import Document
+
+    sug = input_mod.CmdAutoSuggest()
+    for text, ghost in (("/theme l", "ight"), ("/icons a", "scii"), ("/mo", "del")):
+        doc = Document(text, len(text))
+        suggestion = sug.get_suggestion(Buffer(), doc)
+        assert suggestion is not None and suggestion.text == ghost
+    # prompt_toolkit 异步路径也不能缺
+    result = asyncio.run(
+        sug.get_suggestion_async(Buffer(), Document("/theme l", 8))
+    )
+    assert result is not None and result.text == "ight"

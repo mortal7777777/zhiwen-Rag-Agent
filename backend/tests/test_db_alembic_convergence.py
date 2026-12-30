@@ -17,7 +17,7 @@ from sqlalchemy import create_engine, inspect as sa_inspect, text
 from app.db import database
 
 BASELINE = "6018474f2912"
-HEAD = "c4d8e2f1a6b3"  # conversations.forked_from_*（6.9）；上一版 9c1f2a7b4d6e
+HEAD = "c3e5a7b9d1f2"  # P2-13 learning_records llm_ms/llm_tokens（上一版 a7c9d1e3f5b2 learning loop v2）
 
 
 def test_alembic_revisions_parse():
@@ -120,6 +120,18 @@ def test_legacy_file_sqlite_real_upgrade_adds_pinned(monkeypatch, tmp_path):
     assert "pinned" in columns
     # 6.9：fork 来源列也由 revision 补齐（旧库收编路径不能漏）
     assert {"forked_from_conversation_id", "forked_from_message_id"} <= columns
+    # 2026-11-26：会话交接列同样由 revision 补齐（含 collected_at）
+    assert {
+        "parent_conversation_id",
+        "handoff_kind",
+        "handoff_status",
+        "handoff_brief",
+        "handoff_recap",
+        "handoff_depth",
+        "handoff_run_id",
+        "handoff_completed_at",
+        "handoff_collected_at",
+    } <= columns
     # 已收编：再次调用走管理路径（不重复补列）
     calls = {"migrate": 0}
     monkeypatch.setattr(database, "_migrate", lambda engine: calls.__setitem__("migrate", calls["migrate"] + 1) or [])

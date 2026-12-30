@@ -60,6 +60,11 @@ class _FakeService:
     def ensure_index(self):
         self.ensured += 1
 
+    def start_background_ingest(self, reason: str = "manual"):
+        # 刷新端点改为后台任务：启动即返回，进度走 health.ingest
+        self.ensured += 1
+        return {"started": True, "reason": reason}
+
 
 def test_index_health_diffs_manifest_and_directory(tmp_path):
     manifest = tmp_path / "manifest.json"
@@ -95,6 +100,22 @@ def test_index_health_clean_state(tmp_path):
     assert health["added_count"] == health["changed_count"] == health["missing_count"] == 0
 
 
+def test_index_health_does_not_lazy_load_embeddings(tmp_path):
+    """健康检查只读已加载实例：否则空闲释放后每个轮询都会把 BGE 拉回显存。"""
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+
+    class _NoLoad(_FakeService):
+        @property
+        def embeddings(self):
+            raise AssertionError("index_health 不应触发 BGE 懒加载")
+
+    svc = _NoLoad(old={"a.md": "h1"}, current={"a.md": "h1"}, manifest=manifest)
+    svc._embeddings = None
+    health = svc.index_health()
+    assert health["current_files"] == 1
+
+
 def test_index_health_endpoint_and_refresh(tmp_path):
     manifest = tmp_path / "manifest.json"
     manifest.write_text("{}", encoding="utf-8")
@@ -107,3 +128,21 @@ def test_index_health_endpoint_and_refresh(tmp_path):
     out = refresh_index_endpoint(svc)
     assert svc.ensured == 1
     assert out["current_files"] == 1
+
+
+def test_refresh_rejects_during_background_rebuild(tmp_path):
+    """重建持锁时刷新返回 409，不再静默 200 假成功。"""
+    import pytest
+    from fastapi import HTTPException
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    svc = _FakeService(old={"a.md": "h1"}, current={"a.md": "h1"}, manifest=manifest)
+    svc.start_background_ingest = lambda reason="manual": {
+        "started": False,
+        "skip_reason": "index_busy",
+    }
+    with pytest.raises(HTTPException) as exc:
+        refresh_index_endpoint(svc)
+    assert exc.value.status_code == 409
+    assert "重建" in str(exc.value.detail)

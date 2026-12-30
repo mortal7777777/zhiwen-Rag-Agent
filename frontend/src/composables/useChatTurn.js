@@ -9,10 +9,12 @@ import { useTypewriter } from './useTypewriter'
 
 export function useChatTurn({ scrollToBottom }) {
   // reactive：runId 由 SSE session 事件写入，子代理取消按钮要能响应变化
+  // conversationId：本轮所属会话（切到别的会话后，后台流仍写回发起会话缓存）
   const turn = reactive({
     streamMsg: null,
     abortController: null,
     runId: null,
+    conversationId: null,
   })
 
   const typewriter = useTypewriter({

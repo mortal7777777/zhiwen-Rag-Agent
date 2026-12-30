@@ -30,3 +30,11 @@ dbg*.py
 dump*.py
 aux2.py
 *.log
+
+# 大体积非构建资产：不排除会让每次 build 通过 API 传输数 GB 上下文
+benchmarks
+desktop
+scratch
+backups
+data_versions
+*.dmp

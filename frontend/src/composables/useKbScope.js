@@ -6,7 +6,14 @@
  * 多选时发送 type=docs + 展开后的相对路径列表。
  */
 import { computed, ref } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { listDocuments } from '../api'
+import {
+  UNCATEGORIZED,
+  collectCategoryStats,
+  collectTagStats,
+  filterDocuments,
+} from '../utils/kbFilters'
 import {
   buildScopeFromSelection,
   scopePayloadFromScope,
@@ -18,6 +25,9 @@ export function useKbScope() {
   const scopeQuery = ref('')
   const scopeDraft = ref([])
   const scopeDocs = ref([])
+  // 分类/标签快捷缩小：勾选文档列表随之过滤；不勾任何文档时按整组选中
+  const scopeCategory = ref('')
+  const scopeTags = ref([])
   let scopeDocsPromise = null
 
   /** 文档列表按需加载（范围弹窗与输入框 @ 引用共用，只请求一次）。 */
@@ -61,7 +71,7 @@ export function useKbScope() {
 
   const scopeOptions = computed(() => {
     const groups = new Map()
-    for (const doc of scopeDocs.value) {
+    for (const doc of scopeFilteredDocs.value) {
       const stem = String(doc.name || '').replace(/\.[^.]+$/, '')
       if (!stem) continue
       if (!groups.has(stem)) groups.set(stem, [])
@@ -93,6 +103,28 @@ export function useKbScope() {
     return options.sort((a, b) => a.label.localeCompare(b.label, 'zh'))
   })
 
+  /** 分类/标签筛选后的文档（勾选列表与「整组选中」共用） */
+  const scopeFilteredDocs = computed(() =>
+    filterDocuments(scopeDocs.value, {
+      category: scopeCategory.value,
+      tags: scopeTags.value,
+    }),
+  )
+
+  const scopeCategories = computed(() =>
+    collectCategoryStats(scopeDocs.value).filter((c) => c.value !== UNCATEGORIZED),
+  )
+
+  const scopeTagOptions = computed(() => collectTagStats(scopeDocs.value))
+
+  /** 筛选条件的展示名与命中数量 */
+  const scopeFilterLabel = computed(() => {
+    const parts = []
+    if (scopeCategory.value) parts.push(`分类：${scopeCategory.value}`)
+    if (scopeTags.value.length) parts.push(`标签：${scopeTags.value.join('、')}`)
+    return `${parts.join(' · ') || '筛选结果'}（${scopeFilteredDocs.value.length} 篇）`
+  })
+
   const filteredScopeOptions = computed(() => {
     const q = scopeQuery.value.trim().toLowerCase()
     if (!q) return scopeOptions.value
@@ -111,9 +143,38 @@ export function useKbScope() {
     const selected = scopeOptions.value.filter((opt) =>
       scopeDraft.value.includes(opt.key),
     )
-    kbScope.value = buildScopeFromSelection(selected)
+    if (selected.length) {
+      kbScope.value = buildScopeFromSelection(selected)
+    } else if (scopeCategory.value || scopeTags.value.length) {
+      // 没勾具体文档时，整组（分类/标签命中的全部文档）作为本轮范围
+      const docs = scopeFilteredDocs.value
+      if (!docs.length) {
+        ElMessage.warning('当前分类/标签下没有文档，请调整筛选条件')
+        return
+      }
+      kbScope.value = buildScopeFromSelection([
+        {
+          type: 'docs',
+          label: scopeFilterLabel.value,
+          paths: docs.map((doc) => doc.relative_path),
+        },
+      ])
+    } else {
+      kbScope.value = null
+    }
     scopeDialogVisible.value = false
     scopeQuery.value = ''
+  }
+
+  function clearScopeFilters() {
+    scopeCategory.value = ''
+    scopeTags.value = []
+    scopeDraft.value = []
+  }
+
+  /** 分类/标签变化时清空已勾文档：列表已换组，旧勾选不应继续优先 */
+  function clearScopeDocDraft() {
+    scopeDraft.value = []
   }
 
   function clearScope() {
@@ -169,11 +230,19 @@ export function useKbScope() {
     scopeDialogVisible,
     scopeQuery,
     scopeDraft,
+    scopeCategory,
+    scopeTags,
+    scopeCategories,
+    scopeTagOptions,
+    scopeFilteredDocs,
+    scopeFilterLabel,
     filteredScopeOptions,
     openScopeDialog,
     ensureScopeDocs,
     addDocPaths,
     clearDraft,
+    clearScopeFilters,
+    clearScopeDocDraft,
     applyScope,
     clearScope,
     scopePayload,

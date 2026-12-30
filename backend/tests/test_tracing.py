@@ -45,3 +45,24 @@ def test_langchain_usage_metadata_cache_read():
     s = collector.summary()
     assert s["cache_hit_tokens"] == 750
     assert s["cache_miss_tokens"] == 250
+
+
+def test_raw_anthropic_usage_cache_creation_is_miss_not_hit():
+    """Anthropic 原始 usage：input_tokens 不含缓存，cache_creation 是写缓存不是命中。
+
+    旧实现把 read+creation 都计 hit、miss 按 input_tokens-hit 反推得 0 →
+    命中率虚高到 100%，且 hit+miss != 总输入。
+    """
+    collector = get_usage_collector()
+    collector.reset()
+    collector.add_cache_usage(
+        {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 750,
+            "cache_creation_input_tokens": 150,
+        }
+    )
+    s = collector.summary()
+    assert s["cache_hit_tokens"] == 750
+    assert s["cache_miss_tokens"] == 250  # 100 未缓存 + 150 缓存写入

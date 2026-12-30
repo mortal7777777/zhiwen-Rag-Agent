@@ -105,22 +105,45 @@ export function useAttachments() {
     if (files.length) routeAttachedFiles(files)
   }
 
-  /** 支持在输入框直接 Ctrl+V 粘贴截图/图片，或从资源管理器复制文件 */
+  /**
+   * 输入框 Ctrl+V：支持粘贴截图/图片与资源管理器复制的文件。
+   * 图片只取一张：剪贴板可能同时带多份图片或同一图片的多种表示（截图 / 富文本配图 / items 与
+   * files 重复给出），全收会一次粘上多张；改为只附加最近一次粘贴的那张图片。
+   * 文档（非图片）仍按原有逻辑全部上传，并按 name+size+lastModified 去重。
+   */
   function onPaste(event) {
-    const items = event.clipboardData?.items || []
-    const files = []
-    for (const item of items) {
+    const clipboard = event.clipboardData
+    if (!clipboard) return
+    const images = []
+    const docs = []
+    for (const item of clipboard.items || []) {
       if (item.kind !== 'file') continue
       const file = item.getAsFile()
-      if (file) files.push(file)
+      if (!file) continue
+      const isImage = (item.type || file.type || '').startsWith('image/')
+      if (isImage) {
+        if (!images.length) images.push(file)
+        continue
+      }
+      docs.push(file)
     }
-    for (const file of event.clipboardData?.files || []) {
-      if (!files.includes(file)) files.push(file)
+    const docKey = (file) => `${file.name}|${file.size}|${file.lastModified}`
+    const seenDocs = new Set(docs.map(docKey))
+    for (const file of clipboard.files || []) {
+      const isImage = !!file.type && file.type.startsWith('image/')
+      if (isImage) {
+        if (!images.length) images.push(file)
+        continue
+      }
+      const key = docKey(file)
+      if (seenDocs.has(key)) continue
+      seenDocs.add(key)
+      docs.push(file)
     }
-    if (files.length) {
-      event.preventDefault()
-      routeAttachedFiles(files)
-    }
+    if (!images.length && !docs.length) return
+    event.preventDefault()
+    if (images.length) addImageFiles(images)
+    if (docs.length) uploadAttachments(docs)
   }
 
   async function removeAttachment(file) {

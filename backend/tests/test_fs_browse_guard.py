@@ -38,19 +38,25 @@ def test_public_peer_cannot_spoof_x_real_ip():
     assert not _client_is_local(_req("8.8.8.8", {"X-Real-IP": "127.0.0.1"}))
 
 
-def test_require_local_or_token_blocks_remote_when_token_unset(monkeypatch):
-    from types import SimpleNamespace
+def test_require_local_or_token_requires_token_not_loopback():
+    """C3：loopback 不再可信——没有有效令牌一律 401，带令牌任意来源放行。"""
     import pytest
     from fastapi import HTTPException
-    import app.config as cfg_mod
+
+    from app import api_auth
     from app.api.fs import require_local_or_token
 
-    monkeypatch.setattr(cfg_mod, "get_settings", lambda: SimpleNamespace(api_token=""))
-    require_local_or_token(_req("127.0.0.1"))
-    with pytest.raises(HTTPException) as exc:
-        require_local_or_token(_req("192.168.1.50"))
-    assert exc.value.status_code == 403
+    for host in ("127.0.0.1", "192.168.1.50"):
+        with pytest.raises(HTTPException) as exc:
+            require_local_or_token(_req(host))
+        assert exc.value.status_code == 401
 
-    monkeypatch.setattr(cfg_mod, "get_settings", lambda: SimpleNamespace(api_token="secret"))
-    require_local_or_token(_req("192.168.1.50"))
+    token = api_auth.get_active_token()
+    assert token
+    headers = {"Authorization": f"Bearer {token}"}
+    require_local_or_token(_req("127.0.0.1", headers))
+    require_local_or_token(_req("192.168.1.50", headers))
+    with pytest.raises(HTTPException) as exc:
+        require_local_or_token(_req("127.0.0.1", {"Authorization": "Bearer wrong"}))
+    assert exc.value.status_code == 401
 

@@ -47,3 +47,21 @@ def test_expand_plugin_skill_root_picks_numeric_latest(tmp_path, monkeypatch):
     monkeypatch.setattr(scan_mod.os.path, "expanduser", lambda _p: str(tmp_path))
     picked = scan_mod._expand_plugin_skill_root("ecc/*/*/skills")
     assert "2.10.0" in picked
+
+
+def test_parse_frontmatter_unfolds_block_description():
+    from app.skills.scan import _parse_frontmatter
+
+    text = (
+        "---\n"
+        "name: folded-skill\n"
+        "description: >-\n"
+        "  First part of the description\n"
+        "  that wraps onto a second line.\n"
+        "version: 1.2.3\n"
+        "---\n\n# Body\n"
+    )
+    name, desc, tags, extra = _parse_frontmatter(text)
+    assert name == "folded-skill"
+    assert desc == "First part of the description that wraps onto a second line."
+    assert not desc.startswith(">")

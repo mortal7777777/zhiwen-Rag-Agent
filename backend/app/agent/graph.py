@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from langgraph.graph import END, START, StateGraph
@@ -19,6 +20,11 @@ from .nodes.subagent import (
     _subagent_node,
 )
 from .nodes.tools import _tools_node
+
+# 并行 Send 分支（多个 subagent 同时进 _timed_node）共享同一个 runtime 字典：
+# timings 的读-改-写必须加锁，否则并发 += 会丢更新（P2-15）。
+_TIMINGS_LOCK = threading.Lock()
+
 
 # ==== 函数体（原文）====
 def _route_after_agent(state: AgentState, runtime) -> str:
@@ -57,15 +63,19 @@ def _timed_node(name: str, fn):
         if rt is None:
             rt = {}
             state["runtime"] = rt
-        timings = rt.setdefault("timings", {})
+        rt.setdefault("timings", {})
         t0 = time.perf_counter()
         try:
             return fn(state, runtime)
         finally:
-            timings[f"{name}_ms"] = (
-                timings.get(f"{name}_ms", 0)
-                + round((time.perf_counter() - t0) * 1000)
-            )
+            elapsed = round((time.perf_counter() - t0) * 1000)
+            # 锁内重新取 runtime/timings：并行分支可能已换入/并发改写
+            with _TIMINGS_LOCK:
+                cur_rt = state.get("runtime")
+                if not isinstance(cur_rt, dict):
+                    cur_rt = rt
+                timings = cur_rt.setdefault("timings", {})
+                timings[f"{name}_ms"] = timings.get(f"{name}_ms", 0) + elapsed
 
     return wrapped
 

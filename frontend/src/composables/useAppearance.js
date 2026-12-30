@@ -20,6 +20,7 @@ const GROUP_WS_KEY = 'rag_group_sessions_by_workspace'
 
 export function useAppearance() {
   const theme = ref('system')
+  // 内容宽度：默认全宽（自适应铺满，窄窗口/分栏自动收缩）；可选像素上限档位
   const contentWidth = ref('100%')
   const styleMode = ref('default')
   const layoutMode = ref('standard')
@@ -50,6 +51,7 @@ export function useAppearance() {
   /** 字体同理：auto 时由 theme.css 按 data-style 解析成该风格的默认字体。 */
   function applyFont() {
     document.documentElement.dataset.font = fontMode.value
+    syncDesktopTitlebar()
   }
 
   /** split = 导航与会话列表两条栏；merged = 合成一条（导轨 + 列表贴身）。 */
@@ -76,15 +78,48 @@ export function useAppearance() {
     syncDesktopTitlebar()
   }
 
-  /** 桌面端隐藏式标题栏：把当前主题实际的底色/符号色同步给主进程（浏览器 no-op）。 */
+  // 启动页 / 原生标题栏与主界面共用同一组实际 token，避免启动器维护第二套配色
+  const DESKTOP_APPEARANCE_VARS = [
+    '--bg-app', '--bg-sidebar', '--bg-panel', '--bg-chat', '--bg-card', '--bg-card-2',
+    '--border', '--border-strong', '--text-1', '--text-2', '--text-3',
+    '--primary', '--primary-text', '--primary-grad', '--primary-solid', '--primary-soft',
+    '--text-on-brand', '--radius-sm', '--radius-md', '--radius-lg', '--shadow-soft',
+    '--shadow-pop', '--font-ui', '--font-display', '--font-mono', '--success',
+    '--success-text', '--warning', '--warning-text', '--warning-bg', '--warning-border',
+    '--danger', '--danger-text', '--danger-bg', '--danger-border', '--focus-ring',
+  ]
+
+  /** 桌面端隐藏式标题栏 + 启动器外观快照：把当前主题实际的底色/符号色同步给主进程（浏览器 no-op）。 */
   function syncDesktopTitlebar() {
     try {
       const shell = typeof window !== 'undefined' ? window.zhiwenShell : undefined
-      if (!shell || typeof shell.setTitleBarTheme !== 'function') return
+      if (!shell) return
+      if (typeof shell.setTitleBarTheme !== 'function' && typeof shell.setAppearance !== 'function') return
       const styles = getComputedStyle(document.documentElement)
-      const color = styles.getPropertyValue('--bg-app').trim()
-      const symbolColor = styles.getPropertyValue('--text-2').trim()
-      if (color) shell.setTitleBarTheme({ color, symbolColor })
+      const vars = {}
+      for (const name of DESKTOP_APPEARANCE_VARS) {
+        const value = styles.getPropertyValue(name).trim()
+        if (value) vars[name] = value
+      }
+      const color = (vars['--bg-app'] || '').trim()
+      const symbolColor = (vars['--text-2'] || '').trim()
+      if (color && typeof shell.setTitleBarTheme === 'function') {
+        shell.setTitleBarTheme({ color, symbolColor })
+      }
+      if (typeof shell.setAppearance === 'function') {
+        const dark =
+          document.documentElement.dataset.theme === 'dark' ||
+          document.documentElement.classList.contains('dark')
+        shell.setAppearance({
+          theme: theme.value,
+          resolvedTheme: dark ? 'dark' : 'light',
+          style: styleMode.value,
+          font: fontMode.value,
+          color,
+          symbolColor,
+          vars,
+        })
+      }
     } catch {
       // 非桌面环境忽略
     }
@@ -152,15 +187,23 @@ export function useAppearance() {
       // 默认开启的布尔项：只有显式存过 '0' 才关闭
       groupSessionsByWorkspace.value = localStorage.getItem(GROUP_WS_KEY) !== '0'
       const savedWidth = localStorage.getItem(WIDTH_KEY)
-      // 旧版 px 档位迁移到按比例档位；旧默认（70% / 1200px）归位到全宽
+      // 2026-11-26：档位从"按比例"改为"按像素上限"。
+      // 2026-12-19：旧默认 70% / 1200px 在当时就是映射到全宽的，不能再映射成
+      // 720px（用户没动过设置却突然被收窄成居中小列）；其余旧值就近迁移。
       const legacyMap = {
-        '960px': '55%',
-        '1440px': '85%',
+        '1440px': '960px',
         none: '100%',
         '1200px': '100%',
+        '55%': '560px',
         '70%': '100%',
+        '85%': '960px',
+        '640px': '560px',
+        '820px': '720px',
+        '1100px': '960px',
       }
-      contentWidth.value = legacyMap[savedWidth] || savedWidth || '100%'
+      const mappedWidth = legacyMap[savedWidth] || savedWidth
+      const validWidths = ['560px', '720px', '960px', '100%']
+      contentWidth.value = validWidths.includes(mappedWidth) ? mappedWidth : '100%'
     } catch {
       // ignore
     }

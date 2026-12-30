@@ -13,11 +13,22 @@ from langgraph.types import Send
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from ...capabilities import capability_enabled
 from ...llm_text import extract_thinking_blocks, message_text
 from ...prompt_safety import UNTRUSTED_NOTE
 from ...runtime_config import effective, effective_or
+from ...tool_output import prepare_tool_result_output
 
 logger = logging.getLogger(__name__)
+from ..search_budget import (
+    SEARCH_TOOL_NAMES,
+    apply_search_budget,
+    budget_exhausted_result,
+    current_search_calls,
+    extend_search_budget_for_subtasks,
+    refund_search_slot,
+    reserve_search_slot,
+)
 from ..state import AgentState, EventBus
 from ..utils import (
     _XML_TOOL_MARKERS,
@@ -79,12 +90,10 @@ _EXECUTE_ALIASES = {"execute", "write", "bash", "command", "run"}
 DISPATCH_ARGS_EXAMPLE = 'dispatch_subtasks({"task": "...", "mode": "explore|research|review|execute", "profile": "可选类型"})'
 
 _DISPATCH_DESCRIPTION = (
-    "把自包含子任务交给并行子代理（每轮≤4）。简单并行请直接调工具；"
-    "仅当分支需多轮循环、深读或独立验收时用。\n"
-    "mode=explore 只读侦察；research 只读检索（知识库/联网）；"
-    "review 只读审查（严重度+file:line）；execute 写/命令（每轮只放开一个，其余降级）。\n"
-    "task 必须自包含（子代理看不到对话历史）：目标+产出物路径+验收标准+禁止事项；"
-    "回报是子代理自述+产物证据，未经核实。"
+    "把自包含子任务交给并行子代理（每轮≤4）；仅当分支需多轮循环/深读/独立验收时用。\n"
+    "mode：explore 只读侦察；research 只读检索；review 只读审查；execute 写/命令（每轮仅一个）。\n"
+    "task 必须自包含（无对话历史）：目标+产出路径+验收标准+禁止事项；回报未经核实。\n"
+    "子代理不能再派发；单轮最多 3 轮；结果进上下文前瘦身；敏感操作交回主代理。"
 )
 
 
@@ -209,19 +218,30 @@ def _subtask_ui_id(task: dict | None, call_id: str = "") -> str:
     return f"subtask_{cid}_{abs(hash(str(task.get('task') or ''))) % 10**6}"
 
 
-def _renumber_subagent_sources(results: list[dict], counter: list[int]) -> list[dict]:
-    """把各子代理的局部引用编号重排为全局编号，避免分支间 [n] 冲突。"""
+def _renumber_subagent_sources(
+    results: list[dict],
+    counter: list[int],
+    seen: dict[str, int] | None = None,
+) -> list[dict]:
+    """把各子代理的局部引用编号重排为全局编号，避免分支间 [n] 冲突。
+
+    seen 是主 run 的去重表：不同分支命中同一来源时沿用已有的全局编号，
+    引用卡片只保留一份；摘要正文的编号仍由调用方的 citation_map 改写。
+    """
+    from ..tools.common import assign_source_index
+
     merged: list[dict] = []
     for r in results or []:
         for s in r.get("sources") or []:
-            counter[0] += 1
             item = dict(s)
-            item["index"] = counter[0]
+            assign_source_index(item, counter, seen)
             merged.append(item)
     return merged
 
 
-_CITATION_RE = re.compile(r"\[(\d{1,3})\]")
+# 全角/半角方括号都算引用：模型偶发写成 ［1］（见 finalize.citation_indices），
+# 漏改会让重编号后的摘要指向别的来源。
+_CITATION_RE = re.compile(r"[［\[](\d{1,4})[］\]]")
 
 
 def _remap_citation_indices(summary: str, mapping: dict[int, int]) -> str:
@@ -286,6 +306,7 @@ def _subagent_tools(
     project_dir: str | None = None,
     sandbox: str | None = None,
     conv_id: int | None = None,
+    source_seen: dict[str, int] | None = None,
 ):
     """按执行模式给子代理构建工具集。
 
@@ -307,9 +328,12 @@ def _subagent_tools(
         make_write_file_tool,
     )
     from ..tools import (
+        make_kb_catalog_tool,
         make_knowledge_base_tool,
         make_skill_view_tool,
+        make_web_fetch_tool,
         make_web_search_tool,
+        web_search_options_from_settings,
     )
 
     settings = service.settings
@@ -321,30 +345,52 @@ def _subagent_tools(
         enabled_ids = None
     tools: list = []
     if mode in (MODE_RESEARCH, MODE_EXECUTE):
-        tools.extend(
-            [
-                make_knowledge_base_tool(
-                    service.rag,
-                    counter,
-                    bool(effective(settings, "crag_fallback_enabled")),
-                    float(effective(settings, "crag_min_score") or 0.45),
-                    effective(settings, "web_search_provider"),
-                    effective(settings, "tavily_api_key") or "",
-                    effective(settings, "web_search_max_results"),
-                    allow_web_fallback=False,
-                    searxng_base_url=effective(settings, "searxng_base_url") or "",
-                    searxng_engines=effective(settings, "searxng_engines") or "",
-                ),
-                make_web_search_tool(
-                    effective(settings, "web_search_provider"),
-                    effective(settings, "tavily_api_key") or "",
-                    effective(settings, "web_search_max_results"),
-                    counter,
-                    searxng_base_url=effective(settings, "searxng_base_url") or "",
-                    searxng_engines=effective(settings, "searxng_engines") or "",
-                ),
-            ]
+        web_opts = web_search_options_from_settings(settings)
+        web_state: dict = {}
+        web_tool = make_web_search_tool(
+            effective(settings, "web_search_provider"),
+            effective(settings, "tavily_api_key") or "",
+            effective(settings, "web_search_max_results"),
+            counter,
+            searxng_base_url=effective(settings, "searxng_base_url") or "",
+            searxng_engines=effective(settings, "searxng_engines") or "",
+            exa_api_key=effective(settings, "exa_api_key") or "",
+            seen=source_seen,
+            provider_chain=web_opts["provider_chain"],
+            language=web_opts["language"],
+            snippet_budget=web_opts["snippet_budget"],
+            max_per_domain=web_opts["max_per_domain"],
+            domain_rules=web_opts["domain_rules"],
+            web_state=web_state,
         )
+        if capability_enabled("knowledge_base", settings):
+            tools.extend(
+                [
+                    make_knowledge_base_tool(
+                        service.rag,
+                        counter,
+                        bool(effective(settings, "crag_fallback_enabled")),
+                        float(effective(settings, "crag_min_score") or 0.45),
+                        effective(settings, "web_search_provider"),
+                        effective(settings, "tavily_api_key") or "",
+                        effective(settings, "web_search_max_results"),
+                        allow_web_fallback=False,
+                        searxng_base_url=effective(settings, "searxng_base_url") or "",
+                        searxng_engines=effective(settings, "searxng_engines") or "",
+                        exa_api_key=effective(settings, "exa_api_key") or "",
+                        seen=source_seen,
+                        provider_chain=web_opts["provider_chain"],
+                        language=web_opts["language"],
+                        snippet_budget=web_opts["snippet_budget"],
+                        max_per_domain=web_opts["max_per_domain"],
+                        domain_rules=web_opts["domain_rules"],
+                        web_state=web_state,
+                    ),
+                    make_kb_catalog_tool(service.rag),
+                ]
+            )
+        tools.append(web_tool)
+        tools.append(make_web_fetch_tool(web_state))
     tools.extend(
         [
             make_list_dir_tool(settings, project_dir),
@@ -498,6 +544,7 @@ def _dispatch_node(state: AgentState, runtime) -> dict:
             )
         for task in subtasks:
             sid = _subtask_ui_id(task)
+            label = _todo_label(task.get("task"))
             bus.emit(
                 "tool_start",
                 {
@@ -510,6 +557,7 @@ def _dispatch_node(state: AgentState, runtime) -> dict:
                         # 取消入口按这个 id 调 /agent/cancel/{run_id}/subagent/{id}
                         "subtask_id": sid,
                     },
+                    "hint": f"子任务：{label}" if label else "子任务",
                 },
             )
         if any(len(str(t.get("task") or "").strip()) < 12 for t in subtasks):
@@ -531,12 +579,24 @@ def _dispatch_node(state: AgentState, runtime) -> dict:
                 },
             )
 
+    task_mode = bool(state.get("task_mode")) or any(
+        t.get("mode") == MODE_EXECUTE for t in subtasks
+    )
+    # 声明含 execute → 按项目级任务给预算（写文件/命令类工作）；research
+    # 子任务按数量追加检索额度，避免并行分支平分主代理的普通档预算。
+    if task_mode:
+        settings = getattr(getattr(deps, "service", None), "settings", None)
+        if settings is not None and hasattr(deps, "search_limit"):
+            apply_search_budget(deps, True, settings)
+    extra_added = extend_search_budget_for_subtasks(deps, subtasks)
+    prev_extra = int(state.get("search_budget_extra") or 0)
     return {
         "todos": todos,
         "plan_done_count": done,
         # 声明含 execute → 按项目级任务给预算（写文件/命令类工作）
-        "task_mode": bool(state.get("task_mode"))
-        or any(t.get("mode") == MODE_EXECUTE for t in subtasks),
+        "task_mode": task_mode,
+        # 派发追加的检索额度随状态进检查点，挂起/续跑保留（见 search_budget.py）
+        "search_budget_extra": prev_extra + extra_added,
     }
 
 
@@ -576,12 +636,33 @@ def _dispatch_tasks(state: AgentState):
                 # 计划模式是全局只读约束：分支 state 必须继承，否则 execute
                 # 子任务会在 allow 模式下绕过主流程的只读拦截
                 "plan_only": bool(state.get("plan_only")),
+                # 权限模型 v2：子代理继承主代理同一策略快照（模式/信任/规则）
+                "permission_policy_snapshot": state.get("permission_policy_snapshot"),
                 # 子代理 skill_view 的用量归因需要会话号（Send 载荷即分支 state）
                 "conversation_id": state.get("conversation_id"),
             },
         )
         for task in subtasks
     ]
+
+
+def _subagent_needs_permission(name: str, args: dict | None) -> bool:
+    """子代理工具是否必须过权限引擎闸门（按能力分类，不按旧敏感工具名单）。
+
+    只读/联网只读/流程类直接放行（与主代理在 auto/readonly/plan 下的豁免一致），
+    其余能力（write/exec/data_write/control/user_tool/mcp_*/unknown）一律进
+    ``_subagent_sensitive_gate``——新增工具即使忘了加进 SENSITIVE_TOOLS，
+    只要能力分类不是只读类也不会绕过引擎。
+    """
+    from ...permission.capabilities import (
+        CAP_FLOW,
+        CAP_NET_READ,
+        CAP_READ,
+        classify_tool,
+    )
+
+    cap = classify_tool(str(name or ""), args or {})
+    return cap not in (CAP_READ, CAP_NET_READ, CAP_FLOW)
 
 
 def _subagent_sensitive_gate(
@@ -592,57 +673,120 @@ def _subagent_sensitive_gate(
     tool,
     bus,
     rt: dict,
+    project_dir: str | None = None,
+    *,
+    snapshot: dict | None = None,
+    plan_only: bool = False,
+    conversation_id: int | None = None,
+    question: str = "",
+    context: str = "",
 ) -> dict:
-    """子代理敏感操作闸门：白名单/allow 模式直接执行，其余交回主代理。
+    """子代理敏感操作闸门（权限模型 v2 · Phase 1）：与主代理共用同一权限引擎。
 
-    子代理跑在并行 Send 分支里，无法 interrupt 向用户提问（该分支的恢复语义
-    未经验证且牵动 merge），所以这里不开放阻塞式审批：需要写/命令时由主代理
-    自己执行（走主流程的原生挂起审批）。
+    - 子代理跑在并行 Send 分支里不能 interrupt，因此引擎判定：
+      allow → 直接执行；deny → 直接拒绝（硬边界/计划模式/只读/规则）；ask → 交回主代理；
+    - 继承主代理的策略快照（模式/工作区信任/规则/MCP 信任），不因并行 Send 降低要求；
+      auto 模式下可信工作区写文件/测试子代理可直接执行（行为变化，见设计 Q8）。
     """
-    from ...command_risk import high_risk_command, high_risk_file_operation
-    from ...permissions import describe_tool_call, get_permission_manager
-    from ...tools_extra import command_allowed
+    from ...mcp_manager import mcp_tool_info
+    from ...permission.engine import evaluate as engine_evaluate
+    from ...permission.mcp_trust import is_mcp_tool_trusted, mcp_tool_readonly_eligible
+    from ...permissions import describe_tool_call
+    from ...tools_extra import _resolve_workspace
 
     settings = service.settings
-    command = str(args.get("command") or "")
-    risk_reason = (
-        high_risk_command(command)
-        if name in ("bash", "command_tool", "bash_background") and command
-        else high_risk_file_operation(name, args)
+    command = str((args or {}).get("command") or "")
+    try:
+        workspace = _resolve_workspace(settings, project_dir)
+    except Exception:  # noqa: BLE001
+        workspace = None
+
+    mcp = None
+    if str(name or "").startswith("mcp_"):
+        info = mcp_tool_info(name) or {}
+        sid = str(info.get("server_id") or "")
+        sname = str(info.get("server_name") or "")
+        tool_name = str(info.get("tool") or name)
+        eligible = bool(sid) and mcp_tool_readonly_eligible(sid, sname, tool_name)
+        trusted = eligible and is_mcp_tool_trusted(sid, tool_name, sname)
+        mcp = {
+            "server_id": sid,
+            "server_name": sname,
+            "tool": tool_name,
+            "eligible": eligible,
+            "trusted": trusted,
+        }
+
+    decision = engine_evaluate(
+        settings,
+        str(name or ""),
+        args or {},
+        snapshot=snapshot,
+        workspace=workspace,
+        plan_only=plan_only,
+        mcp=mcp,
+        conversation_id=conversation_id if conversation_id is not None else rt.get("conv_id"),
+        question=question,
+        context=context,
     )
-    if risk_reason:
-        # 高危命令/高危路径即使是 allow 模式也不能由子代理静默执行，必须交回主代理走确认
-        summary = describe_tool_call(name, args)
-        if bus is not None:
-            bus.emit(
-                "status",
-                {
-                    "phase": "permission",
-                    "text": f"子代理请求高危操作（{risk_reason}），已交回主代理：{summary}",
-                },
-            )
+    if decision.outcome == "allow":
+        return invoke_fn(tool, args)
+
+    summary = describe_tool_call(name, args)
+    if decision.outcome == "deny":
+        if decision.policy_source == "hard_boundary":
+            return {
+                "summary": f"子代理不能修改受保护路径：{decision.reason}",
+                "permission": "hard_denied",
+                "error": decision.reason,
+            }
+        if decision.policy_source == "plan_only":
+            return {
+                "summary": f"子代理在计划模式下被拦截：{summary}",
+                "permission": "plan_only",
+                "error": decision.reason,
+            }
+        return {
+            "summary": f"子代理不能执行该操作：{summary}",
+            "permission": "subagent_denied",
+            "error": decision.reason or "该操作被权限策略拒绝。",
+        }
+
+    # ask：子代理不开放挂起审批，交回主代理走原生 interrupt / 审批卡
+    if mcp is not None:
+        return {
+            "summary": f"子代理不执行未受信任的 MCP 工具：{mcp['tool']}",
+            "permission": "subagent_denied",
+            "error": (
+                "该 MCP 工具未在 mcp_trust 中受信任，或属于交互/写类（永远需要人工确认）。"
+                "子代理不能直接执行，请把这一步交回主代理执行。"
+            ),
+        }
+    if decision.policy_source == "untrusted_workspace":
+        return {
+            "summary": f"子代理不能写入未信任的工作区：{summary}",
+            "permission": "subagent_denied",
+            "error": (
+                f"当前工作区尚未信任（{workspace}），写文件/命令需要用户显式确认。"
+                "请把这一步交回主代理执行。"
+            ),
+        }
+    if bus is not None:
+        text = (
+            f"子代理请求高危操作（{decision.reason}），已交回主代理：{summary}"
+            if decision.risk == "high" and decision.reason
+            else f"子代理请求敏感操作，已交回主代理：{summary}"
+        )
+        bus.emit("status", {"phase": "permission", "text": text})
+    if decision.risk == "high" and decision.reason:
         return {
             "summary": f"子代理不能执行高危操作：{summary}",
             "permission": "subagent_denied",
             "error": (
-                f"该操作被判定为高危（{risk_reason}），子代理不执行。"
+                f"该操作被判定为高危（{decision.reason}），子代理不执行。"
                 "请把这一步交回主代理执行（主代理会向用户发起强制确认）。"
             ),
         }
-    if effective(settings, "tool_permission_mode") == "allow":
-        return invoke_fn(tool, args)
-    if name in ("bash", "command_tool", "bash_background") and (
-        command_allowed(settings, command)[0]
-        or get_permission_manager().is_session_allowed(rt.get("conv_id"), command)
-    ):
-        return invoke_fn(tool, args)
-
-    summary = describe_tool_call(name, args)
-    if bus is not None:
-        bus.emit(
-            "status",
-            {"phase": "permission", "text": f"子代理请求敏感操作，已交回主代理：{summary}"},
-        )
     return {
         "summary": f"子代理不能执行敏感操作：{summary}",
         "permission": "subagent_denied",
@@ -700,10 +844,7 @@ def _subagent_node(state: AgentState, runtime) -> dict:
     from ...permissions import (
         describe_tool_call,
         display_args,
-        get_permission_manager,
-        is_sensitive_tool,
     )
-    from ...tools_extra import command_allowed
     from ..tools import extract_sources
 
     deps = runtime.context
@@ -721,6 +862,54 @@ def _subagent_node(state: AgentState, runtime) -> dict:
         # 计划模式只读：即使模型声明了 execute（或自定义可写类型），也只装配只读工具
         spec = resolve_agent_profile("", MODE_RESEARCH)
         mode = spec["mode"]
+    # ---- 权限分类器子代理检查点（对齐 Claude Code）----
+    # ① 启动前复核任务描述（deny → 降级只读且不执行；ask → 降级只读）；② 运行中每个敏感
+    # 动作走同一权限引擎（含分类器接管，见 _subagent_sensitive_gate）；③ 结束后复核报告。
+    # 仅日常档 auto 且分类器可用时生效；无可用模型/严格档时 classifier 为 None。
+    try:
+        from ...permission.classifier import daily_auto_classifier
+        from ...tools_extra import _resolve_workspace
+
+        workspace_str = str(_resolve_workspace(settings, state.get("project_dir")))
+    except Exception:  # noqa: BLE001
+        workspace_str = ""
+        daily_auto_classifier = None  # type: ignore[assignment]
+    classifier = None
+    if daily_auto_classifier is not None:
+        try:
+            _snap_mode = (state.get("permission_policy_snapshot") or {}).get("mode")
+            classifier = daily_auto_classifier(settings, _snap_mode or None)
+        except Exception:  # noqa: BLE001
+            classifier = None
+    spawn_note = ""
+    if classifier is not None and not spec["read_only"]:
+        _review_task = getattr(classifier, "review_task", None)
+        if callable(_review_task):
+            try:
+                _spawn_ctx = f"主问题：{question}\n子任务：{step}"[:1500]
+                _spawn_verdict = _review_task(
+                    task=step,
+                    question=str(question or ""),
+                    workspace=workspace_str,
+                    context=_spawn_ctx,
+                )
+            except Exception:  # noqa: BLE001
+                _spawn_verdict = None
+            if _spawn_verdict is not None and _spawn_verdict.outcome == "deny":
+                spawn_note = (
+                    "子任务被权限分类器拒绝"
+                    f"（{_spawn_verdict.reason or '高危/恶意'}），未执行任何写操作或命令"
+                )
+                spec = resolve_agent_profile("", MODE_RESEARCH)
+                mode = spec["mode"]
+            elif _spawn_verdict is not None and _spawn_verdict.outcome == "ask":
+                spawn_note = (
+                    "子任务被权限分类器判为需确认"
+                    f"（{_spawn_verdict.reason or '超出请求范围'}），已降级为只读执行；"
+                    "写文件/命令请交回主代理向用户确认"
+                )
+                spec = resolve_agent_profile("", MODE_RESEARCH)
+                mode = spec["mode"]
     call_id = str(task.get("call_id") or "")
     subtask_id = _subtask_ui_id(task, call_id)
     stop_event = deps.stop_event
@@ -737,10 +926,14 @@ def _subagent_node(state: AgentState, runtime) -> dict:
         )
 
     counter: list[int] = [0]
+    # 分支内去重：同一分支的多次检索命中同一来源时不再重复计入（合并阶段
+    # 还会用主 run 的 source_index_map 跨分支去重并重编号）
+    source_seen: dict[str, int] = {}
     all_tools = _subagent_tools(
         service, mode, counter, state.get("project_dir"),
         sandbox=rt.get("command_sandbox"),
         conv_id=state.get("conversation_id"),
+        source_seen=source_seen,
     )
     allowed_tools = set(spec["tools"])
     tools = [t for t in all_tools if t.name in allowed_tools]
@@ -764,7 +957,6 @@ def _subagent_node(state: AgentState, runtime) -> dict:
     commands: list[dict] = []
     files_read: list[str] = []
     verify_results: list[dict] = []
-    permission_manager = get_permission_manager()
     research_rounds = max(
         1, int(effective(settings, "agent_subagent_max_rounds") or 2)
     )
@@ -783,11 +975,41 @@ def _subagent_node(state: AgentState, runtime) -> dict:
         max_rounds = max(1, int(spec["max_rounds"]))
 
     def _invoke(tool, args: dict) -> dict:
+        # 检索预算：子代理分支与主 tools 节点共享同一 Deps 计数。超限返回
+        # 正常结果（无 error，不算失败）——research 子代理最常刷检索，
+        # 不设这一步的话预算会被并行分支绕过。
+        search_slot = False
+        if str(getattr(tool, "name", "") or "") in SEARCH_TOOL_NAMES:
+            if not reserve_search_slot(deps):
+                return budget_exhausted_result(str(args.get("query") or ""))
+            search_slot = True
         try:
-            out = tool.invoke(args)
-            return out if isinstance(out, dict) else {"result": out}
+            from ...permission.engine import (
+                reset_current_authorized_call,
+                reset_current_snapshot,
+                set_current_authorized_call,
+                set_current_snapshot,
+            )
+
+            _snap_token = set_current_snapshot(state.get("permission_policy_snapshot"))
+            _call_token = set_current_authorized_call(
+                {
+                    "tool": str(getattr(tool, "name", "") or ""),
+                    "args": args,
+                    "call_id": "",
+                }
+            )
+            try:
+                out = tool.invoke(args)
+            finally:
+                reset_current_authorized_call(_call_token)
+                reset_current_snapshot(_snap_token)
+            result = out if isinstance(out, dict) else {"result": out}
         except Exception as exc:
-            return {"error": str(exc)}
+            result = {"error": str(exc)}
+        if search_slot and result.get("error"):
+            refund_search_slot(deps)
+        return result
 
     # hooks 快照：节点入口读一次，分支内只读内存（load_hooks 自带短会话）
     from ...hooks import load_hooks, run_hooks_from
@@ -986,6 +1208,7 @@ def _subagent_node(state: AgentState, runtime) -> dict:
                             "round": rounds_used,
                         },
                     )
+                trunc_meta: dict = {}
                 if tool is None:
                     result: dict = {"error": f"子代理不可用工具：{name}"}
                 else:
@@ -1009,7 +1232,7 @@ def _subagent_node(state: AgentState, runtime) -> dict:
                                 "请说明影响并询问替代方案。"
                             ),
                         }
-                    elif is_sensitive_tool(name, args):
+                    elif _subagent_needs_permission(name, args):
                         result = _subagent_sensitive_gate(
                             service,
                             name,
@@ -1018,9 +1241,27 @@ def _subagent_node(state: AgentState, runtime) -> dict:
                             tool,
                             bus,
                             rt,
+                            project_dir=state.get("project_dir"),
+                            snapshot=state.get("permission_policy_snapshot"),
+                            plan_only=bool(state.get("plan_only")),
+                            conversation_id=state.get("conversation_id"),
+                            question=f"{question}\n[子任务] {step}"[:400],
+                            context=(
+                                f"主问题：{question}\n[子任务] {step}\n执行模式：{mode}"
+                            )[:1800],
                         )
                     else:
                         result = _invoke(tool, args)
+                    # MCP 分级截断 / 大输出落盘（与主 tools 节点同一套逻辑）
+                    if isinstance(result, dict):
+                        trunc_meta = prepare_tool_result_output(
+                            result,
+                            name=str(name or ""),
+                            tool_call_id=tc.get("id") or "",
+                            conv_id=rt.get("conv_id") or state.get("conversation_id"),
+                            settings=settings,
+                            project_dir=state.get("project_dir"),
+                        ) or {}
                     for hook_result in run_hooks_from(
                         hooks_snapshot,
                         "post_tool_use",
@@ -1032,9 +1273,17 @@ def _subagent_node(state: AgentState, runtime) -> dict:
                                 f"[{hook_result['name']}] "
                                 f"{hook_result['additional_context']}"
                             )
+                persist_hint = str(trunc_meta.pop("persist_hint", "") or "")
+                rollback_meta = (
+                    result.pop("_rollback", None) if isinstance(result, dict) else None
+                )
                 # 进历史的工具结果瘦身（阈值按工具类型分级，见 tool_content_limit）
                 slim = _slim_tool_result(
-                    result, content_limit=tool_content_limit(name)
+                    result,
+                    content_limit=None
+                    if str(name or "").startswith("mcp_")
+                    else tool_content_limit(name),
+                    persist_hint=persist_hint,
                 )
                 messages.append(
                     ToolMessage(
@@ -1043,14 +1292,20 @@ def _subagent_node(state: AgentState, runtime) -> dict:
                         tool_call_id=tc.get("id") or "",
                     )
                 )
-                trace_local.append(
-                    {
-                        "name": name,
-                        "arguments": args,
-                        "summary": result.get("summary", ""),
-                        "duration_ms": None,
-                    }
-                )
+                trace_entry = {
+                    "name": name,
+                    "arguments": args,
+                    "summary": result.get("summary", ""),
+                    "duration_ms": None,
+                }
+                if tc.get("id"):
+                    trace_entry["call_id"] = tc.get("id")
+                if isinstance(rollback_meta, dict):
+                    trace_entry["rollback"] = dict(rollback_meta)
+                for field in ("truncated_chars", "original_chars", "full_output_path"):
+                    if trunc_meta.get(field):
+                        trace_entry[field] = trunc_meta[field]
+                trace_local.append(trace_entry)
                 _collect_evidence(
                     name, args, result, artifacts, commands, files_read
                 )
@@ -1143,6 +1398,28 @@ def _subagent_node(state: AgentState, runtime) -> dict:
 
         structured = parse_structured_result(summary)
         summary = _truncate_summary(structured["summary"])
+
+    if spawn_note:
+        summary = f"（{spawn_note}）\n{summary}" if summary else f"（{spawn_note}）"
+
+    if classifier is not None and summary:
+        # 检查点③：结束后复核子代理报告（被标记则前置安全警告，报告仍交回主代理）
+        _review_report = getattr(classifier, "review_report", None)
+        if callable(_review_report):
+            try:
+                _report_verdict = _review_report(
+                    task=step,
+                    summary=summary,
+                    question=str(question or ""),
+                    workspace=workspace_str,
+                )
+            except Exception:  # noqa: BLE001
+                _report_verdict = None
+            if _report_verdict is not None and _report_verdict.outcome in ("ask", "deny"):
+                summary = (
+                    "【安全警告：权限分类器复核子代理报告时标记为需核实"
+                    f"（{_report_verdict.reason or _report_verdict.outcome}）】\n{summary}"
+                )
 
     if not artifacts and mode == MODE_EXECUTE:
         # 执行类子任务却没产出任何文件：这是重要事实，必须显式汇报而不是让
@@ -1255,7 +1532,9 @@ def _merge_node(state: AgentState, runtime) -> dict:
         # 来源重编号：子代理各自从 0 起编，必须换成**全局编号**再给主 agent，
         # 否则回报里的 [n] 与来源卡片对不上（前端按全局 index 解析引用）
         offset = 0
-        group_sources = _renumber_subagent_sources(group, counter)
+        group_sources = _renumber_subagent_sources(
+            group, counter, seen=state.get("source_index_map")
+        )
         merged_sources.extend(group_sources)
         payload = []
         # SSE 事件要发完整来源对象（前端按 index 渲染卡片）；模型侧 payload
@@ -1276,8 +1555,16 @@ def _merge_node(state: AgentState, runtime) -> dict:
                 except (TypeError, ValueError):
                     continue
             summary = _remap_citation_indices(r.get("summary") or "", citation_map)
-            indices = [s.get("index") for s in remapped]
-            shown.append((summary, remapped))
+            # 跨分支重复来源沿用同一全局编号：模型侧编号去重，展示侧只留一份
+            indices = list(
+                dict.fromkeys(
+                    s.get("index")
+                    for s in remapped
+                    if s.get("index") is not None
+                )
+            )
+            display_items = [s for s in remapped if not s.get("duplicate")]
+            shown.append((summary, display_items))
             payload.append(
                 {
                     "task": r.get("task"),
@@ -1424,6 +1711,11 @@ def _merge_node(state: AgentState, runtime) -> dict:
         "pending_subtasks": [],
         "dispatch_rounds": next_round,
         "subagent_round_count": next_round,
+        # 子代理分支的检索消耗写回 state 快照（Deps 是权威计数；挂起/续跑用）
+        "search_calls_used": current_search_calls(
+            deps, state.get("search_calls_used", 0)
+        ),
+        "search_budget_extra": int(state.get("search_budget_extra") or 0),
     }
 
 

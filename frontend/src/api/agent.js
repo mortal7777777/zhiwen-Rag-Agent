@@ -35,7 +35,7 @@ export const deleteAgentAttachment = (attachmentId) =>
 
 /**
  * 恢复挂起的运行（敏感操作审批）。
- * payload: { conversation_id, decisions: [{call_id, approve, reason, remember_session, remember_forever}], stopped }
+ * payload: { conversation_id, decisions: [{call_id, approve, reason, remember_session, remember_workspace}], stopped }
  * 事件协议与 streamAgentChat 相同：新流续跑同一条回答。
  */
 export async function resumeAgentChat(payload = {}, handlers = {}, options = {}) {
@@ -46,6 +46,20 @@ export async function resumeAgentChat(payload = {}, handlers = {}, options = {})
 /** 该会话挂起中的原生审批（刷新/切换会话后恢复审批卡/提示续跑） */
 export const getPendingApproval = (conversationId) =>
   client.get(`/agent/pending/${conversationId}`).then((res) => res.data)
+
+/** 批量会话运行态（侧栏状态灯）：running / waiting / completed / failed */
+export const getAgentStatuses = (conversationIds = []) =>
+  client
+    .get('/agent/status', {
+      params: {
+        conversation_ids: (conversationIds || [])
+          .filter((id) => Number.isFinite(Number(id)))
+          .map(Number)
+          .join(','),
+      },
+      timeout: 15000,
+    })
+    .then((res) => res.data)
 
 /**
  * 续跑被中断的运行（进程被杀/异常退出留下的未完成一轮）：新 SSE 流续跑。

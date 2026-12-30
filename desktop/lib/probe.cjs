@@ -13,7 +13,7 @@ function joinUrl(base, pathname) {
   return String(base || '').replace(/\/+$/, '') + pathname
 }
 
-function httpGetJson(urlString, timeoutMs = 1500) {
+function httpGetJson(urlString, timeoutMs = 1500, headers = {}) {
   return new Promise((resolve) => {
     let url
     try {
@@ -22,23 +22,27 @@ function httpGetJson(urlString, timeoutMs = 1500) {
       return resolve({ ok: false, error: 'bad-url' })
     }
     const mod = url.protocol === 'https:' ? https : http
-    const req = mod.get(url, { timeout: timeoutMs, headers: { accept: 'application/json' } }, (res) => {
-      const chunks = []
-      let size = 0
-      res.on('data', (c) => {
-        size += c.length
-        if (size <= 64 * 1024) chunks.push(c)
-      })
-      res.on('end', () => {
-        let body = null
-        try {
-          body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        } catch {
-          // 非 JSON 响应按失败处理
-        }
-        resolve({ ok: true, statusCode: res.statusCode, body })
-      })
-    })
+    const req = mod.get(
+      url,
+      { timeout: timeoutMs, headers: { accept: 'application/json', ...(headers || {}) } },
+      (res) => {
+        const chunks = []
+        let size = 0
+        res.on('data', (c) => {
+          size += c.length
+          if (size <= 64 * 1024) chunks.push(c)
+        })
+        res.on('end', () => {
+          let body = null
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          } catch {
+            // 非 JSON 响应按失败处理
+          }
+          resolve({ ok: true, statusCode: res.statusCode, body })
+        })
+      }
+    )
     req.on('timeout', () => req.destroy(new Error('timeout')))
     req.on('error', (err) => resolve({ ok: false, error: err.message }))
   })
@@ -52,6 +56,33 @@ async function probeLivez(baseUrl, timeoutMs = 1500) {
 async function probeReadyz(baseUrl, timeoutMs = 3000) {
   const r = await httpGetJson(joinUrl(baseUrl, '/api/readyz'), timeoutMs)
   return { ok: r.ok && r.statusCode === 200, statusCode: r.statusCode, body: r.body, error: r.error }
+}
+
+/**
+ * 读取扩展能力快照（/api/capabilities）。
+ * 带当前有效令牌（设置 ZHIWEN_API_TOKEN 后仍可探测），并按结果分类：
+ *   ok | legacy(旧后端 404) | unauthorized(401) | network_error | http_error | invalid_body
+ */
+async function probeCapabilities(baseUrl, timeoutMs = 1500, token = '') {
+  const headers = {}
+  const tok = String(token || '').trim()
+  if (tok) headers.authorization = `Bearer ${tok}`
+  const r = await httpGetJson(joinUrl(baseUrl, '/api/capabilities'), timeoutMs, headers)
+  const statusCode = r.statusCode
+  let kind = 'ok'
+  if (!r.ok) kind = 'network_error'
+  else if (statusCode === 200 && r.body && Array.isArray(r.body.extensions)) kind = 'ok'
+  else if (statusCode === 404) kind = 'legacy'
+  else if (statusCode === 401) kind = 'unauthorized'
+  else if (statusCode === 200) kind = 'invalid_body'
+  else kind = 'http_error'
+  return {
+    ok: kind === 'ok',
+    kind,
+    statusCode,
+    body: r.body,
+    error: r.error,
+  }
 }
 
 /** TCP 连接探测：能建立连接即视为端口被监听。 */
@@ -100,15 +131,17 @@ function detectPython(config, repoRoot) {
   if (process.env.ZHIWEN_PYTHON) {
     candidates.push({ source: '环境变量 ZHIWEN_PYTHON', value: process.env.ZHIWEN_PYTHON.trim() })
   }
-  try {
-    const line = fs
-      .readFileSync(path.join(repoRoot, '.zhiwen-python'), 'utf8')
-      .split(/\r?\n/)[0]
-      .replace(/^\uFEFF/, '')
-      .trim()
-    if (line) candidates.push({ source: '.zhiwen-python', value: line })
-  } catch {
-    // 未配置该文件
+  if (repoRoot) {
+    try {
+      const line = fs
+        .readFileSync(path.join(repoRoot, '.zhiwen-python'), 'utf8')
+        .split(/\r?\n/)[0]
+        .replace(/^\uFEFF/, '')
+        .trim()
+      if (line) candidates.push({ source: '.zhiwen-python', value: line })
+    } catch {
+      // 未配置该文件
+    }
   }
   candidates.push({ source: '默认路径', value: 'D:\\conda_envs\\pytorch_env\\python.exe' })
   for (const c of candidates) {
@@ -157,20 +190,41 @@ function readEnvLocal(envFile) {
   return out
 }
 
+/** 读取后端首启生成的令牌文件（<data_dir>/.api_token；不存在/不可读返回空串）。 */
+function readApiTokenFile(filePath) {
+  const file = String(filePath || '').trim()
+  if (!file) return ''
+  try {
+    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim()
+    return text.split(/\r?\n/)[0].trim()
+  } catch {
+    return ''
+  }
+}
+
 /**
- * 进入界面前要写入 localStorage 的令牌，以及它来自哪里。
- * 优先级：进程环境 > backend/.env.local > 桌面端配置（与后端实际启用值对齐，避免注入错令牌被前端清掉）。
+ * 进入界面前要提供给渲染层的令牌，以及它来自哪里。
+ * 优先级：进程环境 > envLocalFile（冻结核心=userData/.env.local；仓库模式=backend/.env.local）
+ * > 桌面端配置（远程服务器/显式手填）> 后端首启自动生成的 <data_dir>/.api_token（tokenFiles）。
+ * 传入 envLocalFile 时只读该文件（冻结核心不得读取仓库 .env.local，避免注入后端实际未启用的令牌）。
  */
-function resolveEffectiveToken(config, repoRoot) {
+function resolveEffectiveToken(config, repoRoot, envLocalFile = '', tokenFiles = []) {
   if (process.env.ZHIWEN_API_TOKEN) {
     return { token: process.env.ZHIWEN_API_TOKEN, source: '环境变量 ZHIWEN_API_TOKEN' }
   }
-  const fileEnv = readEnvLocal(path.join(repoRoot, 'backend', '.env.local'))
-  if (fileEnv.ZHIWEN_API_TOKEN) {
-    return { token: fileEnv.ZHIWEN_API_TOKEN, source: 'backend/.env.local' }
+  const file = envLocalFile || (repoRoot ? path.join(repoRoot, 'backend', '.env.local') : '')
+  if (file) {
+    const fileEnv = readEnvLocal(file)
+    if (fileEnv.ZHIWEN_API_TOKEN) {
+      return { token: fileEnv.ZHIWEN_API_TOKEN, source: file }
+    }
   }
   if (config && config.apiToken) {
     return { token: config.apiToken, source: '桌面端配置' }
+  }
+  for (const tokenFile of tokenFiles || []) {
+    const token = readApiTokenFile(tokenFile)
+    if (token) return { token, source: tokenFile }
   }
   return { token: '', source: '' }
 }
@@ -178,10 +232,12 @@ function resolveEffectiveToken(config, repoRoot) {
 module.exports = {
   probeLivez,
   probeReadyz,
+  probeCapabilities,
   portInUse,
   findPidOnPort,
   detectPython,
   checkPythonDeps,
   readEnvLocal,
+  readApiTokenFile,
   resolveEffectiveToken,
 }

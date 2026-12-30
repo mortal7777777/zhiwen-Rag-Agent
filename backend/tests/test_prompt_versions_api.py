@@ -123,6 +123,18 @@ def test_template_versions_and_restore(api):
     ).json()["versions"]
     assert all(v["content"] == "" and v["content_omitted"] for v in version_meta)
     v1 = next(v for v in versions if v["version_no"] == 1)
+    # 单版本详情接口（回归：拆分 repository 包后私有序列化函数未导出导致 500）
+    detail_resp = client.get(f"/api/templates/{tid}/versions/{v1['id']}")
+    assert detail_resp.status_code == 200
+    detail = detail_resp.json()
+    assert detail["id"] == v1["id"]
+    assert detail["content"] == "v1"
+    assert detail["version_no"] == 1
+    other_id = next(t["id"] for t in listed if t["is_system"])
+    assert (
+        client.get(f"/api/templates/{other_id}/versions/{v1['id']}").status_code
+        == 404
+    )
 
     restored = client.post(
         f"/api/templates/{tid}/restore", json={"version_id": v1["id"]}

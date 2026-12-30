@@ -8,10 +8,12 @@ import threading
 import asyncio
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from ..agent import runtime_status
 from ..agent.agent import AgentService
 from ..agent.branch_control import RunCancellation
 from ..agent.service.run import is_auto_running, resolve_kb_scope
@@ -22,6 +24,7 @@ from ..attachments import (
     save_upload,
 )
 from ..config import get_settings
+from ..cost import block_message, budget_status
 from ..db import get_db
 from ..db import repository as repo
 from ..schemas import (
@@ -34,6 +37,36 @@ from .deps import get_agent_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["agent"])
+
+
+def _reject_if_over_budget(db: Session | None) -> None:
+    """成本护栏：月度预算达到且动作为 block 时拒绝新的 Agent 请求（402）。"""
+    if db is None:
+        return
+    try:
+        status = budget_status(get_settings(), db)
+    except Exception as exc:  # noqa: BLE001 - 统计失败不应阻断对话
+        logger.warning("成本护栏检查失败（放行）：%s", exc)
+        return
+    if status.get("blocked"):
+        raise HTTPException(status_code=402, detail=block_message(status))
+
+
+def _reject_if_over_budget_short() -> None:
+    """短会话执行成本护栏检查并立即关闭：SSE/长请求不得依赖长生命周期 DB 会话。
+
+    SQLite 单写者下，流式端点若用 Depends(get_db) 持会话跨整个生成过程，
+    会占住连接并拖慢/阻塞后台线程写入（标题、记忆提取、运行记录落库）。
+    """
+    from ..db.database import SessionLocal, db_ready
+
+    if not db_ready or SessionLocal is None:
+        return
+    db = SessionLocal()
+    try:
+        _reject_if_over_budget(db)
+    finally:
+        db.close()
 
 # 正在运行的流式请求注册表：run_id -> stop_event。
 # 2026-11-19 方案 A：客户端断开（刷新/关页）不再自动中止运行——run 后台跑完
@@ -61,6 +94,8 @@ def try_register_active_run(
         _ACTIVE_RUNS[run_id] = stop_event
         if conversation_id is not None:
             _ACTIVE_CONVS[conversation_id] = run_id
+    # 侧栏状态灯：新运行覆盖旧的挂起/完成/失败态
+    runtime_status.mark_running(conversation_id, run_id)
     return run_id
 
 
@@ -167,6 +202,7 @@ def agent_chat(
     service: AgentService = Depends(get_agent_service),
 ) -> dict:
     """非流式 Agent 问答：工具调用（按需）+ 记忆 + 最终回答。"""
+    _reject_if_over_budget_short()
     kb_scope = _kb_scope_payload(request)
     _reject_if_busy(request.conversation_id, service)
     # 非流式同样要占住会话：否则它会与流式请求并发写同一个检查点线程
@@ -174,8 +210,10 @@ def agent_chat(
     run_id = try_register_active_run(stop_event, request.conversation_id)
     if run_id is None:
         raise _code_error(409, "conversation_busy", "该会话已有正在进行的回复")
+    ok = False
+    error_text = ""
     try:
-        return service.run_json(
+        result = service.run_json(
             question=request.question,
             use_web_search=request.use_web_search,
             use_knowledge_base=request.use_knowledge_base,
@@ -192,15 +230,26 @@ def agent_chat(
             kb_scope=kb_scope,
             quote=request.quote.model_dump() if request.quote else None,
         )
+        ok = True
+        return result
     except Exception as exc:
+        error_text = str(exc)
         logger.exception("Agent 问答失败")
         raise HTTPException(status_code=500, detail=f"问答失败：{exc}")
     finally:
+        runtime_status.mark_chat_result(request.conversation_id, ok, error_text)
         unregister_active_run(run_id)
 
 
 def _reject_if_busy(conversation_id: int | None, service: AgentService) -> None:
-    """挂起中/中断未跑完/已有运行中的会话：拒绝新消息（防检查点状态被覆盖）。"""
+    """挂起中/中断未跑完/已有运行中的会话：拒绝新消息（防检查点状态被覆盖）。
+
+    "正在跑"优先于"未完成"：运行中的检查点也有未完成任务，先判 active
+    才能给出准确的 conversation_busy（否则交接子会话后台 run 期间会被
+    误报成 run_interrupted）。
+    """
+    if is_conversation_active(conversation_id):
+        raise _code_error(409, "conversation_busy", "该会话已有正在进行的回复")
     state_fn = getattr(service, "pending_state", None)
     if callable(state_fn):
         st = state_fn(conversation_id) or {}
@@ -224,8 +273,6 @@ def _reject_if_busy(conversation_id: int | None, service: AgentService) -> None:
                 "pending_approval",
                 "该会话有待确认的操作，请先批准或拒绝后再发送新消息",
             )
-    if is_conversation_active(conversation_id):
-        raise _code_error(409, "conversation_busy", "该会话已有正在进行的回复")
 
 
 def _service_source(service, kind: str, **kwargs):
@@ -290,6 +337,8 @@ def _sse_response(make_source, conversation_id: int | None) -> StreamingResponse
         HEARTBEAT_INTERVAL = 15
 
         def _enqueue(item) -> None:
+            # 侧栏状态灯：与闸门释放同点观察终止事件（客户端断开也生效）
+            runtime_status.observe_event(conversation_id, item)
             # 方案 A（2026-11-19）：运行结束的权威信号（done/run_suspended 事件或
             # None 哨兵）在 worker 线程侧释放会话闸门——注册表生命周期跟着事件流
             # 而不是 SSE 连接走。客户端刷新/断开后连接死了，但事件流还活着，
@@ -375,6 +424,7 @@ async def agent_stream(
     敏感操作会以 run_suspended 收尾（本次流结束）；客户端提交决定后
     经 /agent/resume 开新流续跑同一条回答线。
     """
+    _reject_if_over_budget_short()
     kb_scope = _kb_scope_payload(request)
     _reject_if_busy(request.conversation_id, service)
     return _sse_response(
@@ -422,6 +472,7 @@ async def agent_resume(
             "approve": bool(d.approve),
             "reason": (d.reason or "").strip()[:200],
             "remember_session": bool(d.remember_session),
+            "remember_workspace": bool(d.remember_workspace),
             "remember_forever": bool(d.remember_forever),
         }
         for d in request.decisions
@@ -446,11 +497,17 @@ async def agent_resume(
         for a in request.answers
         if a.call_id
     }
+    mcp_trust = {
+        str(k)[:120]: bool(v)
+        for k, v in (request.mcp_trust or {}).items()
+        if str(k).strip()
+    }
     plan_payload = (
         {
             "approved": bool(request.plan.approved),
             "steps": [str(s).strip() for s in (request.plan.steps or []) if str(s).strip()],
             "reason": (request.plan.reason or "").strip()[:200],
+            "bundle": request.plan.bundle,
         }
         if request.plan
         else None
@@ -484,6 +541,7 @@ async def agent_resume(
             stopped=bool(request.stopped),
             plan=plan_payload,
             answers=answers,
+            mcp_trust=mcp_trust,
             db=None,
         ),
         request.conversation_id,
@@ -502,12 +560,15 @@ def agent_pending_approval(
         payload = st.get("_payload") or {}
         with _RUNS_LOCK:
             active_run_id = _ACTIVE_CONVS.get(conversation_id)
+        # active：看门狗超时自动续跑、交接子会话后台 run 等"没有挂起但仍在跑"。
+        # 运行中的检查点同样有未完成任务——这不是"中断"，interrupted 必须压成
+        # False，否则前端会弹「上一轮执行被中断」并把用户挡在闸门外。
+        active = is_conversation_active(conversation_id)
         return {
             "pending": bool(st.get("pending")),
-            "interrupted": bool(st.get("interrupted")),
-            # active：看门狗超时自动续跑等"没有挂起但仍在跑"的状态。
-            # 客户端审批卡打开时需要靠它区分"已超时但后台继续"与"已结束"。
-            "active": is_conversation_active(conversation_id),
+            "interrupted": bool(st.get("interrupted")) and not active,
+            # 客户端审批卡打开时需要靠 active 区分"已超时但后台继续"与"已结束"。
+            "active": active,
             # 方案 A：断连后后台继续跑的 run_id——刷新回来的前端据此挂
             # 「后台生成中」占位，且停止按钮可以取消该运行（/agent/cancel）
             "run_id": active_run_id,
@@ -516,22 +577,53 @@ def agent_pending_approval(
             "ops": st.get("ops") or [],
             "plan": st.get("plan"),
             "questions": st.get("questions") or [],
+            "mcp_trust": st.get("mcp_trust") or [],
         }
     payload_fn = getattr(service, "pending_approval_payload", None)
     payload = payload_fn(conversation_id) if callable(payload_fn) else None
     with _RUNS_LOCK:
         active_run_id = _ACTIVE_CONVS.get(conversation_id)
+    active = is_conversation_active(conversation_id)
     return {
         "pending": bool(payload),
         "interrupted": False,
-        "active": is_conversation_active(conversation_id),
+        "active": active,
         "run_id": active_run_id,
         "conversation_id": conversation_id,
         "created_at": (payload or {}).get("created_at"),
         "ops": (payload or {}).get("ops") or [],
         "plan": (payload or {}).get("plan") or None,
         "questions": (payload or {}).get("questions") or [],
+        "mcp_trust": (payload or {}).get("mcp_trust") or [],
     }
+
+
+@router.get("/agent/status")
+def agent_status(conversation_ids: str = Query("", max_length=4000)) -> dict:
+    """批量会话运行态（侧栏状态灯）：running / waiting / completed / failed。
+
+    数据来自进程内注册表；重启后为空（打开会话仍由 /agent/pending 恢复挂起卡）。
+    未知 id 不返回；is_conversation_active 覆盖看门狗自动续跑。
+    """
+    ids: list[int] = []
+    for raw in conversation_ids.split(","):
+        raw = raw.strip()
+        if not raw.isdigit():
+            continue
+        cid = int(raw)
+        if cid not in ids:
+            ids.append(cid)
+        if len(ids) >= 200:
+            break
+    statuses = runtime_status.snapshot(ids)
+    for cid in ids:
+        if not is_conversation_active(cid):
+            continue
+        entry = dict(statuses.get(str(cid)) or {})
+        entry["state"] = "running"
+        entry.setdefault("updated_at", None)
+        statuses[str(cid)] = entry
+    return {"statuses": statuses}
 
 
 @router.post("/agent/continue/{conversation_id}")
@@ -574,7 +666,10 @@ def agent_abandon(
         raise _code_error(400, "unsupported", "当前服务不支持丢弃运行")
     if is_conversation_active(conversation_id):
         raise _code_error(409, "conversation_busy", "该会话已有正在进行的回复")
-    return {"ok": bool(abandon_fn(conversation_id)), "conversation_id": conversation_id}
+    ok = bool(abandon_fn(conversation_id))
+    if ok:
+        runtime_status.clear(conversation_id)
+    return {"ok": ok, "conversation_id": conversation_id}
 
 
 @router.post("/agent/cancel/{run_id}")
@@ -627,7 +722,9 @@ def agent_context(
     if repo.get_conversation(db, conversation_id) is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     try:
-        return service.context.context_stats(db, conversation_id)
+        return service.context.context_stats(
+            db, conversation_id, rag=getattr(service, "rag", None)
+        )
     except Exception as exc:
         logger.exception("上下文统计失败")
         raise HTTPException(status_code=500, detail=f"统计失败：{exc}")
@@ -642,6 +739,11 @@ def agent_compact(
     """手动压缩会话历史（/compact）：保留近期消息，更早的并入滚动摘要。"""
     if repo.get_conversation(db, conversation_id) is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+    if is_conversation_active(conversation_id):
+        # 运行中压缩会改写发送窗口与摘要边界，与在跑的 run 争抢历史/检查点
+        raise HTTPException(
+            status_code=409, detail="会话正在运行，请等待完成或先停止再压缩"
+        )
     try:
         return service.context.compact_now(db, conversation_id)
     except Exception as exc:

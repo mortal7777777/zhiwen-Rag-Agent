@@ -21,24 +21,26 @@ from __future__ import annotations
 
 from cli.term import (  # noqa: F401 —— 兼容层：旧代码/测试仍从 cli_agent 取这些名字
     ANSI, USE_COLOR, _ANSI_RE, paint, strip_ansi, safe_text, strwidth, clip, pad_right, wrap_styled, term_width, visible_rows, Screen, notify, set_title,
+    glyph, progress_bar, progress_color, set_icons, set_theme, theme_name, verbose_on,
 )
 from cli.format import (  # noqa: F401 —— 兼容层：旧代码/测试仍从 cli_agent 取这些名字
     _MD_HR_RE, _MD_HEAD_RE, _MD_QUOTE_RE, _MD_LIST_RE, _MD_FENCE_RE, fmt_dur, fmt_num, fmt_tokens, inline_md, MarkdownStream,
 )
 from cli.input import (  # noqa: F401 —— 兼容层：旧代码/测试仍从 cli_agent 取这些名字
-    COMMANDS, _INPUT_ROWS, _CURSOR_ROW, Key, KeyReader, _common_prefix, input_layout, complete, _render_input, _toolbar_text, make_prompt_session, read_line, _read_line_legacy, Interrupted, QuitRequested, RetryRequested, OutputRequested,
+    COMMANDS, _INPUT_ROWS, _CURSOR_ROW, Key, KeyReader, _common_prefix, input_layout, complete, _render_input, _toolbar_text, make_prompt_session, read_line, _read_line_legacy, Interrupted, QuitRequested, RetryRequested, OutputRequested, PENDING_DRAFT, resolve_command,
 )
 from cli.http import (  # noqa: F401 —— 兼容层：旧代码/测试仍从 cli_agent 取这些名字
-    LAST_CONTEXT, SESSION_FILE, HISTORY_FILE, http_json, http_error_detail, check_backend, fetch_conversation_titles, fetch_conversation_messages, fetch_model_label, fetch_pending, fetch_todos, fetch_usage, fetch_run_metrics, show_cost, fetch_context_stats, ctx_meter, context_pct, save_session, load_session_history, load_history, save_history, _cancel_run,
+    LAST_CONTEXT, SESSION_FILE, HISTORY_FILE, http_json, http_error_detail, check_backend, fetch_conversation_titles, fetch_conversation_messages, fetch_model_label, fetch_pending, fetch_todos, fetch_usage, fetch_run_metrics, show_cost, fetch_context_stats, ctx_meter, context_pct, save_session, load_session_history, load_history, save_history, _cancel_run, maybe_prompt_workspace_trust,
 )
 from cli.pending import collect_suspended_decisions
 from cli.render import (  # noqa: F401 —— 兼容层：旧代码/测试仍从 cli_agent 取这些名字
     ask_permission_decision, ask_plan_decision, ask_question_answer,
-    boxed as _boxed, permission_rows as _permission_rows, source_lines,
+    boxed as _boxed, permission_rows as _permission_rows, print_banner, source_lines,
 )
 from cli.commands import (
+    change_icons, change_theme, change_verbose,
     doctor, expand_file_mentions, export_conversation, pick_conversation,
-    run_shell, show_mcp, show_skills, switch_model, timeline,
+    run_shell, show_mcp, show_permissions, show_skills, switch_model, timeline,
 )
 from cli.pager import page_text
 from cli.stream import (  # noqa: F401 —— 兼容层：旧代码/测试仍从 cli_agent 取这些名字
@@ -96,6 +98,7 @@ def build_status_line(
 ) -> str:
     """输入框上方的状态行：模型 · 工具模式 · 会话 · 沙箱 · 上下文 meter。"""
     bits = [f"模型 {model or '未知'}", f"工具 {tool_mode}"]
+    bits.append(f"主题 {theme_name()}")
     bits.append(f"会话 {conversation_id}" if conversation_id else "会话 新")
     if sandbox:
         bits.append(f"沙箱 {sandbox}")
@@ -110,16 +113,15 @@ def build_status_line(
 def show_context(base_url: str, conversation_id: int | None) -> None:
     """上下文占用统计：消息条数 / token 预算 / 滚动摘要进度。"""
     if not conversation_id:
-        print(paint("还没有会话，先提问。", "yellow"))
+        print(paint("还没有会话，先提问。", "warn"))
         return
     stats = fetch_context_stats(base_url, conversation_id)
     if stats is None:
-        print(paint("读取上下文统计失败（后端未启动或接口异常）。", "red"))
+        print(paint("读取上下文统计失败（后端未启动或接口异常）。", "danger"))
         return
 
     def _bar(cur: int, cap: int, width: int = 24) -> str:
-        filled = int(width * min(1.0, cur / max(1, cap)))
-        return "█" * filled + "░" * (width - filled)
+        return progress_bar(cur, cap, width)
 
     count = int(stats.get("message_count") or 0)
     effective_raw = stats.get("effective_history_messages")
@@ -136,37 +138,41 @@ def show_context(base_url: str, conversation_id: int | None) -> None:
     suffix = f"，会话累计 {count} 条" if count != effective else ""
     if trimmed_msgs:
         suffix += f"，窗口 {window_msgs} 条已裁 {trimmed_msgs}"
-    print(paint("上下文占用", "cyan", bold=True))
+    print(paint("上下文占用", "accent", bold=True))
     print(
-        paint(
-            f"   消息   {_bar(effective, high)} {effective} 条发给模型"
+        paint("   消息   ", "muted")
+        + paint(_bar(effective, high), progress_color(effective, high))
+        + paint(
+            f" {effective} 条发给模型"
             f"（上限 {max_msgs}，超 {high} 自动压缩{suffix}）",
-            "dim",
+            "muted",
         )
     )
     tok_extra = f"，窗口估算 {fmt_num(window_tokens)}" if window_tokens != tokens else ""
     if trimmed_tokens:
         tok_extra += f"，已裁 {fmt_num(trimmed_tokens)}"
     print(
-        paint(
-            f"   tokens {_bar(tokens, budget)} {fmt_num(tokens)}/{fmt_num(budget)}"
+        paint("   tokens ", "muted")
+        + paint(_bar(tokens, budget), progress_color(tokens, budget))
+        + paint(
+            f" {fmt_num(tokens)}/{fmt_num(budget)}"
             f"（下一轮发送估算{tok_extra}）",
-            "dim",
+            "muted",
         )
     )
     source = stats.get("budget_source")
     if source:
-        print(paint(f"   预算   {fmt_num(budget)} tokens（{source}）", "dim"))
+        print(paint(f"   预算   {fmt_num(budget)} tokens（{source}）", "muted"))
     if stats.get("summary_chars"):
         print(
             paint(
                 f"   摘要   {stats['summary_chars']} 字 · 已覆盖 "
                 f"{stats.get('summary_covered_messages', 0)} 条早期消息",
-                "dim",
+                "muted",
             )
         )
     else:
-        print(paint("   摘要   未生成", "dim"))
+        print(paint("   摘要   未生成", "muted"))
     recent_runs = int(stats.get("recent_runs") or 0)
     if recent_runs:
         rate = stats.get("recent_cache_hit_rate")
@@ -175,25 +181,25 @@ def show_context(base_url: str, conversation_id: int | None) -> None:
             paint(
                 f"   缓存   {rate_txt} 命中率（近 {recent_runs} 次运行 · "
                 f"主循环 {stats.get('recent_llm_calls', 0)} 次调用）",
-                "dim",
+                "muted",
             )
         )
     if stats.get("compaction_would_trigger"):
-        print(paint("   超出软窗口，下一轮将自动压缩（也可 /compact 立即压缩）。", "yellow"))
+        print(paint("   超出软窗口，下一轮将自动压缩（也可 /compact 立即压缩）。", "warn"))
     else:
-        print(paint("   未超预算，暂不需要压缩。", "dim"))
+        print(paint("   未超预算，暂不需要压缩。", "muted"))
 
 
 def run_compact(base_url: str, conversation_id: int | None) -> None:
     """手动压缩：保留近期消息，更早的并入滚动摘要。"""
     if not conversation_id:
-        print(paint("还没有会话，先提问。", "yellow"))
+        print(paint("还没有会话，先提问。", "warn"))
         return
-    print(paint("压缩中…（需要一次模型调用，稍等）", "dim"))
+    print(paint("压缩中…（需要一次模型调用，稍等）", "muted"))
     try:
         result = http_json(base_url, "POST", f"/api/agent/compact/{conversation_id}", timeout=180)
     except Exception as exc:
-        print(paint(f"压缩失败：{exc}", "red"))
+        print(paint(f"压缩失败：{exc}", "danger"))
         return
     fetch_context_stats(base_url, conversation_id)  # 摘要进度变了，meter 同步
     if result.get("compacted"):
@@ -202,11 +208,11 @@ def run_compact(base_url: str, conversation_id: int | None) -> None:
                 f"✔ 已压缩：保留最近 {result.get('kept_messages')} 条，"
                 f"{result.get('summarized_messages')} 条并入摘要"
                 f"（{result.get('summary_chars')} 字）。",
-                "green",
+                "success",
             )
         )
     else:
-        print(paint(f"未压缩：{result.get('reason') or '无需压缩'}", "yellow"))
+        print(paint(f"未压缩：{result.get('reason') or '无需压缩'}", "warn"))
 
 
 def run_rewind(base_url: str, conversation_id: int | None, reader: KeyReader, arg: str) -> str | None:
@@ -215,28 +221,28 @@ def run_rewind(base_url: str, conversation_id: int | None, reader: KeyReader, ar
     返回预填文本（被回退消息的内容），None 表示未执行。
     """
     if not conversation_id:
-        print(paint("还没有会话，先提问。", "yellow"))
+        print(paint("还没有会话，先提问。", "warn"))
         return None
     try:
         msgs = http_json(
             base_url, "GET", f"/api/conversations/{conversation_id}/messages", timeout=15
         )
     except Exception as exc:
-        print(paint(f"读取会话消息失败：{exc}", "red"))
+        print(paint(f"读取会话消息失败：{exc}", "danger"))
         return None
     if not isinstance(msgs, list):
         msgs = []
     user_msgs = [m for m in msgs if m.get("role") == "user"][-8:]
     if not user_msgs:
-        print(paint("本会话还没有可回退的用户消息。", "yellow"))
+        print(paint("本会话还没有可回退的用户消息。", "warn"))
         return None
     index = -1
     if arg.isdigit() and 1 <= int(arg) <= len(user_msgs):
         index = int(arg) - 1
     else:
-        print(paint("最近的用户消息（输入序号回退，回车取消）：", "cyan", bold=True))
+        print(paint("最近的用户消息（输入序号回退，回车取消）：", "accent", bold=True))
         for i, m in enumerate(user_msgs, 1):
-            print(paint(f"  {i}. {clip(safe_text(m.get('content') or ''), term_width() - 6)}", "dim"))
+            print(paint(f"  {i}. {clip(safe_text(m.get('content') or ''), term_width() - 6)}", "muted"))
         try:
             sel = read_line(reader, []).strip()
         except (Interrupted, QuitRequested):
@@ -245,7 +251,7 @@ def run_rewind(base_url: str, conversation_id: int | None, reader: KeyReader, ar
             sel = ""
         index = int(sel) - 1 if sel.isdigit() and 1 <= int(sel) <= len(user_msgs) else -1
     if index < 0:
-        print(paint("已取消回退。", "dim"))
+        print(paint("已取消回退。", "muted"))
         return None
     target = user_msgs[index]
     try:
@@ -257,18 +263,18 @@ def run_rewind(base_url: str, conversation_id: int | None, reader: KeyReader, ar
             timeout=30,
         )
     except Exception as exc:
-        print(paint(f"回退失败：{exc}", "red"))
+        print(paint(f"回退失败：{exc}", "danger"))
         return None
     removed = result.get("removed")
     extra = "，滚动摘要已重置" if result.get("summary_reset") else ""
-    print(paint(f"✔ 已回退：删除 {removed} 条消息{extra}。原消息已放回输入框，可直接编辑重发。", "green"))
+    print(paint(f"✔ 已回退：删除 {removed} 条消息{extra}。原消息已放回输入框，可直接编辑重发。", "success"))
     return str(target.get("content") or "")
 
 
 def init_project_memory(cwd: str) -> None:
     path = os.path.join(cwd, "AGENTS.md")
     if os.path.exists(path):
-        print(paint("AGENTS.md 已存在，未覆盖。", "yellow"))
+        print(paint("AGENTS.md 已存在，未覆盖。", "warn"))
         return
     template = (
         "# AGENTS.md\n\n"
@@ -282,7 +288,7 @@ def init_project_memory(cwd: str) -> None:
     )
     with open(path, "w", encoding="utf-8") as f:
         f.write(template)
-    print(paint(f"已创建 {path}，下一轮对话会自动加载。", "green"))
+    print(paint(f"已创建 {path}，下一轮对话会自动加载。", "success"))
 
 
 def show_project_memory(cwd: str) -> None:
@@ -303,18 +309,18 @@ def show_project_memory(cwd: str) -> None:
     if os.path.exists(user) and user not in seen:
         paths.append(user)
     if not paths:
-        print(paint("未找到任何 AGENTS.md（可用 /init 在当前目录创建）。", "yellow"))
+        print(paint("未找到任何 AGENTS.md（可用 /init 在当前目录创建）。", "warn"))
         return
     for p in paths:
-        print(paint(f"── {p}", "cyan", bold=True))
+        print(paint(f"── {p}", "accent", bold=True))
         try:
             with open(p, encoding="utf-8") as f:
                 content = f.read()
         except Exception as exc:
-            print(paint(f"  读取失败：{exc}", "red"))
+            print(paint(f"  读取失败：{exc}", "danger"))
             continue
         for line in content.splitlines()[:40]:
-            print(paint(clip(line, term_width() - 2), "dim"))
+            print(paint(clip(line, term_width() - 2), "muted"))
 
 
 # ------------------------------------------------------------------ 权限审批
@@ -456,47 +462,6 @@ def run_headless(
     return 0
 
 
-def print_banner(model: str | None, tool_mode: str, has_agents: bool) -> None:
-    """圆角欢迎横幅（模型/目录/记忆）+ 分栏命令与快捷键总览（类 Claude Code 启动页）。"""
-    rows = [
-        paint("模型 ", "dim")
-        + paint(model or "未知", "cyan")
-        + paint("   工具模式 ", "dim")
-        + paint(tool_mode, "cyan"),
-        paint("目录 ", "dim") + clip(safe_text(os.getcwd()), max(20, term_width() - 10)),
-        paint("记忆 ", "dim")
-        + ("已加载 AGENTS.md" if has_agents else paint("未创建（/init 可建）", "dim")),
-    ]
-    _boxed(rows, "知问 ZhiWen - 终端版", "cyan")
-    groups = [
-        ("会话", "/new 新会话 · /resume [序号|关键词] 恢复 · /continue 续跑 · /abandon 丢弃 · /clear 清屏 · /exit 退出"),
-        ("上下文", "/context 占用 · /compact 压缩 · /rewind 回退 · /todos 任务"),
-        ("查看", "/output [n] 展开输出 · /cost 用量 · /status 状态 · /tools 模式"),
-        ("模型", "/model [序号|名称] 切换供应商 · /export [md|json] 导出会话"),
-        ("诊断", "/timeline 快照回滚 · /doctor 环境诊断 · /mcp · /skills"),
-        ("输入", "@路径 附加文件/图片 · !命令 直接执行 · Ctrl+J 换行"),
-        ("记忆", "/init 创建 AGENTS.md · /memory 项目记忆"),
-    ]
-    wname = max(strwidth(name) for name, _ in groups)
-    for name, cmds in groups:
-        pad = " " * (wname - strwidth(name) + 1)
-        prefix = "  " + name + pad
-        body = wrap_styled(cmds, max(20, term_width() - strwidth(prefix)))
-        for i, line in enumerate(body or [""]):
-            head = paint(prefix, "cyan") if i == 0 else " " * strwidth(prefix)
-            print(head + paint(line, "dim"))
-    quick_prefix = "  快捷 "
-    quick = (
-        "? 帮助 · Ctrl+J 换行 · Ctrl+O 分页 · Ctrl+R 搜索 · Ctrl+Y 重发 · "
-        "Ctrl+L 清屏 · ↑/↓ 历史 · Ctrl+C 打断"
-    )
-    for i, line in enumerate(
-        wrap_styled(quick, max(20, term_width() - strwidth(quick_prefix))) or [""]
-    ):
-        head = paint(quick_prefix, "cyan") if i == 0 else " " * strwidth(quick_prefix)
-        print(head + paint(line, "dim"))
-
-
 def main() -> None:
     if sys.platform == "win32":
         try:
@@ -535,22 +500,34 @@ def main() -> None:
     args = parser.parse_args()
 
     base = f"http://{args.host}:{args.port}"
-    if check_backend(base) is None:
+    # 启动即时反馈：连接/读配置慢时先给一行提示，完成后原地清掉
+    transient = sys.stdout.isatty() and not args.print_query
+    if transient:
+        print(paint("正在连接知问后端…", "muted"), end="", flush=True)
+    health = check_backend(base)
+    if transient:
+        print("\r\033[2K", end="", flush=True)
+    if health is None:
         print()
-        print(paint("✖ 后端未启动或不可达：" + base, "red"))
+        print(paint(f"{glyph('error')} 后端未启动或不可达：" + base, "danger"))
         print("  请先启动依赖服务（MySQL / OpenSearch / 后端）：")
         print("    - 一键启动：仓库根目录运行 start_all.bat（会检查并拉起所需服务）")
         print("    - 只重启后端：backend\\restart_backend.ps1")
         print("    - 启动失败先看 backend\\uvicorn.err.log")
         print()
         raise SystemExit(1)
+    backend_version = (health or {}).get("version")
     tool_mode = args.tool
     sandbox_mode: str | None = args.sandbox
     conversation_id = args.conversation
     cwd = os.getcwd()
     history = load_history(cwd)
     last_question = ""
+    if transient:
+        print(paint("正在读取模型配置…", "muted"), end="", flush=True)
     model = fetch_model_label(base)
+    if transient:
+        print("\r\033[2K", end="", flush=True)
 
     # headless：一次性问答后退出（可接脚本/CI/管道组合）
     if args.print_query:
@@ -565,13 +542,28 @@ def main() -> None:
             )
         )
 
+    # 常驻 PromptSession：避免每轮重建导致闪烁、历史搜索/补全状态丢失
+    session = None
+    if sys.stdin.isatty() and os.environ.get("ZHIWEN_INPUT") != "legacy":
+        try:
+            session = make_prompt_session(history, submit_empty=False)
+        except Exception:
+            session = None
+
     reader = KeyReader()
     screen = Screen()
     last_ctrl_c = 0.0  # 空提示符下双击 Ctrl+C 退出（Claude Code 风格）
     pending_prefill = ""  # /rewind 后放回输入框的预填文本
     try:
         has_agents = os.path.exists(os.path.join(cwd, "AGENTS.md"))
-        print_banner(model, tool_mode, has_agents)
+        print_banner(
+            model,
+            tool_mode,
+            has_agents,
+            version=backend_version,
+            sandbox=sandbox_mode,
+        )
+        maybe_prompt_workspace_trust(base, cwd)
         while True:
             try:
                 # 输入区状态行：模型/工具/会话/沙箱/上下文 meter（对话历史与输入框之间有分隔线）
@@ -581,6 +573,7 @@ def main() -> None:
                     default=pending_prefill,
                     status=build_status_line(model, tool_mode, conversation_id, sandbox_mode),
                     submit_empty=False,
+                    session=session,
                 )
                 pending_prefill = ""
             except Interrupted as exc:
@@ -594,7 +587,7 @@ def main() -> None:
                 if now - last_ctrl_c <= 1.5:
                     break
                 last_ctrl_c = now
-                print(paint("再按一次 Ctrl+C 退出 CLI", "dim"))
+                print(paint("再按一次 Ctrl+C 退出 CLI", "muted"))
                 continue
             except QuitRequested:
                 print()
@@ -605,9 +598,9 @@ def main() -> None:
                 continue
             except RetryRequested:
                 if not last_question:
-                    print(paint("还没有上一条问题。", "yellow"))
+                    print(paint("还没有上一条问题。", "warn"))
                     continue
-                print(paint(f"› {last_question}", "green"))
+                print(paint(f"› {last_question}", "success"))
                 question = last_question
 
             question = question.strip()
@@ -615,16 +608,23 @@ def main() -> None:
                 continue
             save_history(cwd, history)
             if question.startswith("!"):
-                run_shell(question[1:], reader)
+                run_shell(question[1:], reader, base)
                 continue
             if question.startswith("/"):
                 cmd, _, arg = question.partition(" ")
+                cmd = resolve_command(cmd)
                 arg = arg.strip()
                 if cmd in ("/exit", "/quit"):
                     break
                 if cmd == "/clear":
                     _clear_screen()
-                    print_banner(model, tool_mode, has_agents)
+                    print_banner(
+                        model,
+                        tool_mode,
+                        has_agents,
+                        version=backend_version,
+                        sandbox=sandbox_mode,
+                    )
                     continue
                 if cmd == "/new":
                     conversation_id = None
@@ -633,7 +633,7 @@ def main() -> None:
                         os.remove(os.path.join(cwd, SESSION_FILE))
                     except OSError:
                         pass
-                    print(paint("已开启新会话。", "dim"))
+                    print(paint("已开启新会话。", "muted"))
                     continue
                 if cmd == "/resume":
                     selected = pick_conversation(base, reader, arg)
@@ -643,28 +643,28 @@ def main() -> None:
                     titles = fetch_conversation_titles(base)
                     title = titles.get(conversation_id, "")
                     label = title if title and title != "新对话" else f"会话 {conversation_id}"
-                    print(paint(f"已恢复会话 {conversation_id}（{label}）。", "dim"))
+                    print(paint(f"已恢复会话 {conversation_id}（{label}）。", "muted"))
                     fetch_context_stats(base, conversation_id)  # 状态行 meter 换源
                     # 加载并显示最近的对话上下文，方便确认从哪继续
                     recent = fetch_conversation_messages(base, conversation_id)
                     if recent:
-                        print(paint("── 最近对话 ──", "cyan", bold=True))
+                        print(paint("── 最近对话 ──", "accent", bold=True))
                         for m in recent:
                             role = m.get("role")
                             content = safe_text(m.get("content") or "")[:300]
                             if role == "user":
-                                print(paint(f"  你：{content}", "green"))
+                                print(paint(f"  你：{content}", "success"))
                             elif role == "assistant":
                                 # 工具轮消息可能含大量 XML/JSON，只显示摘要前段
                                 snippet = content[:200]
                                 if "<tool_calls" in content or "<invoke" in content:
                                     snippet = "（工具调用步骤）"
-                                print(paint(f"  AI：{snippet}", "dim"))
+                                print(paint(f"  AI：{snippet}", "muted"))
                     continue
                 if cmd == "/model":
                     new_model, message = switch_model(base, arg, reader)
                     if message:
-                        print(paint(message, "green" if new_model else "yellow"))
+                        print(paint(message, "success" if new_model else "warn"))
                     if new_model:
                         model = new_model
                     continue
@@ -681,12 +681,15 @@ def main() -> None:
                 if cmd == "/tools":
                     if arg in ("auto", "knowledge", "web", "none"):
                         tool_mode = arg
-                        print(paint(f"工具模式已切换为：{tool_mode}", "dim"))
+                        print(paint(f"工具模式已切换为：{tool_mode}", "muted"))
                     else:
-                        print(paint("用法：/tools auto|knowledge|web|none", "yellow"))
+                        print(paint("用法：/tools auto|knowledge|web|none", "warn"))
                     continue
                 if cmd == "/doctor":
                     doctor(base)
+                    continue
+                if cmd == "/permissions":
+                    show_permissions(base, arg)
                     continue
                 if cmd == "/mcp":
                     show_mcp(base, arg)
@@ -700,7 +703,7 @@ def main() -> None:
                     continue
                 if cmd == "/continue":
                     if not conversation_id:
-                        print(paint("当前没有会话（先提问，或 /resume 恢复）。", "yellow"))
+                        print(paint("当前没有会话（先提问，或 /resume 恢复）。", "warn"))
                         continue
                     try:
                         st = http_json(
@@ -713,12 +716,12 @@ def main() -> None:
                         print(
                             paint(
                                 f"读取会话状态失败：{http_error_detail(exc)}",
-                                "red",
+                                "danger",
                             )
                         )
                         continue
                     except Exception as exc:
-                        print(paint(f"读取会话状态失败：{exc}", "red"))
+                        print(paint(f"读取会话状态失败：{exc}", "danger"))
                         continue
                     if not st.get("interrupted"):
                         hint = (
@@ -726,7 +729,7 @@ def main() -> None:
                             if st.get("pending")
                             else "没有未完成的一轮"
                         )
-                        print(paint(f"/continue 只用于续跑被中断的一轮：{hint}。", "yellow"))
+                        print(paint(f"/continue 只用于续跑被中断的一轮：{hint}。", "warn"))
                         continue
                     conversation_id = stream_question(
                         base,
@@ -738,10 +741,11 @@ def main() -> None:
                         sandbox_mode,
                         continue_run=True,
                     )
+                    pending_prefill = PENDING_DRAFT.take()
                     continue
                 if cmd == "/abandon":
                     if not conversation_id:
-                        print(paint("当前没有会话。", "yellow"))
+                        print(paint("当前没有会话。", "warn"))
                         continue
                     try:
                         res = http_json(
@@ -751,17 +755,17 @@ def main() -> None:
                             timeout=10,
                         ) or {}
                     except Exception as exc:
-                        print(paint(f"丢弃失败：{exc}", "red"))
+                        print(paint(f"丢弃失败：{exc}", "danger"))
                         continue
                     if res.get("ok"):
                         print(
                             paint(
                                 "已丢弃未完成的一轮（保留历史回答），可以继续提问。",
-                                "green",
+                                "success",
                             )
                         )
                     else:
-                        print(paint("没有可丢弃的未完成运行。", "yellow"))
+                        print(paint("没有可丢弃的未完成运行。", "warn"))
                     continue
                 if cmd == "/todos":
                     fetch_todos(base, conversation_id)
@@ -789,12 +793,21 @@ def main() -> None:
                     if arg in ("docker", "subprocess"):
                         sandbox_mode = arg
                         tip = "容器沙箱（无网络/只读根/限资源）" if arg == "docker" else "宿主执行"
-                        print(paint(f"命令沙箱已切换为：{arg}（{tip}）。", "dim"))
+                        print(paint(f"命令沙箱已切换为：{arg}（{tip}）。", "muted"))
                     elif arg in ("off", "auto", ""):
                         sandbox_mode = None
-                        print(paint("命令沙箱：跟随设置页配置（/sandbox docker|subprocess 切换）。", "dim"))
+                        print(paint("命令沙箱：跟随设置页配置（/sandbox docker|subprocess 切换）。", "muted"))
                     else:
-                        print(paint("用法：/sandbox docker|subprocess|off", "yellow"))
+                        print(paint("用法：/sandbox docker|subprocess|off", "warn"))
+                    continue
+                if cmd == "/theme":
+                    print(paint(change_theme(arg), "muted"))
+                    continue
+                if cmd == "/icons":
+                    print(paint(change_icons(arg), "muted"))
+                    continue
+                if cmd == "/verbose":
+                    print(paint(change_verbose(arg), "muted"))
                     continue
                 if cmd == "/status":
                     bits = [
@@ -802,11 +815,13 @@ def main() -> None:
                         f"会话={conversation_id or '新会话'}",
                         f"模型={model or '未知'}",
                         f"沙箱={sandbox_mode or '跟随设置'}",
+                        f"主题={theme_name()}",
+                        f"过程={'开' if verbose_on() else '关'}",
                     ]
                     meter = ctx_meter(LAST_CONTEXT.get("stats"))
                     if meter:
                         bits.append(meter)
-                    print(paint(" · ".join(bits), "dim"))
+                    print(paint(" · ".join(bits), "muted"))
                     continue
                 if cmd == "/help":
                     print(
@@ -815,21 +830,25 @@ def main() -> None:
                             "/todos 任务清单 · /status 状态 · /cost 用量 · /clear 清屏\n"
                             "/context 上下文占用 · /compact 手动压缩 · /rewind 消息回退\n"
                             "/output [n] 分页查看工具输出 · /sandbox docker|subprocess|off 命令沙箱\n"
+                            "/theme dark|light|auto 主题 · /icons ascii|emoji 图标\n"
+                            "/verbose on|off 过程信息（标题/思考摘要/hook）\n"
                             "/init 创建 AGENTS.md · /memory 项目记忆 · /resume [序号|关键词] 恢复会话\n"
                             "/model [序号|名称] 切换供应商 · /export [md|json] 导出会话\n"
                             "/timeline [序号] 检查点回滚 · /doctor 环境诊断 · /mcp · /skills\n"
+                            "/permissions [revoke <id>|audit] 权限规则与最近决定\n"
                             "/continue 续跑被中断的一轮（进程被杀/异常退出后）\n"
-                            "!命令 直接执行 shell · @路径 附加文件/图片 · Ctrl+J 换行\n"
-                            "Ctrl+C/Esc 打断 · Ctrl+L 清屏 · Ctrl+R 历史搜索 · Ctrl+Y 重发 · Ctrl+O 分页\n"
-                            "↑/↓ 历史\n"
+                            "!命令 直接执行 shell（沿用 COMMAND_SHELL 后端） · @路径 附加文件/图片 · Ctrl+J 换行\n"
+                            "Ctrl+C 打断 · Esc 关闭补全/面板 · 双击 Esc（1 秒内）清空输入\n"
+                            "Ctrl+L 清屏 · Ctrl+R 历史搜索 · Ctrl+Y 重发 · Ctrl+O 分页 · ↑/↓ 历史\n"
+                            "别名：/q 退出 · /h 帮助 · /c 清屏 · /r 恢复 · /m 模型 · /s 状态 · /t 任务 · /x 导出\n"
                             "分页内：/ 搜索 · n/N 下一处 · g/G 首尾 · q 返回\n"
-                            "环境变量：NO_COLOR=1 关色 · ZHIWEN_THEME=dark|light · ZHIWEN_ASCII=1\n"
+                            "环境变量：NO_COLOR=1 关色 · ZHIWEN_THEME=dark|light · ZHIWEN_ASCII=1 · ZHIWEN_ICONS=ascii|emoji\n"
                             "          ZHIWEN_PAGER=0 关分页 · ZHIWEN_INPUT=legacy 强制旧输入（排查终端兼容）",
-                            "dim",
+                            "muted",
                         )
                     )
                     continue
-                print(paint(f"未知命令：{cmd}（/help 查看）", "yellow"))
+                print(paint(f"未知命令：{cmd}（/help 查看）", "warn"))
                 continue
             last_question = question
             question, attachment_ids, images = expand_file_mentions(
@@ -846,12 +865,13 @@ def main() -> None:
                 attachment_ids=attachment_ids,
                 images=images,
             )
+            pending_prefill = PENDING_DRAFT.take()
     except KeyboardInterrupt:
         print()
     finally:
         reader.stop()
         save_history(cwd, history)
-        print(paint("再见。", "dim"))
+        print(paint("再见。", "muted"))
 
 
 if __name__ == "__main__":

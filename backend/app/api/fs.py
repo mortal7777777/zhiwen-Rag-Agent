@@ -54,19 +54,23 @@ def _client_is_local(request: Request) -> bool:
 
 
 def require_local_or_token(request: Request | None) -> None:
-    """高敏管理写操作守卫：未开启全局 API Token 时，仅允许本机请求修改宿主目录/命令配置。"""
+    """高敏管理操作守卫（纵深防御）：必须携带有效 API Token。
+
+    2026-12-22（权限模型 v2 · C3）：全局 API Token 默认开启，中间件已覆盖除
+    /api/livez、/api/readyz 外的全部 /api/*；本函数**不再把 loopback 当可信**
+    （仅限本机的旧语义已移除），仅作为路由内的第二道校验，防止中间件被误删
+    或顺序变化。request=None 仅供单测直接调用端点函数时放行。
+    """
     if request is None:
         return
-    from ..config import get_settings
+    from ..api_auth import get_active_token, token_matches_request
 
-    if get_settings().api_token:
-        return
-    host = getattr(getattr(request, "client", None), "host", "") or ""
-    if host == "testclient" or _client_is_local(request):
+    token = get_active_token()
+    if token and token_matches_request(request, token):
         return
     raise HTTPException(
-        status_code=403,
-        detail="未配置 ZHIWEN_API_TOKEN 时，该高敏操作仅允许本机（127.0.0.1 / ::1）访问",
+        status_code=401,
+        detail="未授权：缺少或错误的 API Token",
     )
 
 

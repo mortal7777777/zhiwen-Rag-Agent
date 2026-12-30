@@ -13,6 +13,9 @@ const seed = reactive({
   question: '',
 })
 
+// 供对话页 watch：非 0 时立即应用（免去只有 onActivated 才生效，当前页也能收到）
+export const chatSeed = seed
+
 export function seedChat(payload = {}) {
   seed.quote = payload.quote || null
   seed.scope = payload.scope || null

@@ -17,3 +17,8 @@ def test_retrieval_infra_settings_require_full_refresh():
     assert _needs_full_rag_refresh({"data_dir": "D:/docs"})
     assert _needs_full_rag_refresh({"embedding_provider": "api"})
     assert _needs_full_rag_refresh({"reranker_api_model": "bge-reranker-v2-m3"})
+    # 多模型多索引：列表/激活项变化都会换嵌入客户端或索引绑定
+    assert _needs_full_rag_refresh({"embedding_models": []})
+    assert _needs_full_rag_refresh({"active_embedding_model": "bge-m3"})
+    assert _needs_full_rag_refresh({"reranker_models": []})
+    assert _needs_full_rag_refresh({"active_reranker_model": "bge-reranker-v2-m3"})

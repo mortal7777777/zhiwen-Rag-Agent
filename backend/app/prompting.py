@@ -66,6 +66,21 @@ def _template_for_conversation(db: Session | None, conv: Conversation | None):
     return _fallback_template(db, conv.template_id if conv else None)
 
 
+def current_prompt_fragments(db: Session | None = None) -> dict[str, str]:
+    """当前生效的提示词片段（DB 最新版覆盖代码默认；供预览/渲染使用）。"""
+    fragments = {k: str(v) for k, v in (default_fragments() or {}).items()}
+    if db is None:
+        return fragments
+    try:
+        for item in repo.list_prompt_fragments(db):
+            key = str(item.get("key") or "")
+            if key:
+                fragments[key] = str(item.get("content") or "")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("读取当前提示词片段失败，使用默认片段：%s", exc)
+    return fragments
+
+
 def _build_bundle(db: Session, tpl) -> dict:
     versions = repo.list_template_versions(db, tpl.id)
     if not versions:

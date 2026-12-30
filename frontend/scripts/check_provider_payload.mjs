@@ -8,7 +8,12 @@
  *   - 掩码 Key、_modelsText、headers 文本按约定转换。
  * 无浏览器、无后端，Node 直接跑（package.json 的 check:payload）。
  */
-import { headersToText, providerToPayload } from '../src/composables/providerPayload.js'
+import {
+  headersToText,
+  modelWindowsToText,
+  parseModelWindowsText,
+  providerToPayload,
+} from '../src/composables/providerPayload.js'
 
 const failures = []
 function check(name, cond, extra = '') {
@@ -85,6 +90,24 @@ check(
   JSON.stringify(visionCaps.vision_models) ===
     JSON.stringify(['deepseek-v4.1-flash', '*-vl-*']),
 )
+const windowCaps = providerToPayload({
+  ...card,
+  context_window: 128000,
+  _modelWindowsText: 'deepseek-v4*: 128000\n# 注释忽略\n坏行\nqwen2.5-72b = 32768',
+})
+check('context_window 保留', windowCaps.context_window === 128000)
+check(
+  'model_context_windows 从输入解析（: 与 = 均可）',
+  JSON.stringify(windowCaps.model_context_windows) ===
+    JSON.stringify({ 'deepseek-v4*': 128000, 'qwen2.5-72b': 32768 }),
+  JSON.stringify(windowCaps.model_context_windows),
+)
+check(
+  'modelWindowsToText 往返',
+  JSON.stringify(parseModelWindowsText(modelWindowsToText({ 'a*': 64000 }))) ===
+    JSON.stringify({ 'a*': 64000 }),
+)
+check('空窗口映射 → 空对象', JSON.stringify(parseModelWindowsText('  ')) === '{}')
 
 const vision = providerToPayload({ ...card, type: 'vision' })
 check(

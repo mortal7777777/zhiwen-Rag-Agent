@@ -258,3 +258,94 @@ def test_collect_resyncs_after_stale(monkeypatch):
     )
     assert outcome["auto_done"] is True
     assert outcome["text"] == "最终回答"
+
+
+def test_collect_plan_edit_then_approve(monkeypatch):
+    monkeypatch.setattr(
+        pending_mod,
+        "fetch_pending",
+        lambda base, cid: {"pending": True, "created_at": 1.0},
+    )
+    calls = {"n": 0}
+
+    def ask_plan(reader, plan, stale_event=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"__edit__": True}
+        return {
+            "approved": True,
+            "steps": list(plan.get("steps") or []),
+            "reason": "",
+        }
+
+    seen = []
+
+    def edit_plan(reader, plan):
+        seen.append(list(plan.get("steps") or []))
+        return ["新步骤"]
+
+    payload = {
+        "conversation_id": 1,
+        "created_at": 1.0,
+        "ops": [],
+        "plan": {"summary": "计划", "steps": ["a"]},
+    }
+    outcome = pending_mod.collect_suspended_decisions(
+        "http://x",
+        1,
+        payload,
+        None,
+        _Screen(),
+        lambda *a, **k: None,
+        ask_plan,
+        edit_plan=edit_plan,
+    )
+    body = outcome["resume_body"]
+    assert body["plan"]["steps"] == ["新步骤"]
+    assert seen == [["a"]]
+
+
+def test_collect_details_then_approve(monkeypatch):
+    monkeypatch.setattr(
+        pending_mod,
+        "fetch_pending",
+        lambda base, cid: {"pending": True, "created_at": 1.0},
+    )
+    calls = {"n": 0}
+
+    def ask_op(reader, op, stale_event=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"__details__": True}
+        return {
+            "call_id": op["call_id"],
+            "approve": True,
+            "reason": "",
+            "remember_session": False,
+            "remember_forever": False,
+        }
+
+    details = []
+
+    def details_op(reader, op):
+        details.append(op["call_id"])
+
+    payload = {
+        "conversation_id": 1,
+        "created_at": 1.0,
+        "ops": [{"call_id": "c1"}],
+        "plan": None,
+    }
+    outcome = pending_mod.collect_suspended_decisions(
+        "http://x",
+        1,
+        payload,
+        None,
+        _Screen(),
+        ask_op,
+        lambda *a, **k: None,
+        details_op=details_op,
+    )
+    body = outcome["resume_body"]
+    assert details == ["c1"]
+    assert body["decisions"][0]["approve"] is True

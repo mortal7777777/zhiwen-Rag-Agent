@@ -36,6 +36,19 @@ export function useToolStatus() {
     else stopTicker()
   }
 
+  /**
+   * 只更新活动文案（思考链增量这类高频事件用）：
+   * 相位不变时不重置计时，否则秒数永远停在 0，看起来像卡住。
+   */
+  function updateActivityText(text, phase) {
+    const nextPhase = phase || statusPhase.value || 'thinking'
+    const phaseChanged = nextPhase !== statusPhase.value
+    statusPhase.value = nextPhase
+    if (text) currentTool.value = text
+    if (phaseChanged) statusElapsed.value = 0
+    if (currentTool.value) startTicker()
+  }
+
   function clearActivity() {
     currentTool.value = ''
     statusPhase.value = ''
@@ -63,6 +76,7 @@ export function useToolStatus() {
     statusElapsed,
     activityLabel,
     setActivity,
+    updateActivityText,
     clearActivity,
   }
 }

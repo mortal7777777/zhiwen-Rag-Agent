@@ -1,0 +1,90 @@
+/* 全局右键菜单（utils/contextMenu.js + components/ContextMenu.vue） */
+.app-context-menu {
+  position: fixed;
+  z-index: 4500;
+  min-width: 188px;
+  max-width: 300px;
+  max-height: min(70vh, 480px);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-pop);
+  color: var(--text-1);
+  font-size: var(--font-sm);
+  user-select: none;
+}
+
+.app-context-title {
+  padding: 5px 9px 4px;
+  color: var(--text-3);
+  font-size: var(--font-2xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-context-heading {
+  padding: 6px 9px 2px;
+  color: var(--text-3);
+  font-size: var(--font-2xs);
+  letter-spacing: 0.02em;
+}
+
+.app-context-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.app-context-item {
+  width: 100%;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-context-item:hover:not(:disabled),
+.app-context-item:focus-visible:not(:disabled) {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.app-context-item.active {
+  color: var(--primary-text);
+}
+
+.app-context-item.danger {
+  color: var(--danger-text);
+}
+
+.app-context-item.disabled,
+.app-context-item:disabled {
+  color: var(--text-3);
+  cursor: default;
+  opacity: 0.7;
+}
+
+.app-context-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-context-hint {
+  flex-shrink: 0;
+  color: var(--text-3);
+  font-size: var(--font-2xs);
+}

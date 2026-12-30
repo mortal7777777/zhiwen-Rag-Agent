@@ -2,7 +2,7 @@
   <div class="settings-pane">
     <div class="pane-head">
       <div class="pane-title">应用设置</div>
-      <div class="pane-sub">版本与更新 · 启动项 · 通知与托盘 · 本机后端</div>
+      <div class="pane-sub">桌面客户端专属：版本与更新 · 启动与窗口 · 快捷键 · 通知 · 本机后端 / 远程连接</div>
     </div>
 
     <div v-if="!available" class="settings-section">
@@ -76,21 +76,100 @@
               @change="(value) => apply({ minimizeToTray: value })"
             />
           </div>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-label">快捷键</div>
+        <div class="generic-form">
           <div class="generic-row">
-            <span class="generic-label">全局快捷键</span>
-            <div class="desktop-inline">
-              <el-input
-                v-model="hotkeyDraft"
+            <span class="generic-label">全局快捷键（唤出 / 隐藏窗口）</span>
+            <div class="desktop-inline hotkey-inline">
+              <button
+                ref="hotkeyCaptureEl"
+                type="button"
+                class="hotkey-capture"
+                :class="{
+                  capturing: hotkeyCapturing,
+                  empty: !hotkeyDisplayKeys.length,
+                  invalid: !!hotkeyError,
+                }"
+                :aria-label="
+                  hotkeyCapturing
+                    ? '正在录制全局快捷键，请按下组合键'
+                    : '全局快捷键，点击后按下组合键'
+                "
+                :title="hotkeyDraft ? `已识别：${hotkeyDraft}（点击后可重新按下组合键）` : '点击后按下组合键'"
+                @click="onHotkeyClick"
+                @focus="onHotkeyFocus"
+                @blur="onHotkeyBlur"
+                @keydown="onHotkeyKeydown"
+                @keyup="onHotkeyKeyup"
+              >
+                <span v-if="hotkeyDisplayKeys.length" class="shortcut-settings-keys hotkey-keys">
+                  <template v-for="(key, idx) in hotkeyDisplayKeys" :key="`${key}-${idx}`">
+                    <kbd>{{ key }}</kbd>
+                    <span
+                      v-if="idx < hotkeyDisplayKeys.length - 1"
+                      class="shortcut-settings-plus"
+                    >+</span>
+                  </template>
+                </span>
+                <span v-else class="hotkey-placeholder">
+                  {{ hotkeyCapturing ? '请按下组合键…' : '点击后按下组合键' }}
+                </span>
+              </button>
+              <el-button size="small" :loading="hotkeySaving" @click="saveHotkey">保存</el-button>
+              <el-button
+                v-if="hotkeyDraft"
                 size="small"
-                placeholder="Control+Alt+Z"
-                spellcheck="false"
-              />
-              <el-button size="small" @click="saveHotkey">保存</el-button>
+                text
+                :disabled="hotkeySaving"
+                @click="clearHotkeyDraft"
+              >
+                清空
+              </el-button>
             </div>
           </div>
         </div>
         <div class="provider-hint">
-          用于唤出/隐藏窗口（默认 Control+Alt+Z）；留空表示不注册，被其他应用占用时会提示并恢复旧值。
+          点击输入框后直接按下键盘组合键即可识别（需包含 Ctrl / Alt / ⌘ 之一，默认 Control+Alt+Z）；
+          录制时 Esc 取消、Backspace / Delete 清空，留空保存表示不注册，被其他应用占用时会提示并恢复旧值。
+        </div>
+        <div
+          v-if="hotkeyHint"
+          class="hotkey-hint"
+          :class="{ 'is-error': !!hotkeyError, 'is-recording': hotkeyCapturing && !hotkeyError }"
+          role="status"
+          aria-live="polite"
+        >
+          {{ hotkeyHint }}
+        </div>
+        <div class="shortcut-settings-grid desktop-shortcut-grid">
+          <div
+            v-for="group in shortcutGroups"
+            :key="group.title"
+            class="shortcut-settings-group"
+          >
+            <div class="shortcut-settings-group-title">{{ group.title }}</div>
+            <div
+              v-for="row in group.items"
+              :key="row.desc"
+              class="shortcut-settings-row"
+            >
+              <span class="shortcut-settings-keys">
+                <template v-for="(key, idx) in row.keys" :key="idx">
+                  <kbd>{{ key }}</kbd>
+                  <span v-if="idx < row.keys.length - 1" class="shortcut-settings-plus">+</span>
+                </template>
+              </span>
+              <span class="shortcut-settings-desc">{{ row.desc }}</span>
+            </div>
+          </div>
+        </div>
+        <div class="settings-tip">
+          以上为对话页固定键位（按当前平台{{ shortcutPlatformLabel }}显示）。在对话页输入框外按
+          <kbd>?</kbd> 或输入 <code>/help</code> 可随时唤出斜杠命令与快捷键速查卡。
         </div>
       </div>
 
@@ -105,12 +184,24 @@
             />
           </div>
         </div>
+        <div class="provider-hint">
+          窗口未聚焦时发送系统通知：回答完成、待审批 / 计划确认 / 提问。点击通知会打开对应会话并定位待确认卡片；
+          单一批次的普通审批与计划确认通知还带有「批准 / 拒绝」按钮，可直接在通知上完成决定
+          （高危操作与混合批次只提示点击前往界面处理）。
+        </div>
       </div>
 
       <div class="settings-section">
         <div class="settings-label">本机后端</div>
         <div class="generic-form">
           <div class="generic-row">
+            <span class="generic-label">当前模式</span>
+            <span class="desktop-value">
+              {{ form.mode === 'remote' ? '远程服务器' : '本机后端' }}
+              <span class="desktop-tag">{{ form.mode === 'remote' ? '连接远程后端' : '本机 / 自动复用' }}</span>
+            </span>
+          </div>
+          <div v-if="form.mode !== 'remote'" class="generic-row">
             <span class="generic-label">项目根目录</span>
             <div class="desktop-inline wide">
               <el-input
@@ -124,8 +215,13 @@
           </div>
         </div>
         <div class="provider-hint">
-          打包版启动本机后端需要知道知问仓库位置（含 backend 目录）；开发模式自动使用仓库目录。
-          <template v-if="effectiveRoot">当前生效：{{ effectiveRoot }}</template>
+          <template v-if="form.mode === 'remote'">
+            远程服务器模式：主界面连接远程后端，本机项目根目录不生效；可在下方「连接设置」切换回本机模式或修改服务器地址。
+          </template>
+          <template v-else>
+            打包版启动本机后端需要知道知问仓库位置（含 backend 目录）；开发模式自动使用仓库目录。
+            <template v-if="effectiveRoot">当前生效：{{ effectiveRoot }}</template>
+          </template>
         </div>
       </div>
 
@@ -151,22 +247,153 @@
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import {
+  SHORTCUT_GROUPS,
+  detectShortcutPlatform,
+  formatShortcutKeys,
+  hotkeyFromKeyEvent,
+  parseAccelerator,
+} from '../../utils/shortcuts.js'
 
 const shell = typeof window !== 'undefined' ? window.zhiwenShell : null
 const available = !!(shell && typeof shell.getDesktopConfig === 'function')
+const shortcutPlatform = detectShortcutPlatform()
+const shortcutPlatformLabel =
+  shortcutPlatform === 'mac' ? '（macOS）' : shortcutPlatform === 'win' ? '（Windows）' : ''
 
 const version = ref('')
 const packaged = ref(false)
 const effectiveRoot = ref('')
 const hotkeyDraft = ref('')
+const hotkeyCaptureEl = ref(null)
+const hotkeyCapturing = ref(false)
+const hotkeyPendingKeys = ref([])
+const hotkeyError = ref('')
+const hotkeySaving = ref(false)
 const projectRootDraft = ref('')
 const checking = ref(false)
 const form = reactive({
+  mode: 'local',
   launchAtLogin: false,
   notifications: true,
   minimizeToTray: true,
   autoCheckUpdates: true,
+  globalHotkey: '',
+  projectRoot: '',
 })
+
+const shortcutGroups = computed(() =>
+  SHORTCUT_GROUPS.map((group) => ({
+    title: group.title,
+    items: group.items.map((row) => ({
+      desc: row.desc,
+      keys: formatShortcutKeys(row.keys, shortcutPlatform),
+    })),
+  }))
+)
+
+const hotkeyDirty = computed(
+  () => (hotkeyDraft.value || '').trim() !== (form.globalHotkey || '').trim()
+)
+
+// 录制中优先展示当前按住的修饰键；否则展示已识别的草稿组合键。
+const hotkeyDisplayKeys = computed(() => {
+  const tokens = hotkeyPendingKeys.value.length
+    ? hotkeyPendingKeys.value
+    : parseAccelerator(hotkeyDraft.value)
+  return formatShortcutKeys(tokens, shortcutPlatform)
+})
+
+const hotkeyHint = computed(() => {
+  if (hotkeyError.value) return hotkeyError.value
+  if (hotkeyCapturing.value) {
+    return hotkeyPendingKeys.value.length
+      ? '继续按下主键完成录制（Esc 取消，Backspace 清空）'
+      : '录制中：直接按下组合键（Esc 取消，Backspace 清空）'
+  }
+  if (hotkeyDirty.value) return '已识别新组合键，点击「保存」后生效'
+  return ''
+})
+
+function resetHotkeyCapture() {
+  hotkeyCapturing.value = false
+  hotkeyPendingKeys.value = []
+  hotkeyError.value = ''
+}
+
+function onHotkeyClick() {
+  hotkeyError.value = ''
+  hotkeyCapturing.value = true
+  hotkeyCaptureEl.value?.focus()
+}
+
+function onHotkeyFocus() {
+  hotkeyError.value = ''
+  hotkeyCapturing.value = true
+}
+
+function onHotkeyBlur() {
+  resetHotkeyCapture()
+}
+
+function onHotkeyKeydown(event) {
+  const result = hotkeyFromKeyEvent(event, { platform: shortcutPlatform })
+  if (result.type === 'ignore') return
+  if (result.type === 'pending') {
+    event.preventDefault()
+    event.stopPropagation()
+    hotkeyCapturing.value = true
+    hotkeyPendingKeys.value = result.keys
+    hotkeyError.value = ''
+    return
+  }
+  if (result.type === 'commit') {
+    event.preventDefault()
+    event.stopPropagation()
+    hotkeyDraft.value = result.accelerator
+    hotkeyPendingKeys.value = []
+    hotkeyError.value = ''
+    hotkeyCapturing.value = false
+    return
+  }
+  if (result.type === 'clear') {
+    event.preventDefault()
+    event.stopPropagation()
+    hotkeyDraft.value = ''
+    hotkeyPendingKeys.value = []
+    hotkeyError.value = ''
+    hotkeyCapturing.value = false
+    return
+  }
+  if (result.type === 'cancel') {
+    event.preventDefault()
+    event.stopPropagation()
+    hotkeyDraft.value = form.globalHotkey || ''
+    resetHotkeyCapture()
+    hotkeyCaptureEl.value?.blur()
+    return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  hotkeyPendingKeys.value = []
+  hotkeyError.value = result.reason || '不支持的按键组合'
+}
+
+function onHotkeyKeyup(event) {
+  if (!hotkeyCapturing.value) return
+  const result = hotkeyFromKeyEvent(event, { platform: shortcutPlatform })
+  if (result.type === 'pending') {
+    hotkeyPendingKeys.value = result.keys
+  } else if (!result.keys || !result.keys.length) {
+    hotkeyPendingKeys.value = []
+  }
+}
+
+function clearHotkeyDraft() {
+  hotkeyDraft.value = ''
+  hotkeyError.value = ''
+  hotkeyPendingKeys.value = []
+}
 const update = reactive({
   status: 'idle',
   currentVersion: '',
@@ -232,6 +459,7 @@ async function load() {
     Object.assign(form, res?.config || {})
     hotkeyDraft.value = form.globalHotkey || ''
     projectRootDraft.value = form.projectRoot || ''
+    resetHotkeyCapture()
     const state = await shell.getUpdateState?.()
     if (state) syncUpdateState(state)
   } catch {
@@ -239,30 +467,49 @@ async function load() {
   }
 }
 
-async function apply(patch) {
-  if (!available) return false
+async function apply(patch, { silent = false } = {}) {
+  if (!available) return { ok: false, error: '仅桌面客户端可用' }
   try {
     const res = await shell.saveDesktopConfig(patch)
     if (!res || !res.ok) {
-      ElMessage.error((res && res.error) || '保存失败')
-      return false
+      const error = (res && res.error) || '保存失败'
+      if (!silent) ElMessage.error(error)
+      // 保存失败（如热键被占用）：主进程已恢复旧配置，仅把本次提交的字段回退到当前生效值
+      if (patch && 'globalHotkey' in patch) hotkeyDraft.value = form.globalHotkey || ''
+      if (patch && 'projectRoot' in patch) projectRootDraft.value = form.projectRoot || ''
+      return { ok: false, error }
     }
     Object.assign(form, res.config || {})
     hotkeyDraft.value = form.globalHotkey || ''
     projectRootDraft.value = form.projectRoot || ''
-    return true
+    return { ok: true, error: '' }
   } catch {
-    ElMessage.error('保存失败')
-    return false
+    if (!silent) ElMessage.error('保存失败')
+    return { ok: false, error: '保存失败' }
   }
 }
 
 async function saveHotkey() {
-  if (await apply({ globalHotkey: hotkeyDraft.value })) ElMessage.success('快捷键已保存')
+  if (!available || hotkeySaving.value) return
+  hotkeySaving.value = true
+  hotkeyError.value = ''
+  try {
+    const res = await apply({ globalHotkey: hotkeyDraft.value.trim() }, { silent: true })
+    if (res.ok) {
+      resetHotkeyCapture()
+      ElMessage.success(hotkeyDraft.value ? '快捷键已保存' : '已取消全局快捷键')
+    } else {
+      hotkeyError.value = res.error || '保存失败'
+      ElMessage.error(hotkeyError.value)
+    }
+  } finally {
+    hotkeySaving.value = false
+  }
 }
 
 async function saveProjectRoot() {
-  if (await apply({ projectRoot: projectRootDraft.value })) ElMessage.success('项目根目录已保存')
+  const res = await apply({ projectRoot: projectRootDraft.value })
+  if (res.ok) ElMessage.success('项目根目录已保存')
 }
 
 async function checkUpdates() {
@@ -322,7 +569,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--text-3);
-  font-size: 11px;
+  font-size: var(--font-2xs);
 }
 
 .desktop-inline {
@@ -334,6 +581,79 @@ onBeforeUnmount(() => {
 
 .desktop-inline.wide {
   min-width: 420px;
+}
+
+.hotkey-inline {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.hotkey-capture {
+  display: inline-flex;
+  align-items: center;
+  flex: 1;
+  min-width: 180px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-card-2);
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.hotkey-capture:hover {
+  border-color: var(--primary);
+}
+
+.hotkey-capture:focus-visible,
+.hotkey-capture.capturing {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 24%, transparent);
+}
+
+.hotkey-capture.invalid {
+  border-color: var(--danger);
+}
+
+.hotkey-capture.empty.capturing {
+  border-style: dashed;
+}
+
+.hotkey-keys {
+  flex-wrap: wrap;
+}
+
+.hotkey-placeholder {
+  font-size: var(--font-xs);
+  color: var(--text-3);
+}
+
+.hotkey-capture.capturing .hotkey-placeholder {
+  color: var(--primary-text);
+}
+
+.hotkey-hint {
+  margin-top: 6px;
+  font-size: var(--font-xs);
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
+.hotkey-hint.is-recording {
+  color: var(--primary-text);
+}
+
+.hotkey-hint.is-error {
+  color: var(--danger-text);
+}
+
+.desktop-shortcut-grid {
+  margin-top: 14px;
 }
 
 .update-status {

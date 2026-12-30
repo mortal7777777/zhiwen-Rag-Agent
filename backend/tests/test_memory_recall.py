@@ -271,6 +271,60 @@ def test_add_facts_caches_new_fact_vector(monkeypatch):
     assert emb.doc_batches == []  # 既有 3 条全部命中缓存
 
 
+def test_recall_warns_when_scan_limit_reached(monkeypatch, caplog):
+    monkeypatch.setattr(
+        context_mod.repo, "list_memories", lambda db, limit=500, **kw: _memories(2)
+    )
+    settings = FakeSettings()
+    settings.memory_recall_scan_limit = 2
+    service = ContextService(settings, chat=None)
+    with caplog.at_level("WARNING"):
+        service.retrieve_memories(None, FakeEmbeddings(), "问题")
+    assert "达到扫描上限" in caplog.text
+
+
+def test_recall_uses_cosine_for_unnormalized_vectors(monkeypatch):
+    """API embedding 不保证单位向量：召回必须按余弦比较，不能直接点积。"""
+    memories = [
+        {"id": 1, "content": "用户偏好简洁回答", "category": "preference",
+         "created_at": "2026-09-21T10:00:00", "updated_at": "2026-09-21T10:00:00"},
+    ]
+    monkeypatch.setattr(context_mod.repo, "list_memories", lambda db, limit=500, **kw: memories)
+    monkeypatch.setattr(context_mod.repo, "bump_memory_hits", lambda db, ids: None)
+    # 原始点积 10 * 0.01 = 0.1（< 0.35 会被漏召回）；余弦为 1.0
+    emb = FakeEmbeddings({"问题": [0.01, 0.0], "用户偏好简洁回答": [10.0, 0.0]})
+    service = ContextService(FakeSettings(), chat=None)
+
+    hits = service.retrieve_memories(object(), emb, "问题")
+    assert hits == ["[preference|2026-09-21] 用户偏好简洁回答"]
+
+
+def test_memory_vector_cache_isolated_by_embedding_model():
+    """切换嵌入模型后不得复用另一模型的缓存向量。"""
+    from app.agent.context.memory import get_memory_vectors
+
+    memories = _memories(2)
+
+    class _ModelEmbeddings(_CountingEmbeddings):
+        def __init__(self, model: str):
+            super().__init__()
+            self.model = model
+
+    emb_a = _ModelEmbeddings("model-a")
+    emb_b = _ModelEmbeddings("model-b")
+    get_memory_vectors(emb_a, memories)
+    assert len(emb_a.doc_batches) == 1
+    get_memory_vectors(emb_b, memories)
+    assert len(emb_b.doc_batches) == 1  # 模型不同 → 缓存不复用，必须重新嵌入
+    get_memory_vectors(emb_b, memories)
+    assert len(emb_b.doc_batches) == 1  # 同一模型 → 命中缓存
+
+
+def test_is_duplicate_uses_cosine_for_unnormalized_vectors():
+    emb = FakeEmbeddings({"新事实": [0.01, 0.0]})
+    assert ContextService._is_duplicate("新事实", ["旧事实"], [[10.0, 0.0]], emb) is True
+
+
 def test_memory_vector_cache_is_bounded():
     for i in range(memory_mod._MEMORY_VEC_CACHE_MAX + 5):
         memory_mod._cache_memory_vector(i, "t", [0.0])

@@ -536,7 +536,6 @@ engines:
     categories: [general]
     engine: baidu
     shortcut: bd
-    disabled: true
 
   - name: baidu images
     baidu_category: images
@@ -567,8 +566,7 @@ engines:
   - name: bing
     engine: bing
     shortcut: bi
-    disabled: true
-    # base_url: https://cn.bing.com  # for instances hosted in China
+    base_url: https://cn.bing.com  # 国内直连（无需代理），结果与 www.bing.com 一致
 
   - name: bing images
     engine: bing_images
@@ -1218,7 +1216,6 @@ engines:
   - name: google
     engine: google
     shortcut: go
-    disabled: true
 
   - name: google images
     engine: google_images
@@ -2212,7 +2209,6 @@ engines:
   - name: sogou
     engine: sogou
     shortcut: sogou
-    disabled: true
 
   - name: sogou images
     engine: sogou_images

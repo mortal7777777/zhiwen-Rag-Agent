@@ -66,10 +66,13 @@ def _run_command(
             log = open(log_path, "w+b")
         else:
             log = tempfile.TemporaryFile("w+b")
+        from ..permission.env import build_subprocess_env
+
         proc = subprocess.Popen(
             argv if argv else command,
             shell=argv is None,
             cwd=workdir,
+            env=build_subprocess_env(),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -98,6 +101,7 @@ def _run_command(
                     started,
                     offset=len(current),
                     max_seconds=_BG_MAX_ALLOWED_S,
+                    cwd=str(workdir),
                 )
             if registered:
                 handed_off = True
@@ -159,11 +163,22 @@ def _run_docker_command(settings, command: str, workdir: Path) -> dict:
     - 容器根文件系统只读（--read-only），临时目录用内存盘（/tmp）；
     - 挂载工作目录到容器 /workspace；开启只读模式时以 :ro 挂载、工作目录为 /scratch；
     - 默认 --network=none（沙箱内无外网）、限内存/CPU/进程数、去掉全部 Linux 能力；
-    - 超时 = command_timeout + 30s（含镜像启动开销）。
+    - 超时 = command_timeout + 30s（含镜像启动开销）；
+    - sandbox_container_mode=persistent 时走持久容器（见 docker_sandbox.py），
+      sandbox_network=proxy 时启用协作式出网代理（见 docker_sandbox.py）。
     """
-    cmd = _docker_run_cmd(settings, command, workdir)
+    from . import docker_sandbox
+
+    if docker_sandbox.sandbox_container_mode(settings) == "persistent":
+        return docker_sandbox.run_persistent(settings, command, workdir)
+    try:
+        cmd = _docker_run_cmd(settings, command, workdir)
+    except docker_sandbox.SandboxConfigError as exc:
+        return {"error": str(exc), "summary": "沙箱配置无效", "sandbox": "docker"}
     timeout = max(1, int(effective(settings, "command_timeout") or 60)) + 30
     try:
+        from ..permission.env import build_subprocess_env
+
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -171,6 +186,7 @@ def _run_docker_command(settings, command: str, workdir: Path) -> dict:
             timeout=timeout,
             encoding="utf-8",
             errors="replace",
+            env=build_subprocess_env(),
         )
         output = (proc.stdout or "") + (
             ("\n[stderr] " + proc.stderr) if proc.stderr else ""
@@ -197,38 +213,11 @@ def _run_docker_command(settings, command: str, workdir: Path) -> dict:
 
 def _docker_run_cmd(settings, command: str, workdir: Path) -> list[str]:
     """构建 docker run 参数列表（独立成函数便于单测）。"""
+    from .docker_sandbox import build_run_options
+
     image = str(effective(settings, "sandbox_image") or "python:3.11-slim").strip()
-    host_dir = str(workdir.resolve())
-    readonly = bool(effective(settings, "sandbox_workspace_readonly"))
-    mount = f"{host_dir}:/workspace:ro" if readonly else f"{host_dir}:/workspace"
-    container_wd = "/scratch" if readonly else "/workspace"
-    options = [
-        "docker",
-        "run",
-        "--rm",
-        "--network=none",
-        "--memory=512m",
-        "--cpus=1",
-        "--pids-limit=256",
-        "--read-only",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--tmpfs",
-        "/tmp:rw,size=256m",
-    ]
-    if readonly:
-        options.extend(["--tmpfs", "/scratch:rw,size=256m"])
-    options.extend(
-        [
-        "-v",
-        mount,
-        "-w",
-        container_wd,
-        ]
-    )
-    return options + [image, "sh", "-c", command]
+    options, _container_wd = build_run_options(settings, workdir)
+    return ["docker", "run", "--rm", *options, image, "sh", "-c", command]
 
 
 def make_bash_tool(
@@ -247,12 +236,17 @@ def make_bash_tool(
         name="bash",
         description=(
             "在工作目录内执行 shell 命令（Python/Node/Git 等），带超时与输出截断。"
-            "超过 command_timeout 会自动转为后台任务并返回 job_id（用 bash_output 轮询）。"
+            "只读白名单自动放行：echo/pwd/ls/dir/cat/type/head/tail/wc/grep/which/where/"
+            "whoami/stat/file/md5sum/sha1sum/sha256sum/du/df/sort/uniq/cut/tr/ps/netstat/"
+            "tasklist/ver/tree，以及 git status/diff/log/show/rev-parse/remote/branch。"
+            "复合命令（管道/重定向/&&/;）、命令替换（` 或 $()）、sudo/env 包装与"
+            "解释器命令（python -c 等）不自动放行。"
+            "超时取设置 command_timeout（默认 60s），超时会自动转为后台任务并返回 job_id"
+            "（用 bash_output 轮询、bash_kill 终止；后台工具仅会话内可用）。"
             "环境是 Git Bash：路径用正斜杠（C:/Users/... 或 /c/Users/...），"
             "空设备写 /dev/null 而不是 NUL，"
             "不要用 cd /d 这类 cmd 语法。多行脚本先写入文件再执行，"
-            "避免 python -c 的引号转义坑。敏感操作：默认每次请求用户确认；"
-            "命中命令白名单的自动放行。"
+            "避免 python -c 的引号转义坑。敏感操作：默认每次请求用户确认。"
         ),
         args_schema=None,
     )
@@ -262,7 +256,8 @@ def make_command_tool(settings) -> BaseTool:
     """命令工具：白名单命令 + 超时执行（设置页测试用）。"""
 
     def _invoke(command: str, cwd: str = "") -> dict:
-        allowed, reason = command_allowed(settings, command)
+        workspace = _resolve_workspace(settings)
+        allowed, reason = command_allowed(settings, command, workspace=workspace)
         if not allowed:
             return {"error": reason or "命令执行未开启（未配置 COMMAND_ALLOWLIST 白名单）", "summary": reason or "命令被拒绝"}
         return _run_command(settings, command, cwd)
@@ -294,15 +289,22 @@ def extract_commands_from_skill(text: str, limit: int = 8) -> list[str]:
 
 def run_sandbox_command(settings, command: str, timeout: int | None = None) -> dict:
     """技能沙箱执行入口：白名单 + 临时目录 + 超时。"""
-    allowed, reason = command_allowed(settings, command)
+    from ..permission.paths import resolve_workspace
+
+    allowed, reason = command_allowed(
+        settings, command, workspace=resolve_workspace(settings)
+    )
     if not allowed:
         return {"ok": False, "error": reason or "命令未在白名单内"}
     try:
+        from ..permission.env import build_subprocess_env
+
         with tempfile.TemporaryDirectory(prefix="rag_skill_") as tmp:
             proc = subprocess.run(
                 command,
                 shell=True,
                 cwd=tmp,
+                env=build_subprocess_env(),
                 capture_output=True,
                 text=True,
                 timeout=timeout or max(1, int(effective(settings, "command_timeout") or 60)),

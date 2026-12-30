@@ -1,12 +1,12 @@
 /** 引用溯源：来源卡片 → 文档查看器；正文 [n] 角标 → 对应来源条目。 */
-import { nextTick, ref } from 'vue'
+import { nextTick } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { listDocuments } from '../api'
+import { locateCitationSource } from '../utils/citationPreview.js'
 
-export function useChatViewer({ messages }) {
+export function useChatViewer({ messages, beforeJump, openViewer }) {
   // 知识库文档列表缓存（旧索引来源无 relative_path 时按文件名反查）
   let kbDocCache = { at: 0, list: [] }
-  const docViewerRef = ref(null)
 
   async function openSourceDoc(src) {
     let path = src.relative_path
@@ -27,7 +27,7 @@ export function useChatViewer({ messages }) {
         return
       }
     }
-    docViewerRef.value?.open(path, {
+    openViewer?.(path, {
       page: src.page ?? null,
       anchorText: (src.content || '').slice(0, 120),
     })
@@ -42,15 +42,12 @@ export function useChatViewer({ messages }) {
     const msg = messages.value[index]
     if (!msg) return
     const no = Number(citeEl.dataset.cite)
-    if (!Array.isArray(msg.sources) || msg.sources.length === 0 || no < 1) return
+    const located = locateCitationSource(msg.sources, no)
+    if (!located) return
+    const pos = located.position
 
-    // 按来源自身的 index 定位（数组下标不一定等于引用编号）
-    let pos = msg.sources.findIndex((src) => Number(src?.index) === no)
-    // 仅旧数据（整份列表都没有 index）才退回「第 n 条」；有编号时乱猜会跳错卡片
-    const anyIndexed = msg.sources.some((src) => Number.isFinite(Number(src?.index)))
-    if (pos < 0 && !anyIndexed && no <= msg.sources.length) pos = no - 1
-    if (pos < 0) return
-
+    // 记录跳转前的位置（输入区旁的「返回」按钮据此回跳）
+    beforeJump?.()
     msg._sourcesOpen = true
     nextTick(() => {
       const items = msgEl.querySelectorAll('.source-item')
@@ -62,5 +59,5 @@ export function useChatViewer({ messages }) {
     })
   }
 
-  return { docViewerRef, openSourceDoc, handleMessageClick }
+  return { openSourceDoc, handleMessageClick }
 }

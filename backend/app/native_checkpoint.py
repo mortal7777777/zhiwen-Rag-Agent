@@ -16,7 +16,13 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -160,24 +166,85 @@ def vacuum(saver) -> None:
         logger.warning("VACUUM 失败：%s", exc)
 
 
-def messages_to_history_rows(messages: list) -> list[dict]:
-    """把快照消息转成可写回数据库的历史行（含工具轮，缓存前缀保真）。
+def _content_text_and_images(content) -> tuple[str, list[str]]:
+    """从消息 content 提取纯文本与 image_url 列表（多模态块列表兼容）。"""
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        return str(content), []
+    texts: list[str] = []
+    images: list[str] = []
+    for block in content:
+        if isinstance(block, dict):
+            kind = str(block.get("type") or "")
+            if kind == "text":
+                texts.append(str(block.get("text") or ""))
+            elif kind == "image_url":
+                img = block.get("image_url")
+                url = img.get("url") if isinstance(img, dict) else img
+                if isinstance(url, str) and url:
+                    images.append(url)
+        elif isinstance(block, str):
+            texts.append(block)
+    return "\n".join(t for t in texts if t), images
 
+
+def messages_to_history_rows(messages: list, *, image_persister=None) -> list[dict]:
+    """把快照消息转成可写回数据库的历史行（含工具轮/D 块/思考块，缓存前缀保真）。
+
+    - SystemMessage -> role='system'（D 块/轮内提示；丢失会破坏前缀与指令语义）；
+    - HumanMessage -> role='user'：多模态 content 取 text 块为正文，图片 URL 经
+      `image_persister` 落盘引用记入 tool_trace（不把 base64 写进库）；知识库
+      视觉占位消息写成 system 行标记（由 agent 节点按路径展开）；
     - 工具轮 AIMessage（带 tool_calls）-> role='assistant'，
-      content 为 {"__tool_calls__": [...]} 标记 JSON；
+      content 为 {"__tool_calls__": [...]} 标记 JSON（含 __reasoning__ /
+      __thinking__）；
     - ToolMessage -> role='tool'，tool_trace 存配对元数据；
-    - 与 langgraph_agent._rows_to_history 的格式互逆。
+    - 与 agent.utils._rows_to_history 的格式互逆。
     """
     import json as _json
+
+    from .agent.user_images import (
+        KB_VISION_PATHS_KEY,
+        USER_IMAGE_META_KEY,
+        kb_vision_marker_json,
+    )
 
     rows: list[dict] = []
     for m in messages or []:
         if isinstance(m, HumanMessage):
+            paths = (getattr(m, "additional_kwargs", None) or {}).get(
+                KB_VISION_PATHS_KEY
+            )
+            if isinstance(paths, list) and paths:
+                text, _ = _content_text_and_images(m.content)
+                rows.append(
+                    {
+                        "role": "system",
+                        "content": kb_vision_marker_json(
+                            text, [str(p) for p in paths]
+                        ),
+                    }
+                )
+                continue
+            content, images = _content_text_and_images(m.content)
+            if not content.strip():
+                continue
+            row: dict = {"role": "user", "content": content}
+            if images and image_persister is not None:
+                try:
+                    refs = image_persister(images)
+                except Exception:  # noqa: BLE001 - 图片落盘失败只丢图片引用
+                    refs = None
+                if refs:
+                    row["tool_trace"] = [{USER_IMAGE_META_KEY: list(refs)}]
+            rows.append(row)
+        elif isinstance(m, SystemMessage):
             content = m.content
             if not isinstance(content, str):
-                content = str(content)
+                content = _content_text_and_images(content)[0]
             if content.strip():
-                rows.append({"role": "user", "content": content})
+                rows.append({"role": "system", "content": content})
         elif isinstance(m, AIMessage):
             calls = list(getattr(m, "tool_calls", None) or [])
             if calls:
@@ -189,6 +256,12 @@ def messages_to_history_rows(messages: list) -> list[dict]:
                 marker["__reasoning__"] = (
                     reasoning if reasoning is not None else ""
                 )
+                # Anthropic 格式思考块（含 signature）必须一并保留，否则下一轮 400
+                thinking = (getattr(m, "additional_kwargs", {}) or {}).get(
+                    "anthropic_thinking"
+                )
+                if thinking:
+                    marker["__thinking__"] = list(thinking)
                 rows.append(
                     {
                         "role": "assistant",
@@ -196,9 +269,7 @@ def messages_to_history_rows(messages: list) -> list[dict]:
                     }
                 )
                 continue
-            content = m.content
-            if not isinstance(content, str):
-                content = str(content)
+            content, _ = _content_text_and_images(m.content)
             if content.strip():
                 rows.append({"role": "assistant", "content": content})
         elif isinstance(m, ToolMessage):

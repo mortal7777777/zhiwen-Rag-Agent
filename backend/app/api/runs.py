@@ -226,6 +226,19 @@ def _to_int(usage: dict, keys: tuple[str, ...]) -> int:
     return 0
 
 
+def _attach_feedback(rows: list[dict], db: Session) -> list[dict]:
+    """给运行记录附上回答质量反馈（👍/👎 + 原因；无反馈为 None）。"""
+    ids = [r.get("id") for r in rows if r.get("id") is not None]
+    try:
+        mapping = repo.feedback_by_run_ids(db, ids)
+    except Exception:  # noqa: BLE001 - 旧库/无表时降级为无反馈
+        mapping = {}
+    for row in rows:
+        rid = row.get("id")
+        row["feedback"] = mapping.get(int(rid)) if rid is not None else None
+    return rows
+
+
 def _enrich_run_row(row: dict) -> dict:
     """附缓存命中率与估算成本（与 /runs/stats 同一套单价/峰谷口径）。"""
     usage = row.get("token_usage")
@@ -268,7 +281,7 @@ def list_runs(
         limit=limit,
         conversation_id=conversation_id,
     )
-    return [_enrich_run_row(row) for row in rows]
+    return _attach_feedback([_enrich_run_row(row) for row in rows], db)
 
 
 @router.get("/runs/{run_id}")
@@ -277,7 +290,7 @@ def get_run(run_id: int, db: Session = Depends(get_db)) -> dict:
     row = repo.get_agent_run(db, run_id)
     if row is None:
         raise HTTPException(status_code=404, detail="运行记录不存在")
-    return _enrich_run_row(row)
+    return _attach_feedback([_enrich_run_row(row)], db)[0]
 
 
 @router.get("/runs/{run_id}/trace")
@@ -299,3 +312,44 @@ def run_trace(run_id: int) -> dict:
         except Exception:
             continue
     return {}
+
+
+@router.get("/runs/{run_id}/operations")
+def run_operations(run_id: int, db: Session = Depends(get_db)) -> dict:
+    """本次运行的操作清单（权限决定 + 可回滚文件操作；会话内「自动操作记录」/回放用）。"""
+    from ..permission.snapshot import summarize_operations
+
+    row = repo.get_agent_run(db, run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    summary = summarize_operations(row.get("tool_trace") or [])
+    return {
+        "run_id": run_id,
+        "conversation_id": row.get("conversation_id"),
+        "message_id": row.get("message_id"),
+        **summary,
+    }
+
+
+@router.post("/runs/{run_id}/rollback")
+def run_rollback(run_id: int, payload: dict | None = None, db: Session = Depends(get_db)) -> dict:
+    """一键回滚本次运行的文件操作（单 tool_call 粒度；冲突检测，部分失败逐项回报）。
+
+    payload: {steps?: [int], call_ids?: [str]}；都不传 = 全部可回滚项按逆序回滚。
+    只回滚记录里标记 undoable 且未被拒绝的操作（被拒绝动作不在回滚范围）。
+    """
+    from ..permission.snapshot import rollback_run_operations
+
+    row = repo.get_agent_run(db, run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    data = payload if isinstance(payload, dict) else {}
+    steps = data.get("steps") if isinstance(data.get("steps"), list) else None
+    call_ids = data.get("call_ids") if isinstance(data.get("call_ids"), list) else None
+    result = rollback_run_operations(
+        get_settings(),
+        row.get("tool_trace") or [],
+        steps=steps,
+        call_ids=call_ids,
+    )
+    return {"run_id": run_id, **result}

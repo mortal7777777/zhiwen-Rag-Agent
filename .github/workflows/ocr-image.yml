@@ -1,0 +1,39 @@
+# OCR sidecar 镜像构建守门：只在相关文件变化时构建（paddle 依赖约 1.5GB，
+# 不适合每次提交都跑）。发布镜像由 release.yml 在 tag 时统一构建推送。
+name: ocr-image
+
+on:
+  push:
+    paths:
+      - Dockerfile.ocr
+      - backend/requirements-ocr-service.txt
+      - backend/scripts/dev/paddle_ocr_worker.py
+      - backend/app/rag/paddle_ocr.py
+      - .github/workflows/ocr-image.yml
+  pull_request:
+    paths:
+      - Dockerfile.ocr
+      - backend/requirements-ocr-service.txt
+      - backend/scripts/dev/paddle_ocr_worker.py
+      - backend/app/rag/paddle_ocr.py
+      - .github/workflows/ocr-image.yml
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.ocr
+          target: ocr
+          platforms: linux/amd64
+          # GitHub runner 在境外，走 PyPI 的 paddle CPU wheel 更稳（本机默认用国内源）
+          build-args: PADDLE_WHEEL_INDEX=https://pypi.org/simple
+          push: false
+          cache-from: type=gha,scope=docker-ocr
+          cache-to: type=gha,mode=max,scope=docker-ocr

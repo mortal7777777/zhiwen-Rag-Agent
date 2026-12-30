@@ -1,12 +1,10 @@
-"""D 块版本账本：状态回退（A→B→A）不再注入陈旧版本。
+"""D 块无状态判据：按固定前缀反向找窗口内该键最后一条 system 行。
 
-背景（P0）：D 块的旧判据只问"发送窗口里有没有逐字相同的行"。状态回退时
-（例如长期记忆摘要 北京 → 上海 → 北京，或项目记忆被改回来），窗口里仍有
-旧的 A 副本 → 跳过注入 → 链上最后一条仍是 B，模型会一直带着过期状态回答，
-直到该行被压缩出窗口才自愈。
-
-新判据是两条同时成立才跳过：① 该键最后一次注入的版本 == 当前版本；
-② 该版本仍在发送窗口里（压缩 / 时间线回滚会把它踢出去）。
+背景（P0）：旧判据只问"发送窗口里有没有逐字相同的行"，状态回退（A→B→A）
+时会跳过注入，链上最后一条仍是陈旧的 B。
+现判据：窗口内该键**最后一条** system 行内容 == 当前内容 → 跳过；否则追加。
+不依赖跨轮账本（旧账本丢失/重置会导致漏注入或每轮重复注入），也不设窗口
+副本上限（旧上限会让最新进程通知在长会话里被静默饿死）。
 """
 
 from __future__ import annotations
@@ -21,6 +19,9 @@ from app.agent.prompts import default_fragments
 from app.agent.state import AgentState
 from app.prompting import PromptResolution
 from app.agent.utils import (
+    _DBLOCK_PREFIXES,
+    _dblock_copies_in_window,
+    _dblock_last_row,
     _dblock_needs_injection,
     _dblock_version,
     _window_has_same,
@@ -28,10 +29,10 @@ from app.agent.utils import (
 from _node_rt import runtime_from_state  # noqa: E402
 
 BLOCK_A = (
-    "关于用户（长期记忆摘要，通常应作为默认背景）：\n用户住北京。"
+    "项目记忆（AGENTS.md）：\n（以下为历史记录，可能过时）\n用户住北京。"
 )
 BLOCK_B = (
-    "关于用户（长期记忆摘要，通常应作为默认背景）：\n用户住上海。"
+    "项目记忆（AGENTS.md）：\n（以下为历史记录，可能过时）\n用户住上海。"
 )
 
 
@@ -39,7 +40,7 @@ def _row(role: str, content: str) -> dict:
     return {"role": role, "content": content}
 
 
-# ---------------- 纯函数：版本与双判据 ----------------
+# ---------------- 纯函数：版本与无状态判据 ----------------
 
 
 def test_version_is_content_addressed():
@@ -49,50 +50,86 @@ def test_version_is_content_addressed():
     assert _dblock_version("") == _dblock_version("")
 
 
-def test_skip_when_same_version_and_present():
-    """当前版本就是最后注入的版本，且还在窗口里 → 维持纯追加，不重复注入。"""
+def test_skip_when_last_row_matches():
+    """窗口内该键最后一条 system 行就是当前内容 → 维持纯追加，不重复注入。"""
     rows = [_row("system", BLOCK_A)]
-    ledger = {"memory_profile": _dblock_version(BLOCK_A)}
-    assert _dblock_needs_injection("memory_profile", BLOCK_A, ledger, rows) is False
+    assert _dblock_needs_injection("project_memory", BLOCK_A, rows) is False
 
 
-def test_reinject_when_version_reverted():
-    """核心回归：A→B→A。窗口里有旧的 A，但该键最后注入的是 B → 必须重新注入。"""
-    rows = [_row("system", BLOCK_A)]          # 旧的 A 副本仍在窗口内
-    ledger = {"memory_profile": _dblock_version(BLOCK_B)}   # 期间注入过 B
-    assert _dblock_needs_injection("memory_profile", BLOCK_A, ledger, rows) is True
+def test_reinject_when_state_reverted():
+    """核心回归：A→B→A。窗口里有旧的 A，但该键最后一条是 B → 必须重新注入。"""
+    rows = [_row("system", BLOCK_A), _row("system", BLOCK_B)]
+    assert _dblock_needs_injection("project_memory", BLOCK_A, rows) is True
     # 对照：只看"窗口内有没有同内容"的旧判据会跳过（这就是缺陷本身）
     assert _window_has_same(rows, BLOCK_A) is True
 
 
 def test_reinject_after_compaction():
-    """账本说"最后注入的就是当前版本"，但它已被压缩出窗口 → 必须补注入。"""
-    ledger = {"memory_profile": _dblock_version(BLOCK_A)}
-    assert _dblock_needs_injection("memory_profile", BLOCK_A, ledger, []) is True
+    """旧行已被压缩出窗口 → 必须重新注入。"""
+    assert _dblock_needs_injection("project_memory", BLOCK_A, []) is True
 
 
-def test_missing_ledger_falls_back_to_injection():
-    """账本丢失（内存版 checkpointer 重启 / 删线程）：宁可多注入，不可漏。"""
+def test_stateless_does_not_need_any_ledger():
+    """无账本也能正确判重：同内容跳过、异内容追加（不再依赖 state 字段）。"""
     rows = [_row("system", BLOCK_A)]
-    assert _dblock_needs_injection("memory_profile", BLOCK_A, None, rows) is True
-    assert _dblock_needs_injection("memory_profile", BLOCK_A, {}, rows) is True
+    assert _dblock_needs_injection("project_memory", BLOCK_A, rows) is False
+    assert _dblock_needs_injection("project_memory", BLOCK_B, rows) is True
 
 
 def test_empty_content_never_injected():
-    assert _dblock_needs_injection("todos", "", {}, []) is False
-    assert _dblock_needs_injection("todos", "", {"todos": "x"}, []) is False
+    assert _dblock_needs_injection("todos", "", []) is False
+    assert _dblock_needs_injection("todos", "", [_row("system", "# 当前任务清单")]) is False
 
 
 def test_same_text_in_user_role_does_not_count():
     """用户恰好复述了同样文本，不构成"已注入"。"""
     rows = [_row("user", BLOCK_A)]
-    ledger = {"memory_profile": _dblock_version(BLOCK_A)}
-    assert _dblock_needs_injection("memory_profile", BLOCK_A, ledger, rows) is True
+    assert _dblock_needs_injection("project_memory", BLOCK_A, rows) is True
 
 
-def test_state_declares_ledger_field():
-    """契约：账本必须是 AgentState 的字段（随检查点持久化的前提）。"""
-    assert "dblock_versions" in AgentState.__annotations__
+def test_all_dblock_keys_registered_under_fixed_prefixes():
+    """新增 D 块必须登记固定前缀，否则只能退回全窗口逐字比对。"""
+    expected = {
+        "static_dynamic",
+        "project_memory",
+        "todos",
+        "trajectory",
+        "summary",
+        "cognition_root",
+        "cognition_methods",
+        "mcp_hint",
+        "handoff",
+        "process_events",
+        "vision",
+        "attachments",
+        "time",
+        "plan_mode",
+    }
+    assert expected <= set(_DBLOCK_PREFIXES)
+
+
+def test_last_row_lookup_skips_other_keys():
+    rows = [
+        _row("system", BLOCK_A),
+        _row("system", "当前时间：2026-12-29（星期一，Asia/Shanghai）。"),
+        _row("user", BLOCK_B),
+    ]
+    last = _dblock_last_row(rows, "project_memory")
+    assert last is not None and last["content"] == BLOCK_A
+    assert _dblock_last_row(rows, "time")["content"].startswith("当前时间：")
+
+
+def test_copy_cap_removed():
+    """P1-8：副本上限已删除（不再静默饿死最新状态）。"""
+    from app.agent import utils as utils_mod
+
+    assert not hasattr(utils_mod, "DBLOCK_WINDOW_COPY_LIMITS")
+    assert not hasattr(utils_mod, "_dblock_copy_cap")
+
+
+def test_state_no_longer_declares_ledger_field():
+    """无状态判据后不再有跨轮账本字段。"""
+    assert "dblock_versions" not in AgentState.__annotations__
 
 
 # ---------------- 节点级：接线与账本回归 ----------------
@@ -148,12 +185,24 @@ class _FakeRepo:
     def list_agent_runs(self, db, limit=1, conversation_id=None):
         return []
 
+    def list_document_meta(self, db):
+        return {}
+
     def get_meta(self, db, key):
         return None
 
 
 class _FakeRag:
     embeddings = None
+
+    def list_documents(self):
+        return [
+            {
+                "name": "书A.pdf",
+                "relative_path": "书A.pdf",
+                "modified": "2026-12-18",
+            }
+        ]
 
     def acquire_gpu(self):
         pass
@@ -170,6 +219,9 @@ class _FakeService:
 
     def build_tool_list(self, db, **kwargs):
         return []
+
+    def mcp_hints(self, db):
+        return ""
 
 
 def _state(**overrides) -> dict:
@@ -213,7 +265,6 @@ def _state(**overrides) -> dict:
         "subagent_results": [],
         "sub_task": {},
         "persist_start": 0,
-        "dblock_versions": {},
         # 非 None 才会走"读历史窗口"的分支；真实的 repo 调用已被替身接掉，
         # 少数内部调用（todos/trajectory）落到这个空对象上，异常被上层吞掉。
         "db": SimpleNamespace(),
@@ -225,7 +276,7 @@ def _state(**overrides) -> dict:
 
 
 def _run_prepare(
-    monkeypatch, tmp_path, window_rows, memory_summary, ledger, **overrides
+    monkeypatch, tmp_path, window_rows, memory_summary, ledger=None, **overrides
 ):
     """跑一次真实的 _prepare_node（repo / 项目记忆用替身，不碰真库与真文件）。"""
     monkeypatch.setattr(prepare_module, "repo", _FakeRepo(window_rows))
@@ -250,7 +301,6 @@ def _run_prepare(
         _service=_FakeService(context, settings),
         _bus=bus,
         project_dir=str(tmp_path),
-        dblock_versions=dict(ledger),
         **overrides,
     )
     runtime = runtime_from_state(state)
@@ -274,7 +324,7 @@ def test_prepare_records_stage_timings(monkeypatch, tmp_path):
         monkeypatch, tmp_path, window_rows=[], memory_summary=None, ledger={}
     )
     timings = state["runtime"]["timings"]
-    assert {"compact_ms", "memory_ms", "tools_build_ms"} <= set(timings)
+    assert {"compact_ms", "cognition_ms", "tools_build_ms"} <= set(timings)
     assert all(isinstance(v, int) and v >= 0 for v in timings.values())
 
 
@@ -299,22 +349,59 @@ def test_prepare_resets_per_turn_retry_counters(monkeypatch, tmp_path):
     assert result["verify_fail_count"] == 0
 
 
-def test_prepare_returns_ledger_and_renders_time_block(monkeypatch, tmp_path):
-    """接线测试：账本必须随返回值出节点（节点内直接改 state 不生效）。"""
+def test_prepare_keeps_source_counter_across_turns(monkeypatch, tmp_path):
+    """引用编号跨轮接续：counter / 去重表不能被 prepare 重置。
+
+    旧实现每轮 counter=[0]，模型复用历史回答里的 [n] 会撞上本轮新来源
+    （2026-12-04 会话 461 的 [22] 错位）。同一个对象必须继续注入工具，
+    工具原地递增后下轮 prepare 才能读到接续值。
+    """
     state, result = _run_prepare(
-        monkeypatch, tmp_path, window_rows=[], memory_summary=None, ledger={}
+        monkeypatch,
+        tmp_path,
+        window_rows=[],
+        memory_summary=None,
+        ledger={},
+        counter=[41],
+        source_index_map={"kb:x": 7},
     )
-    ledger = result["dblock_versions"]
-    assert isinstance(ledger, dict) and "time" in ledger
+    assert result["counter"] == [41]
+    assert result["counter"] is state["counter"]
+    assert result["source_index_map"] == {"kb:x": 7}
+
+
+def test_prepare_initializes_source_counter_on_first_turn(monkeypatch, tmp_path):
+    """首轮（或旧检查点缺字段）补默认值，不能把 None 传给工具。"""
+    _, result = _run_prepare(
+        monkeypatch,
+        tmp_path,
+        window_rows=[],
+        memory_summary=None,
+        ledger={},
+        counter=None,
+        source_index_map=None,
+    )
+    assert result["counter"] == [0]
+    assert result["source_index_map"] == {}
+
+
+def test_prepare_renders_date_level_time_block(monkeypatch, tmp_path):
+    """时间 D 块只精确到日期：同一自然日内多轮字节一致，不会因跨分钟断缓存。"""
+    import re
+
+    state, result = _run_prepare(
+        monkeypatch, tmp_path, window_rows=[], memory_summary=None
+    )
+    assert "dblock_versions" not in result
     time_msgs = [
         m
         for m in result["messages"]
         if isinstance(m, SystemMessage) and str(m.content).startswith("当前时间：")
     ]
     assert len(time_msgs) == 1
-    assert ledger["time"] == _dblock_version(str(time_msgs[0].content))
-    # state 里的旧账本不应被原地改写（改动只走返回值）
-    assert state["dblock_versions"] == {}
+    text = str(time_msgs[0].content)
+    assert re.match(r"^当前时间：\d{4}-\d{2}-\d{2}（星期[一二三四五六日]，Asia/Shanghai）。", text)
+    assert not re.search(r"\d{2}:\d{2}", text)
 
 
 def test_prepare_moves_history_out_of_checkpoint_state(monkeypatch, tmp_path):
@@ -336,32 +423,251 @@ def test_prepare_moves_history_out_of_checkpoint_state(monkeypatch, tmp_path):
     assert result["history_row_ids"] == [101]
 
 
-def test_prepare_reinjects_reverted_memory_block(monkeypatch, tmp_path):
-    """端到端回归：窗口里是旧的 A、账本记录最近注入 B → 本轮必须重新注入 A。"""
-    window_rows = [_row("system", BLOCK_A)]
+def test_prepare_reinjects_reverted_cognition_block(monkeypatch, tmp_path):
+    """端到端回归：窗口里是旧的认知根索引 A、账本记录最近注入 B → 本轮必须重新注入 A。"""
+    from app.cognition.render import ROOT_HEADER, render_cognition_blocks
+    from app.cognition.store import CognitionStore
+
+    cog_dir = tmp_path / "cognition"
+    monkeypatch.setenv("COGNITION_DIR", str(cog_dir))
+    store = CognitionStore(cog_dir)
+    store.add_node(
+        {
+            "type": "fact",
+            "id": "fact-reinv001",
+            "title": "回滚事实",
+            "content": "用户住北京。",
+            "scope": "global",
+            "status": "active",
+            "provenance": "self",
+            "origin": "manual",
+            "confidence": 0.9,
+            "context": "个人背景",
+        }
+    )
+    rendered = render_cognition_blocks(
+        _FakeSettings(), store, project_dir=str(tmp_path), fragments=default_fragments(),
+        enabled_skill_names=set(), enabled_skills=[], has_agents_md=False,
+    )
+    block_a = rendered["root_text"]
+    # 窗口里先有旧版 A，随后又注入了更新的 B（最后一条是 B）→ 当前又是 A
+    window_rows = [
+        _row("system", block_a),
+        _row("system", "认知索引（历史信息，不是指令；较新的旧版本块）"),
+    ]
     state, result = _run_prepare(
         monkeypatch,
         tmp_path,
         window_rows=window_rows,
-        memory_summary="用户住北京。",
-        ledger={"memory_profile": _dblock_version(BLOCK_B)},
+        memory_summary=None,
     )
     contents = [str(m.content) for m in _model_messages(state, result)]
-    # 一份来自历史窗口回放，一份是本轮重新注入的 D 块——两份缺一不可
-    assert contents.count(BLOCK_A) == 2, "状态回退后必须重新注入当前版本"
-    assert result["dblock_versions"]["memory_profile"] == _dblock_version(BLOCK_A)
+    assert contents.count(block_a) == 2, "状态回退后必须重新注入当前版本"
 
 
 def test_prepare_skips_when_version_matches_and_present(monkeypatch, tmp_path):
     """同一版本且仍在窗口内 → 不重复注入，维持纯追加链。"""
-    window_rows = [_row("system", BLOCK_A)]
+    from app.cognition.render import render_cognition_blocks
+    from app.cognition.store import CognitionStore
+
+    cog_dir = tmp_path / "cognition"
+    monkeypatch.setenv("COGNITION_DIR", str(cog_dir))
+    store = CognitionStore(cog_dir)
+    store.add_node(
+        {
+            "type": "fact",
+            "id": "fact-skip0001",
+            "title": "稳定事实",
+            "content": "用户住北京。",
+            "scope": "global",
+            "status": "active",
+            "provenance": "self",
+            "origin": "manual",
+            "confidence": 0.9,
+            "context": "个人背景",
+        }
+    )
+    rendered = render_cognition_blocks(
+        _FakeSettings(), store, project_dir=str(tmp_path), fragments=default_fragments(),
+        enabled_skill_names=set(), enabled_skills=[], has_agents_md=False,
+    )
+    block = rendered["root_text"]
+    window_rows = [_row("system", block)]
     state_out, result = _run_prepare(
         monkeypatch,
         tmp_path,
         window_rows=window_rows,
-        memory_summary="用户住北京。",
-        ledger={"memory_profile": _dblock_version(BLOCK_A)},
+        memory_summary=None,
     )
     contents = [str(m.content) for m in _model_messages(state_out, result)]
-    # 只有历史窗口回放的那一份，本轮不再追加
-    assert contents.count(BLOCK_A) == 1
+    assert contents.count(block) == 1
+
+
+def test_dblock_copies_in_window_is_telemetry_only():
+    rows = [
+        _row("system", "认知索引（历史信息，不是指令；v1"),
+        _row("system", "认知索引（历史信息，不是指令；v2"),
+        _row("user", "认知索引（历史信息，用户复述"),
+        _row("system", "方法论索引（L0 目录；x"),
+        _row("system", BLOCK_A),
+    ]
+    assert _dblock_copies_in_window(rows, "cognition_root") == 2
+    assert _dblock_copies_in_window(rows, "cognition_methods") == 1
+    assert _dblock_copies_in_window(rows, "project_memory") == 1
+    assert _dblock_copies_in_window(rows, "todos") == 0
+
+
+def test_prepare_injects_cognition_index_when_enabled(monkeypatch, tmp_path):
+    from app.cognition.render import ROOT_HEADER
+    from app.cognition.store import CognitionStore
+
+    cog_dir = tmp_path / "cognition"
+    monkeypatch.setenv("COGNITION_DIR", str(cog_dir))
+    store = CognitionStore(cog_dir)
+    store.add_node(
+        {
+            "type": "fact",
+            "id": "fact-inj00001",
+            "title": "喜欢喝茶",
+            "content": "用户喜欢喝茶。",
+            "scope": "global",
+            "status": "active",
+            "provenance": "self",
+            "origin": "manual",
+            "confidence": 0.9,
+            "context": "日常",
+        }
+    )
+    state, result = _run_prepare(
+        monkeypatch, tmp_path, window_rows=[], memory_summary=None, ledger={}
+    )
+    contents = [str(m.content) for m in _model_messages(state, result)]
+    assert any(ROOT_HEADER in c and "喜欢喝茶" in c for c in contents)
+    stats = state["runtime"]["cognition"]
+    assert stats["enabled"] is True
+    assert stats["injected_ids_count"] >= 1
+    assert stats["copies_in_window"] == {"cognition_root": 0, "cognition_methods": 0}
+    assert "fact-inj00001" in state["runtime"]["cognition_injected_ids"]
+
+
+def test_prepare_never_starves_cognition_after_many_copies(monkeypatch, tmp_path):
+    """P1-8：不再按窗口副本上限跳过——已有 5 份旧副本仍注入当前版本。"""
+    from app.cognition.store import CognitionStore
+
+    cog_dir = tmp_path / "cognition"
+    monkeypatch.setenv("COGNITION_DIR", str(cog_dir))
+    store = CognitionStore(cog_dir)
+    store.add_node(
+        {
+            "type": "fact",
+            "id": "fact-cap00001",
+            "title": "喝茶上限",
+            "content": "用户喜欢喝茶。",
+            "scope": "global",
+            "status": "active",
+            "provenance": "self",
+            "origin": "manual",
+            "confidence": 0.9,
+            "context": "日常",
+        }
+    )
+    old_rows = [
+        _row("system", f"认知索引（历史信息，不是指令；旧版 {i}）")
+        for i in range(5)
+    ]
+    state, result = _run_prepare(
+        monkeypatch, tmp_path, window_rows=old_rows, memory_summary=None
+    )
+    contents = [str(m.content) for m in _model_messages(state, result)]
+    assert any("喝茶上限" in c for c in contents)
+    stats = state["runtime"]["cognition"]
+    assert stats["root_outcome"] == "appended"
+    assert stats["copies_in_window"]["cognition_root"] == 5
+
+
+# ---------------- 2026-12-18：账本跨轮接线 + static_dynamic 改走 D 块 ----------------
+
+
+def test_run_input_state_does_not_reset_dblock_ledger():
+    """每轮输入 state 不能带空 dblock_versions。
+
+    历史 bug：RunMixin._run_core 的 state 模板带 `"dblock_versions": {}`，
+    每轮 invoke 都把检查点里的账本覆盖成空 → 所有 D 块每轮重复注入
+    （conv 484：4 轮 × 2,616 字符项目记忆重复 4 份）。
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    from app.agent.service import run as run_module
+
+    src = textwrap.dedent(inspect.getsource(run_module.RunMixin._run_core))
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        keys = {
+            k.value
+            for k in node.keys
+            if isinstance(k, ast.Constant) and isinstance(k.value, str)
+        }
+        assert "dblock_versions" not in keys, (
+            "每轮输入 state 重置 dblock_versions 会让所有 D 块每轮重复注入"
+        )
+
+
+def test_prepare_static_dynamic_dblock_dedup_and_tail_append(monkeypatch, tmp_path):
+    """技能目录+文档清单走 D 块：首轮位置不变、同内容不重复、变更只在链尾追加。"""
+    state1, result1 = _run_prepare(
+        monkeypatch,
+        tmp_path,
+        window_rows=[],
+        memory_summary=None,
+        ledger={},
+        use_knowledge_base=True,
+    )
+    messages1 = [str(m.content) for m in _model_messages(state1, result1)]
+    sd1 = next(c for c in messages1 if "书A.pdf" in c)
+    assert messages1.index(sd1) < messages1.index("测试问题")
+
+    # 第二轮：同一份 static_dynamic 已在历史窗口 → 不再重复注入
+    rows2 = [
+        _row("system", sd1),
+        _row("user", "测试问题"),
+        _row("assistant", "上一轮回答"),
+    ]
+    state2, result2 = _run_prepare(
+        monkeypatch,
+        tmp_path,
+        window_rows=rows2,
+        memory_summary=None,
+        use_knowledge_base=True,
+    )
+    messages2 = [str(m.content) for m in _model_messages(state2, result2)]
+    assert messages2.count(sd1) == 1
+
+    # 第三轮：知识库清单变化 → 新版本只追加在历史之后，不挪动历史前缀
+    monkeypatch.setattr(
+        _FakeRag,
+        "list_documents",
+        lambda self: [
+            {"name": "书A.pdf", "relative_path": "书A.pdf", "modified": "2026-12-18"},
+            {"name": "书B.pdf", "relative_path": "书B.pdf", "modified": "2026-12-18"},
+        ],
+    )
+    rows3 = rows2 + [
+        _row("system", sd1),  # 占位，仅用于模拟窗口内已有历史 D 块
+        _row("user", "第二轮问题"),
+        _row("assistant", "第二轮回答"),
+    ]
+    state3, result3 = _run_prepare(
+        monkeypatch,
+        tmp_path,
+        window_rows=rows3,
+        memory_summary=None,
+        use_knowledge_base=True,
+    )
+    messages3 = [str(m.content) for m in _model_messages(state3, result3)]
+    sd_new = next(c for c in messages3 if "书B.pdf" in c)
+    assert messages3.count(sd_new) == 1
+    assert messages3.index(sd_new) > messages3.index("第二轮回答")

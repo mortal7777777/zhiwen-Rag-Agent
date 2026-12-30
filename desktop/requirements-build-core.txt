@@ -1,0 +1,7 @@
+# 核心后端 sidecar 构建依赖（在开发机/CI 构建机上安装到选定 Python 环境）：
+#   pip install -r desktop/requirements-build-core.txt
+#
+# 运行时依赖 = backend/requirements-lite.txt（不含 torch / sentence-transformers，
+# 知识库/OCR 作为扩展外置）；PyInstaller 版本锁定为实测通过版本。
+-r ../backend/requirements-lite.txt
+pyinstaller==6.22.3

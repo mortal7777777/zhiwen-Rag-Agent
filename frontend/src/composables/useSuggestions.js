@@ -2,6 +2,7 @@
 import { markRaw, ref } from 'vue'
 import { Collection, Clock, MagicStick, Position } from '@element-plus/icons-vue'
 import { getSuggestions } from '../api'
+import { capabilityEnabled } from './useCapabilities'
 
 const suggestionIcons = {
   kb: Collection,
@@ -21,7 +22,9 @@ export function useSuggestions() {
 
   async function loadSuggestions() {
     try {
-      const items = await getSuggestions()
+      const items = (await getSuggestions()).filter(
+        (item) => item.type !== 'kb' || capabilityEnabled('knowledge_base'),
+      )
       suggestions.value = items.map((item) => ({
         // markRaw：图标是组件对象，进深响应式 ref 会触发 Vue 的
         // "Component made reactive" 警告（实测聊天页 3 条/次）
@@ -29,13 +32,16 @@ export function useSuggestions() {
         text: item.text,
         desc: suggestionDescs[item.type] || '直接开始对话',
       }))
+      if (!suggestions.value.length) throw new Error('no suggestions')
     } catch {
       suggestions.value = [
-        {
-          icon: markRaw(Collection),
-          text: '知识库里的文档主要讲了什么？',
-          desc: suggestionDescs.kb,
-        },
+        ...(capabilityEnabled('knowledge_base')
+          ? [{
+              icon: markRaw(Collection),
+              text: '知识库里的文档主要讲了什么？',
+              desc: suggestionDescs.kb,
+            }]
+          : []),
         { icon: markRaw(MagicStick), text: '帮我写一封简洁的工作周报', desc: suggestionDescs.general },
         { icon: markRaw(Position), text: '今天有什么值得关注的新闻？', desc: suggestionDescs.news },
       ]

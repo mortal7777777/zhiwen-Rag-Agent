@@ -16,6 +16,8 @@ services:
       RERANKER_PROVIDER: local
       RERANKER_CACHE_DIR: /models/models--BAAI--bge-reranker-v2-m3
       EMBEDDING_FP16: "1"
+      # CPU/低内存机器可调小（默认 128；重建大库时 CPU 批太大会吃满内存）
+      EMBED_BATCH_SIZE: ${EMBED_BATCH_SIZE:-128}
     volumes:
       - ../local_models:/models:ro
     # 无 NVIDIA 显卡/驱动的机器：先删掉下面 deploy.resources 整段再启动——

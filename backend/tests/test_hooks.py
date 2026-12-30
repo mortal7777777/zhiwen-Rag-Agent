@@ -68,7 +68,9 @@ def test_messages_to_history_rows():
             AIMessage(content="回答"),
         ]
     )
+    # SystemMessage 不能丢：D 块与轮内提示都在 system 行里，丢失会破坏前缀保真
     assert rows == [
+        {"role": "system", "content": "system"},
         {"role": "user", "content": "问题"},
         {"role": "assistant", "content": "回答"},
     ]

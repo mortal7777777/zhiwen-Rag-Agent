@@ -169,3 +169,21 @@ def test_stall_after_partial_output_retracts():
     ends = [e for e in events if e["event"] == "stream_end"]
     assert ends and ends[-1]["data"] == {"keep": False, "reason": "stalled"}
     assert not any(e["event"] == "token" for e in events)
+
+
+def test_plan_push_retracts_draft_instead_of_keeping():
+    """P2-14：未完成计划触发 plan_push 推回时，草稿必须撤回而不是 keep=True。"""
+    bus = EventBus(queue.Queue())
+    chat = _FakeChat(texts=["先写个草稿"])
+    state = _state(_service(chat), bus)
+    state["todos"] = [{"text": "第1步", "done": False, "source": "plan"}]
+    state["plan_map"] = ["第1步"]
+
+    out = _agent_node(state, runtime_from_state(state))
+    events = _events(bus)
+
+    assert out["force_continue"] is True
+    ends = [e for e in events if e["event"] == "stream_end"]
+    assert ends and ends[-1]["data"] == {"keep": False, "reason": "plan_push"}
+    assert not any(e["event"] == "token" for e in events)
+    assert state["runtime"]["final_text"] == ""

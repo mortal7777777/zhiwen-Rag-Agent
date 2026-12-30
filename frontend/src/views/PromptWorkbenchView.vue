@@ -2,7 +2,7 @@
   <div :class="['pw-page', viewClass]">
     <header class="pw-header">
       <div>
-        <h2 class="pw-title">提示词工作台</h2>
+        <h1 class="pw-title">提示词工作台</h1>
         <div class="pw-subtitle">
           模板 / 片段 / 版本 / 影响面 / 试跑；编辑只影响新会话，旧会话需手动升级。
         </div>
@@ -17,51 +17,64 @@
       </div>
     </header>
 
-    <div v-loading="loading" class="pw-grid">
+    <AsyncErrorBar
+      v-if="loadError"
+      :message="loadError"
+      :loading="loading"
+      @retry="loadAll"
+    />
+    <div v-if="loading && !templates.length && !fragments.length" class="pw-skeleton">
+      <el-skeleton :rows="8" animated />
+    </div>
+    <div v-else v-loading="loading" class="pw-grid">
       <aside class="pw-list">
         <div class="pw-list-head">
           <span>模板</span>
           <el-button size="small" text @click="createTemplateDraft">新建</el-button>
         </div>
         <div class="pw-list-body">
-          <div
+          <button
             v-for="item in templates"
             :key="`t-${item.id}`"
+            type="button"
             :class="['pw-item', { active: selected.type === 'template' && selected.id === item.id }]"
+            :aria-current="selected.type === 'template' && selected.id === item.id ? 'true' : null"
             @click="selectTemplate(item)"
           >
-            <div class="pw-item-title">
+            <span class="pw-item-title">
               <span>{{ item.name }}</span>
               <el-tag v-if="item.is_system" size="small" type="info">内置</el-tag>
               <el-tag v-if="item.archived" size="small" type="warning">归档</el-tag>
               <el-tag v-if="item.has_draft" size="small" type="success">草稿</el-tag>
-            </div>
-            <div class="pw-item-meta">
+            </span>
+            <span class="pw-item-meta">
               v{{ item.latest_version_no ?? '?' }} · {{ item.conversation_count ?? 0 }} 个会话
-            </div>
-          </div>
+            </span>
+          </button>
         </div>
 
         <div class="pw-list-head pw-list-head-fragments">
           <span>片段</span>
         </div>
         <div class="pw-list-body">
-          <div
+          <button
             v-for="item in fragments"
             :key="`f-${item.key}`"
+            type="button"
             :class="['pw-item', { active: selected.type === 'fragment' && selected.key === item.key }]"
+            :aria-current="selected.type === 'fragment' && selected.key === item.key ? 'true' : null"
             @click="selectFragment(item)"
           >
-            <div class="pw-item-title">
+            <span class="pw-item-title">
               <span>{{ item.title }}</span>
               <el-tag v-if="item.is_customized" size="small" type="success">自定义</el-tag>
               <el-tag v-if="item.has_draft" size="small" type="warning">草稿</el-tag>
               <el-tag v-if="item.default_changed" size="small" type="danger">默认已更新</el-tag>
-            </div>
-            <div class="pw-item-meta">
+            </span>
+            <span class="pw-item-meta">
               v{{ item.version_no ?? '?' }} · {{ positionLabel(item.position) }}
-            </div>
-          </div>
+            </span>
+          </button>
         </div>
       </aside>
 
@@ -225,20 +238,22 @@
             </div>
             <div v-if="!versions.length" class="pw-muted">暂无版本</div>
             <div v-else class="pw-version-list">
-              <div
+              <button
                 v-for="v in versions"
                 :key="v.id"
+                type="button"
                 :class="['pw-version-item', { active: selectedVersion?.id === v.id }]"
+                :aria-current="selectedVersion?.id === v.id ? 'true' : null"
                 @click="selectVersion(v)"
               >
-                <div class="pw-version-head">
+                <span class="pw-version-head">
                   <strong>v{{ v.version_no }}</strong>
                   <el-tag v-if="v.version_no === versions[0]?.version_no" size="small" type="success">
                     当前
                   </el-tag>
-                </div>
-                <div class="pw-version-meta">{{ v.chars }} 字 · {{ v.note || '无说明' }}</div>
-              </div>
+                </span>
+                <span class="pw-version-meta">{{ v.chars }} 字 · {{ v.note || '无说明' }}</span>
+              </button>
             </div>
             <template v-if="selectedVersion">
               <div class="pw-side-actions">
@@ -407,6 +422,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { Grid, Edit, Reading } from '@element-plus/icons-vue'
 import ViewLayoutSwitch from '../components/ViewLayoutSwitch.vue'
+import AsyncErrorBar from '../components/AsyncErrorBar.vue'
 import { usePageLayout } from '../composables/usePageLayout'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
@@ -454,6 +470,7 @@ import { diffLines } from '../utils/promptDiff'
 defineOptions({ name: 'PromptWorkbenchView' })
 
 const loading = ref(false)
+const loadError = ref('')
 
 // 页面布局变体（三栏 / 编辑优先 / 预览优先），差异见 styles/view-variants.css
 const pwViewOptions = [
@@ -530,6 +547,7 @@ function fillEditor(item) {
 
 async function loadAll() {
   loading.value = true
+  loadError.value = ''
   try {
     const [tpls, frags] = await Promise.all([
       listTemplates(),
@@ -558,7 +576,7 @@ async function loadAll() {
     loadConversations()
     loadTrials()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '加载提示词数据失败')
+    loadError.value = error.response?.data?.detail || '加载提示词数据失败'
   } finally {
     loading.value = false
   }
@@ -613,7 +631,7 @@ async function selectVersion(version) {
       : await getPromptFragmentVersion(selected.value.key, version.id)
     selectedVersion.value = { ...version, ...data }
     versionContent.value = data.content || ''
-  } catch (error) {
+  } catch {
     versionContent.value = version.content || ''
   }
 }
@@ -710,6 +728,15 @@ async function publishSavedDraft() {
 
 async function discardDraft() {
   if (!selected.value.item) return
+  try {
+    await ElMessageBox.confirm(
+      '确定丢弃这份草稿吗？已保存但尚未发布的草稿修改将被清除，且不可恢复。',
+      '丢弃草稿',
+      { type: 'warning', confirmButtonText: '丢弃', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
   try {
     if (selected.value.type === 'template') {
       await discardTemplateDraft(selected.value.id)
@@ -1157,9 +1184,18 @@ onMounted(loadAll)
   gap: 4px;
 }
 .pw-item {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
   padding: 8px 9px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
 }
 .pw-item:hover {
@@ -1168,6 +1204,11 @@ onMounted(loadAll)
 .pw-item.active {
   background: var(--el-fill-color-light);
   border-color: var(--el-color-primary-light-7);
+}
+.pw-item:focus-visible,
+.pw-version-item:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 .pw-item-title {
   display: flex;
@@ -1178,6 +1219,7 @@ onMounted(loadAll)
   font-weight: 600;
 }
 .pw-item-meta {
+  display: block;
   margin-top: 3px;
   font-size: var(--font-xs);
   color: var(--el-text-color-secondary);
@@ -1263,9 +1305,18 @@ onMounted(loadAll)
   overflow: auto;
 }
 .pw-version-item {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
   padding: 6px 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
 }
 .pw-version-item:hover,
@@ -1280,6 +1331,7 @@ onMounted(loadAll)
   font-size: var(--font-xs);
 }
 .pw-version-meta {
+  display: block;
   margin-top: 2px;
   color: var(--el-text-color-secondary);
   font-size: var(--font-xs);
@@ -1337,7 +1389,7 @@ onMounted(loadAll)
 .pw-impact-number {
   font-size: var(--font-3xl);
   font-weight: 700;
-  color: var(--el-color-warning);
+  color: var(--warning-text);
 }
 .pw-impact-btn {
   margin-top: 8px;
@@ -1389,7 +1441,7 @@ onMounted(loadAll)
   line-height: 1.6;
 }
 .pw-error {
-  color: var(--el-color-danger);
+  color: var(--danger-text);
   font-size: var(--font-xs);
 }
 .pw-hidden {
@@ -1403,5 +1455,8 @@ onMounted(loadAll)
   .pw-side {
     grid-column: 1 / -1;
   }
+}
+.pw-skeleton {
+  padding: 12px 4px;
 }
 </style>

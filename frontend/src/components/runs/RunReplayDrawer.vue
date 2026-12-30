@@ -29,6 +29,18 @@
           <span>耗时 {{ formatMs(run.latency_ms) }}</span>
         </div>
 
+        <!-- 回答质量反馈（C2）：👍/👎 + 可选原因 -->
+        <template v-if="feedback">
+          <div class="replay-title">回答质量反馈</div>
+          <div class="kv-row">
+            <span class="kv-key">评价</span>
+            <span class="kv-value">
+              {{ feedback.rating === 1 ? '👍 有帮助' : feedback.rating === -1 ? '👎 待改进' : '已撤销' }}
+              <template v-if="feedback.reason"> · 原因：{{ feedback.reason }}</template>
+            </span>
+          </div>
+        </template>
+
         <!-- 核心指标 -->
         <div class="replay-grid">
           <div class="replay-cell">
@@ -170,6 +182,12 @@
           </div>
         </template>
 
+        <!-- 自动操作记录与一键回滚（权限模型 v2 · Phase 2） -->
+        <template v-if="run.id">
+          <div class="replay-title">自动操作记录</div>
+          <AutoOperationsPanel :run-id="run.id" auto-load />
+        </template>
+
         <!-- 工具轨迹（可展开完整输出） -->
         <div class="replay-title">工具轨迹（{{ toolTrace.length }}）</div>
         <div v-if="!toolTrace.length" class="empty-hint">无工具调用</div>
@@ -231,6 +249,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { getRun, getRunTrace } from '../../api'
 import { toolName } from '../../composables/useChatUtils'
+import AutoOperationsPanel from './AutoOperationsPanel.vue'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -253,6 +272,11 @@ const openTools = reactive(new Set())
 const usage = computed(() => {
   const u = run.value?.token_usage
   return u && typeof u === 'object' ? u : {}
+})
+
+const feedback = computed(() => {
+  const f = run.value?.feedback
+  return f && f.rating ? f : null
 })
 
 const hitRateText = computed(() => {

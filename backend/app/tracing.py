@@ -92,7 +92,12 @@ def cache_tokens_from_usage(usage: dict | None) -> tuple[int, int]:
         read_tok = usage.get("cache_read_input_tokens")
         create_tok = usage.get("cache_creation_input_tokens")
         if read_tok is not None or create_tok is not None:
-            hit = int(read_tok or 0) + int(create_tok or 0)
+            # Anthropic 原始 usage：input_tokens 是**未命中**输入（不含
+            # 缓存读取与缓存写入）；cache_creation 是写缓存（1.25× 计费，
+            # 不是命中）。旧实现把 read+create 都算 hit 且按 input_tokens
+            # 反推 miss 得 0 → 命中率虚高到 100%。
+            hit = int(read_tok or 0)
+            miss = int(usage.get("input_tokens") or 0) + int(create_tok or 0)
     if hit is None and miss is None:
         return 0, 0
     hit = int(hit or 0)

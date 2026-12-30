@@ -24,6 +24,7 @@ MIXINS = {
     "ingest": "IngestMixin",
     "retrieve": "RetrieveMixin",
     "docs": "DocsMixin",
+    "ai_meta": "AiMetaMixin",
 }
 
 # 拆分后必须仍可调用的方法（名字 = 对外契约，别在重构里悄悄丢）

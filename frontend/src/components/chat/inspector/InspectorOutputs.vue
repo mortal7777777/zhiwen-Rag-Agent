@@ -4,7 +4,12 @@
       本会话还没有文件产出（写文件 / 编辑 / 向知识库添加文档后出现在这里）
     </div>
 
-    <article v-for="group in groups" :key="group.path" class="iout-card">
+    <article
+      v-for="group in groups"
+      :key="group.path"
+      class="iout-card"
+      @contextmenu.prevent.stop="openGroupMenu($event, group)"
+    >
       <header
         class="iout-head"
         role="button"
@@ -47,9 +52,16 @@
 import { computed, ref } from 'vue'
 import { ArrowDown, Document } from '@element-plus/icons-vue'
 import { deriveArtifacts } from '../../../composables/useInspectorModel'
+import {
+  desktopAvailable,
+  openFile,
+  revealFile,
+} from '../../../composables/useDesktopFiles.js'
+import { baseName, copyText, joinDisplayPath, openContextMenu } from '../../../utils/contextMenu.js'
 
 const props = defineProps({
   messages: { type: Array, default: () => [] },
+  workspace: { type: String, default: '' },
 })
 
 const groups = computed(() => deriveArtifacts(props.messages))
@@ -62,9 +74,22 @@ function toggle(path) {
   expanded.value = next
 }
 
-function baseName(path) {
-  const parts = String(path || '').split(/[\\/]/)
-  return parts[parts.length - 1] || path
+function openGroupMenu(event, group) {
+  const workspace = String(props.workspace || '').trim()
+  const fullPath = joinDisplayPath(workspace, group.path)
+  const fileName = baseName(group.path) || group.path
+  const items = [
+    { label: '复制文件名', action: () => copyText(fileName, '已复制文件名') },
+    { label: '复制文件路径', action: () => copyText(fullPath, '已复制路径') },
+  ]
+  if (desktopAvailable() && workspace) {
+    items.push(
+      { divider: true },
+      { label: '打开 / 预览', action: () => openFile(group.path, workspace) },
+      { label: '在资源管理器中显示', action: () => revealFile(group.path, workspace) },
+    )
+  }
+  openContextMenu(event, items, { title: fileName })
 }
 
 function actionLabel(action) {

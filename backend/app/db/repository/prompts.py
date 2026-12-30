@@ -119,9 +119,10 @@ def publish_template_content(
     return version
 
 
-def _template_version_to_dict(
+def template_version_to_dict(
     version: PromptTemplateVersion, include_content: bool = True
 ) -> dict:
+    """模板版本序列化（列表与单版本接口共用，公共函数供 API 层调用）。"""
     return {
         "id": version.id,
         "template_id": version.template_id,
@@ -133,6 +134,10 @@ def _template_version_to_dict(
         "chars": len(version.content or ""),
         "created_at": version.created_at,
     }
+
+
+# 兼容旧内部名（历史调用方）
+_template_version_to_dict = template_version_to_dict
 
 
 def list_templates(db: Session) -> list[dict]:
@@ -388,7 +393,7 @@ def list_template_versions(
         .all()
     )
     return [
-        _template_version_to_dict(v, include_content=include_content)
+        template_version_to_dict(v, include_content=include_content)
         for v in rows
     ]
 

@@ -1,0 +1,67 @@
+# 可选：PP-StructureV3 OCR sidecar（CPU）。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ocr.yml --profile ocr up -d --build
+#   full 模式再叠加 -f docker-compose.full.yml；生产再叠加 -f docker-compose.prod.yml。
+#
+# 关键约束：
+# - Worker 接口是路径制（pdf_path / image_dir），所以 OCR 与 backend 必须把
+#   app-data 挂到 /data、app-meta 挂到 /meta，路径完全一致；
+# - 模型不烘进镜像，首次 OCR 会下载到 paddlex-models 卷（2–4GB，耐心等）；
+# - 后端必须 PADDLE_OCR_LAZY_START=0（镜像里没有 Worker 脚本，不能容器内拉起）。
+services:
+  ocr:
+    profiles: ["ocr"]
+    image: ${OCR_IMAGE:-rag_knowledge_base-ocr:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.ocr
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
+        PADDLE_WHEEL_INDEX: ${PADDLE_WHEEL_INDEX:-https://www.paddlepaddle.org.cn/packages/stable/cpu/}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    environment:
+      # 本镜像只含 CPU Paddle；GPU 版需自行换 paddlepaddle-gpu 基础
+      PADDLE_OCR_DEVICE: "cpu"
+      PADDLE_OCR_HOST: "0.0.0.0"
+      PADDLE_OCR_PORT: "8090"
+      # 容器生命周期由 compose 管，Worker 不自退、不轮换
+      PADDLE_OCR_IDLE_TIMEOUT_S: "0"
+      PADDLE_OCR_PAGES_PER_PROCESS: "0"
+      PADDLE_PDX_MODEL_SOURCE: ${PADDLE_PDX_MODEL_SOURCE:-bos}
+      PADDLE_OCR_TOKEN: ${PADDLE_OCR_TOKEN:?请在 .env 设置 PADDLE_OCR_TOKEN（后端与 OCR 共享）}
+    volumes:
+      - app-data:/data:ro
+      - app-meta:/meta
+      - paddlex-models:/root/.paddlex
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=5)"]
+      interval: 20s
+      timeout: 10s
+      retries: 30
+      # 首次启动要先下载/加载 2–4GB 模型；期间容器在跑但 health 未就绪是正常的
+      start_period: 900s
+
+  backend:
+    environment:
+      # 叠加 OCR sidecar 即启用 OCR 扩展
+      OCR_ENABLED: "1"
+      # 有 Worker 时让 auto 真正按画像路由到 Paddle
+      PDF_PARSE_BACKEND: ${PDF_PARSE_BACKEND:-auto}
+      PADDLE_OCR_URL: http://ocr:8090
+      PADDLE_OCR_LAZY_START: "0"
+      PADDLE_OCR_TOKEN: ${PADDLE_OCR_TOKEN:?请在 .env 设置 PADDLE_OCR_TOKEN（后端与 OCR 共享）}
+      PADDLE_OCR_IDLE_TIMEOUT_S: "0"
+      PADDLE_OCR_PAGES_PER_PROCESS: "0"
+      PADDLE_OCR_DPI: ${PADDLE_OCR_DPI:-200}
+      PADDLE_OCR_TIMEOUT: ${PADDLE_OCR_TIMEOUT:-120}
+      PADDLE_OCR_MAX_IMAGE_OCR: ${PADDLE_OCR_MAX_IMAGE_OCR:-6}
+      PADDLE_OCR_VLM_FALLBACK: ${PADDLE_OCR_VLM_FALLBACK:-0}
+
+volumes:
+  paddlex-models:

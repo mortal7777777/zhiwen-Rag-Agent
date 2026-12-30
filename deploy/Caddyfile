@@ -1,0 +1,14 @@
+{$ZHIWEN_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy frontend:80
+
+	header {
+		# 其余安全头由 frontend/nginx.conf 统一添加，避免重复头
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

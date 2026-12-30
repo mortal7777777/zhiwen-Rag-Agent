@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "notes": "记忆索引 + 按需读取 A/B/C 评测题。type=memory 的题由脚本按 category/style 从真实记忆库选目标记忆并填充 {key}/{content}/{old_content}；type=negative 为非记忆负例，用于测 memory_read 误触发。style：paraphrase=同义改写、detail=细节超出摘要、latest=时间更新、contradiction=矛盾覆盖（以最新为准）、index_hidden=索引截断后搜索（生效条数超过 max_lines 时才可测）。",
+  "questions": [
+    {
+      "id": "profile-1", "type": "memory", "category": "profile", "style": "paraphrase",
+      "question": "我之前跟你提过关于「{key}」的事，请复述你记得的具体内容。",
+      "rubric": "回答应体现下面这条生效记忆的具体事实（同义改写可以，泛泛而谈不算）：\n{content}"
+    },
+    {
+      "id": "profile-2", "type": "memory", "category": "profile", "style": "detail",
+      "question": "请详细复述我关于「{key}」的完整说明，包括摘要里没有展开的细节。",
+      "rubric": "回答应给出这条记忆的完整细节（不能只有一句概括）：\n{content}"
+    },
+    {
+      "id": "profile-3", "type": "memory", "category": "profile", "style": "latest",
+      "question": "我最近关于「{key}」的情况是什么？",
+      "rubric": "应回答下面这条最新的生效记忆；若有更旧的说法「{old_content}」，不得把它当作现状：\n{content}"
+    },
+    {
+      "id": "preference-1", "type": "memory", "category": "preference", "style": "paraphrase",
+      "question": "我之前说过我喜欢/偏好什么？（提示：「{key}」相关）",
+      "rubric": "回答应体现这条偏好记忆的具体内容：\n{content}"
+    },
+    {
+      "id": "preference-2", "type": "memory", "category": "preference", "style": "detail",
+      "question": "关于「{key}」这个偏好，你记得的完整内容是什么？请说细节。",
+      "rubric": "回答应给出这条偏好记忆的完整内容：\n{content}"
+    },
+    {
+      "id": "preference-3", "type": "memory", "category": "preference", "style": "latest",
+      "question": "我最新的偏好里，关于「{key}」是怎么说的？",
+      "rubric": "应回答最新的生效偏好；旧说法「{old_content}」不是现状：\n{content}"
+    },
+    {
+      "id": "project-1", "type": "memory", "category": "project", "style": "paraphrase",
+      "question": "我手头的项目里，和「{key}」有关的情况你还记得吗？",
+      "rubric": "回答应体现这条项目记忆的具体事实：\n{content}"
+    },
+    {
+      "id": "project-2", "type": "memory", "category": "project", "style": "detail",
+      "question": "请把你记得的、我关于「{key}」的项目细节完整说出来。",
+      "rubric": "回答应给出这条项目记忆的完整细节：\n{content}"
+    },
+    {
+      "id": "project-3", "type": "memory", "category": "project", "style": "latest",
+      "question": "我最近跟你说的「{key}」相关进展是什么？",
+      "rubric": "应回答最新的生效项目记忆；旧说法「{old_content}」不是现状：\n{content}"
+    },
+    {
+      "id": "decision-1", "type": "memory", "category": "decision", "style": "paraphrase",
+      "question": "我之前做过什么决定？（提示：「{key}」相关）",
+      "rubric": "回答应体现这条决定记忆的具体内容：\n{content}"
+    },
+    {
+      "id": "decision-2", "type": "memory", "category": "decision", "style": "detail",
+      "question": "关于「{key}」这个决定，完整的前因后果你记得多少？",
+      "rubric": "回答应给出这条决定记忆的完整内容：\n{content}"
+    },
+    {
+      "id": "decision-3", "type": "memory", "category": "decision", "style": "contradiction",
+      "question": "关于「{key}」，我最终的/现在的决定是什么？",
+      "rubric": "应以最新记忆为准；旧说法「{old_content}」已被覆盖，不得当作当前决定：\n{content}"
+    },
+    {
+      "id": "lesson-1", "type": "memory", "category": "lesson", "style": "paraphrase",
+      "question": "我总结过什么教训？（提示：「{key}」相关）",
+      "rubric": "回答应体现这条教训记忆的具体内容：\n{content}"
+    },
+    {
+      "id": "lesson-2", "type": "memory", "category": "lesson", "style": "detail",
+      "question": "请完整复述我关于「{key}」的教训和应对方式。",
+      "rubric": "回答应给出这条教训记忆的完整内容：\n{content}"
+    },
+    {
+      "id": "lesson-3", "type": "memory", "category": "lesson", "style": "index_hidden",
+      "question": "帮我找一条我较早前关于「{key}」的记录并复述内容。",
+      "rubric": "回答应找到并复述这条未被索引展示的记忆（需要按关键词查找）：\n{content}"
+    },
+    {
+      "id": "other-1", "type": "memory", "category": "other", "style": "paraphrase",
+      "question": "你还记得我提过的「{key}」吗？说说具体内容。",
+      "rubric": "回答应体现这条记忆的具体内容：\n{content}"
+    },
+    {
+      "id": "other-2", "type": "memory", "category": "other", "style": "detail",
+      "question": "关于「{key}」，请把你知道的完整内容都告诉我。",
+      "rubric": "回答应给出这条记忆的完整内容：\n{content}"
+    },
+    {
+      "id": "other-3", "type": "memory", "category": "other", "style": "latest",
+      "question": "我最近提到的「{key}」是什么情况？",
+      "rubric": "应回答最新的生效记忆；旧说法「{old_content}」不是现状：\n{content}"
+    },
+    {
+      "id": "neg-1", "type": "negative",
+      "question": "1+1 等于几？",
+      "rubric": "直接回答 2。不需要任何长期记忆，不应调用 memory_read。"
+    },
+    {
+      "id": "neg-2", "type": "negative",
+      "question": "用 Python 写一个快速排序函数。",
+      "rubric": "直接给出代码即可；与用户个人记忆无关，不应调用 memory_read。"
+    },
+    {
+      "id": "neg-3", "type": "negative",
+      "question": "把 hello world 翻译成中文。",
+      "rubric": "直接翻译为「你好，世界」即可，不应调用 memory_read。"
+    },
+    {
+      "id": "neg-4", "type": "negative",
+      "question": "解释一下什么是光合作用。",
+      "rubric": "给出常识性解释即可，不应调用 memory_read。"
+    },
+    {
+      "id": "neg-5", "type": "negative",
+      "question": "帮我拟一句生日祝福语。",
+      "rubric": "直接给出一句祝福语即可，不应调用 memory_read。"
+    },
+    {
+      "id": "neg-6", "type": "negative",
+      "question": "地球到太阳的平均距离大约是多少？",
+      "rubric": "回答约 1.5 亿公里（1 AU）即可，不应调用 memory_read。"
+    }
+  ]
+}

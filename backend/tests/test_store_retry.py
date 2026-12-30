@@ -73,6 +73,15 @@ def test_count_and_delete_by_query_also_retry():
     assert client2.calls == 2
 
 
+def test_msearch_also_retries():
+    client = _FlakyClient(fail_times=1)
+    store = _store_with(client)
+    assert store._request(
+        "POST", "/_msearch", content=b"", headers={}
+    ) == {"ok": True}
+    assert client.calls == 2
+
+
 def test_search_gives_up_after_retries():
     client = _FlakyClient(fail_times=99)
     store = _store_with(client)

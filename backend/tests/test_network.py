@@ -6,11 +6,13 @@ make_httpx_client 应先试代理（ConnectError）再回退直连成功。
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
+import time
 
+import httpx
 import pytest
 
 from app import network
-from app.network import make_httpx_client
+from app.network import make_httpx_client, make_local_client
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -88,3 +90,99 @@ def test_proxy_reachable_true_when_listening(local_server, monkeypatch):
         "app.network.system_proxy", lambda: f"http://127.0.0.1:{proxy_port}"
     )
     assert network.proxy_reachable(timeout=1.0) is True
+
+
+# ---------------------------------------------------------------------------
+# LoopbackTransport：localhost 优先 IPv4（Windows ::1 拒绝要等 ~2s）
+# ---------------------------------------------------------------------------
+
+
+def test_local_client_reaches_localhost_via_ipv4_quickly(local_server):
+    """localhost 访问只监听 127.0.0.1 的服务应直接走 IPv4，不吃 ::1 延迟。"""
+    port = local_server.server_address[1]
+    started = time.perf_counter()
+    with make_local_client(timeout=2.0) as client:
+        resp = client.get(f"http://localhost:{port}/")
+    elapsed = time.perf_counter() - started
+    assert resp.status_code == 200
+    # 修复前 Windows 上每次新建客户端先等 ::1 拒绝 ~2s；本机请求实际 <100ms
+    assert elapsed < 1.5, f"localhost 请求耗时 {elapsed:.2f}s，疑似又走了 ::1"
+
+
+class _FakeTransport:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = 0
+
+    def handle_request(self, request):
+        self.calls += 1
+        return self.handler(request)
+
+    def close(self):
+        pass
+
+
+def _ok(request):
+    return httpx.Response(200, request=request)
+
+
+def _make_request(url: str) -> httpx.Request:
+    request = httpx.Request("GET", url)
+    request.extensions["timeout"] = {
+        "connect": 2.0,
+        "read": 2.0,
+        "write": 2.0,
+        "pool": 2.0,
+    }
+    return request
+
+
+def test_loopback_transport_prefers_ipv4_then_falls_back_ipv6():
+    def ipv4_timeout(request):
+        raise httpx.ConnectTimeout("ipv4 timeout", request=request)
+
+    transport = network.LoopbackTransport()
+    transport._ipv4 = _FakeTransport(ipv4_timeout)
+    transport._ipv6 = _FakeTransport(_ok)
+    transport._default = _FakeTransport(_ok)
+
+    request = _make_request("http://localhost:9200/_cluster/health")
+    resp = transport.handle_request(request)
+
+    assert resp.status_code == 200
+    assert transport._ipv4.calls == 1
+    assert transport._ipv6.calls == 1
+    assert transport._default.calls == 0
+    # IPv4 首试 connect 超时被压到 0.5s，避免 2s+2s 拖穿前端 4s 超时
+    assert request.extensions["timeout"]["connect"] == 0.5
+
+
+def test_loopback_transport_keeps_first_error_when_both_families_fail():
+    def ipv4_fail(request):
+        raise httpx.ConnectTimeout("ipv4 timeout", request=request)
+
+    def ipv6_fail(request):
+        raise httpx.ConnectError("ipv6 failed", request=request)
+
+    transport = network.LoopbackTransport()
+    transport._ipv4 = _FakeTransport(ipv4_fail)
+    transport._ipv6 = _FakeTransport(ipv6_fail)
+    transport._default = _FakeTransport(_ok)
+
+    with pytest.raises(httpx.ConnectTimeout, match="ipv4 timeout"):
+        transport.handle_request(_make_request("http://localhost:9200/"))
+
+
+def test_loopback_transport_leaves_non_localhost_on_default():
+    transport = network.LoopbackTransport()
+    transport._ipv4 = _FakeTransport(_ok)
+    transport._ipv6 = _FakeTransport(_ok)
+    transport._default = _FakeTransport(_ok)
+
+    request = _make_request("http://[::1]:9200/")
+    resp = transport.handle_request(request)
+
+    assert resp.status_code == 200
+    assert transport._default.calls == 1
+    assert transport._ipv4.calls == 0
+    assert request.extensions["timeout"]["connect"] == 2.0

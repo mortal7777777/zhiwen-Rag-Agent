@@ -60,3 +60,35 @@ def test_build_tools_creates_one_counter_when_omitted(monkeypatch):
     )
     assert captured["kb_counter"] is captured["web_counter"]
     assert captured["kb_counter"] == [0]
+
+
+def test_build_tools_shares_source_seen(monkeypatch):
+    captured: dict = {}
+
+    def fake_kb(*args, **kwargs):
+        captured["kb_seen"] = kwargs.get("seen")
+        return object()
+
+    def fake_web(*args, **kwargs):
+        captured["web_seen"] = kwargs.get("seen")
+        return object()
+
+    monkeypatch.setattr(tools_pkg, "make_knowledge_base_tool", fake_kb)
+    monkeypatch.setattr(tools_pkg, "make_web_search_tool", fake_web)
+    monkeypatch.setattr(tools_pkg, "make_add_document_tool", lambda *a, **k: object())
+
+    seen: dict[str, int] = {}
+    build_tools(
+        _FakeRag(),
+        True,
+        True,
+        "ddg",
+        "",
+        3,
+        vision=None,
+        skills_enabled=False,
+        counter=[0],
+        source_seen=seen,
+    )
+    assert captured["kb_seen"] is seen
+    assert captured["web_seen"] is seen

@@ -1,25 +1,42 @@
 <template>
   <div class="tool-trace">
     <template v-for="(t, i) in items" :key="i">
-      <div v-if="t.kind === 'thinking'" class="think-block">
-        <div class="think-head" @click="t.done && (t._open = !t._open)">
-          <el-icon :size="13"><MagicStick /></el-icon>
-          <span>{{ t.done ? `已深度思考 · ${t.duration}s` : '深度思考中…' }}</span>
-          <el-icon v-if="t.done" :size="12" class="arrow" :class="{ open: t._open }">
-            <ArrowDown />
-          </el-icon>
-        </div>
-        <div v-if="!t.done" class="think-body live">{{ t.text }}</div>
-        <div v-else-if="t._open" class="think-body">{{ t.text }}</div>
-      </div>
-      <div v-else-if="t.kind === 'process'" class="think-block">
-        <div class="think-head" @click="t._open = !t._open">
-          <el-icon :size="13"><ChatDotRound /></el-icon>
-          <span>过程说明</span>
+      <div
+        v-if="t.kind === 'thinking'"
+        class="think-block"
+        :class="{ open: t._open, live: !t.done }"
+      >
+        <button
+          type="button"
+          class="think-head"
+          :aria-expanded="t._open ? 'true' : 'false'"
+          :title="t._open ? '收起思考过程' : '展开思考过程'"
+          @click="t._open = !t._open"
+        >
+          <span class="think-badge"><el-icon :size="12"><MagicStick /></el-icon></span>
+          <span class="think-title">{{ t.done ? '深度思考' : '深度思考中' }}</span>
+          <span class="think-meta">{{ thinkMeta(t) }}</span>
+          <span v-if="!t.done" class="think-pulse" aria-hidden="true" />
           <el-icon :size="12" class="arrow" :class="{ open: t._open }">
             <ArrowDown />
           </el-icon>
-        </div>
+        </button>
+        <div v-if="t._open" class="think-body" :class="{ live: !t.done }">{{ t.text }}</div>
+      </div>
+      <div v-else-if="t.kind === 'process'" class="think-block process">
+        <button
+          type="button"
+          class="think-head"
+          :aria-expanded="t._open ? 'true' : 'false'"
+          title="展开/收起过程说明"
+          @click="t._open = !t._open"
+        >
+          <span class="think-badge"><el-icon :size="12"><ChatDotRound /></el-icon></span>
+          <span class="think-title">过程说明</span>
+          <el-icon :size="12" class="arrow" :class="{ open: t._open }">
+            <ArrowDown />
+          </el-icon>
+        </button>
         <div v-if="t._open" class="think-body process-body">{{ t.text }}</div>
       </div>
       <div v-else class="tool-item">
@@ -49,8 +66,9 @@
  * 工具调用轨迹 + 思考链时间线（从 ChatView 抽出，2026-10-09 物理拆分）。
  *
  * 纯展示：`items` 即 msg.tool_trace，逐项按 `kind === 'thinking'` 分支渲染
- * 思考块 / 工具 chip。思考块的展开态 `_open` **原地写回**条目对象（拆分前行为；
- * 父组件加载历史时会重置为 `_open: false`，见 ChatView 的消息归一化）。
+ * 思考块 / 工具 chip。思考块默认收起，点击头部展开全文（内部滚动，不截断）；
+ * 展开态 `_open` **原地写回**条目对象（拆分前行为；父组件加载历史时会重置为
+ * `_open: false`，见 ChatView 的消息归一化）。
  * 工具 chip 不再内联展开：点击 emit `open-detail`，由右侧会话面板渲染完整内容。
  *
  * 契约（勿改）：
@@ -77,6 +95,13 @@ defineProps({
 })
 const emit = defineEmits(['open-detail'])
 
+/** 头部元信息：思考中显示实时字数；结束后再补耗时。 */
+function thinkMeta(t) {
+  const chars = (t.text || '').length
+  if (!t.done) return `${chars} 字`
+  return `${Math.max(1, Math.round(t.duration || 0))} 秒 · ${chars} 字`
+}
+
 function toolIcon(name) {
   if (name === 'web_search') return Position
   if (name === 'image_to_text') return Picture
@@ -87,24 +112,85 @@ function toolIcon(name) {
 </script>
 
 <style scoped>
-/* 思考链时间线（原始思考，仅展示；设置页开关控制，默认关闭） */
+/* 思考链时间线（原始思考，仅展示；设置页开关控制，默认关闭）。
+   整行占位：collapsed 头部是整行可点的卡片头，不与工具 chip 挤同一行。 */
 .think-block {
-  margin: 4px 0;
+  flex: 0 0 100%;
+  width: 100%;
+  margin: 2px 0;
 }
 
 .think-head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 0;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-2);
   font-size: var(--font-sm);
-  color: var(--text-3);
+  line-height: 1.4;
+  text-align: left;
   cursor: pointer;
   user-select: none;
 }
 
+.think-head:hover,
+.think-head:focus-visible,
+.think-block.open .think-head {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.think-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--plan-border);
+  border-radius: 6px;
+  background: var(--plan-bg);
+  color: var(--primary-text);
+}
+
+.think-title {
+  font-weight: 500;
+}
+
+.think-meta {
+  color: var(--text-3);
+  font-size: var(--font-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.think-pulse {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  animation: think-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes think-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 .think-head .arrow {
   margin-left: auto;
+  color: var(--text-3);
   transition: transform 0.2s;
 }
 
@@ -113,28 +199,24 @@ function toolIcon(name) {
 }
 
 .think-body {
-  margin: 4px 0 8px 19px;
-  padding: 8px 12px;
-  border-left: 2px solid var(--plan-border);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  margin: 2px 0 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--plan-border);
+  border-radius: var(--radius-md);
   background: var(--plan-bg);
   color: var(--text-2);
-  font-size: 12.5px;
-  line-height: 1.7;
+  font-size: var(--font-xs);
+  line-height: 1.75;
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-.think-body.live {
-  max-height: 132px;
+  max-height: 420px;
   overflow-y: auto;
 }
 
 /* 工具轮过渡说明：从正文撤回后归档到这里，默认展开但限高 */
 .process-body {
   max-height: 160px;
-  overflow-y: auto;
-  border-left-color: var(--border);
+  border-color: var(--border);
   background: var(--bg-hover);
 }
 
@@ -180,7 +262,7 @@ function toolIcon(name) {
 }
 
 .tool-chip .el-icon {
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .tool-name {

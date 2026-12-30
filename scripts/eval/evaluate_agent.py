@@ -48,6 +48,9 @@ def _load_judge_llm():
     from app.runtime_config import (
         chat_provider_config,
         load_overrides,
+        normalize_base_url,
+        provider_api_format,
+        provider_extra_headers,
         thinking_extra_body,
     )
 
@@ -71,14 +74,21 @@ def _load_judge_llm():
         raise RuntimeError("未配置对话模型 API Key，无法启动 judge（可用 --no-judge 跳过）")
     from app.network import make_httpx_client
 
+    # 供应商相关请求头：OpenCode Go 网关要求 x-opencode-session，缺失直接
+    # 400 MissingSessionID（2026-12-04 实测 judge 全部失败）；其他供应商为空。
+    base_url = normalize_base_url(
+        cfg.get("base_url"), provider_api_format(cfg)
+    )
+    headers = provider_extra_headers(cfg, base_url)
     return ChatOpenAI(
         api_key=cfg.get("api_key"),
-        base_url=cfg.get("base_url") or "https://api.deepseek.com",
+        base_url=base_url,
         model=cfg.get("model") or "deepseek-v4-flash",
         temperature=0.0,
         request_timeout=120,
         max_retries=1,
         extra_body=thinking_extra_body({"thinking_enabled": False}),
+        default_headers=headers or None,
         http_client=make_httpx_client(),  # 系统代理关闭后不再 Connection error
     )
 

@@ -47,11 +47,28 @@ if (Test-Path $envFile) {
 if (-not $env:MYSQL_URL) {
     Write-Host '提示：未找到 MYSQL_URL（可在 backend\.env.local 配置），会话记忆/模板将不可用。'
 }
-$env:SENSENOVA_API_KEY = [Environment]::GetEnvironmentVariable('SENSENOVA_API_KEY', 'User')
-$env:DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'User')
+# 只在当前进程缺失时回填 User 作用域：无条件赋值会把 .env.local / 当前 shell 里的值清空
+foreach ($key in @('SENSENOVA_API_KEY', 'DEEPSEEK_API_KEY')) {
+    if (-not (Test-Path "env:$key")) {
+        $val = [Environment]::GetEnvironmentVariable($key, 'User')
+        if ($val) { Set-Item -Path "env:$key" -Value $val }
+    }
+}
 
-Start-Process D:\conda_envs\pytorch_env\python.exe `
-  -ArgumentList '-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8000' `
+# 解释器探测顺序与 start_all.ps1 / pre-commit 一致：ZHIWEN_PYTHON > 仓库根 .zhiwen-python > 默认
+$Python = if ($env:ZHIWEN_PYTHON) { $env:ZHIWEN_PYTHON }
+    elseif (Test-Path (Join-Path $root '.zhiwen-python')) {
+        (Get-Content (Join-Path $root '.zhiwen-python') -First 1 -Encoding UTF8).Trim()
+    } else { 'D:\conda_envs\pytorch_env\python.exe' }
+if (-not (Test-Path $Python)) {
+    Write-Error ('Python 解释器不存在：' + $Python + '（设置 ZHIWEN_PYTHON 或编辑仓库根 .zhiwen-python）')
+    exit 1
+}
+
+# 默认只绑本机：需要远程访问请用 Docker/Tailscale/Caddy，并设置 ZHIWEN_API_TOKEN；
+# 不要把 8000 直接暴露到局域网/公网（Agent 带文件与命令工具）。
+Start-Process $Python `
+  -ArgumentList '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8000' `
   -WorkingDirectory (Join-Path $root 'backend') `
   -WindowStyle Hidden `
   -RedirectStandardOutput (Join-Path $root 'backend\uvicorn.out.log') `

@@ -40,6 +40,14 @@ logger = logging.getLogger(__name__)
 # 1 = 单块；2 = parent-child + metadata_source；3 = 文档内寻址 + relative_path + 别名制
 IDX_SCHEMA_VERSION = 4
 
+# 检索响应瘦身：vector（768 维浮点）与 content_seg（分词副本）对调用方无用，
+# 每次 k=60 的两路检索不回传可省数百 KB；高亮走索引，不依赖 _source。
+SEARCH_SOURCE_EXCLUDES = ("vector", "content_seg")
+
+# 高亮标记：不用 <em>，前端按标记切段渲染 <mark>，避免 v-html 与转义问题。
+HIGHLIGHT_PRE = "[[hl]]"
+HIGHLIGHT_POST = "[[/hl]]"
+
 
 def slugify(text: str) -> str:
     """把模型名转成索引名安全标签（bge-base-zh-v1.5 → bge_base_zh_v1_5）。"""
@@ -65,17 +73,14 @@ class OpenSearchStore:
         self.url = url.rstrip("/")
         self.index_name = index_name
         self.dimension = dimension
-        # 测试环境 plugins.security.disabled=true，无需认证
+        # 本机 OpenSearch 必须绕过系统代理：FlClash 等代理接管后，
+        # 本地 9200 的 bulk 请求会经代理层超时（WinError 10060）。
+        # 经 make_local_client 同时规避 localhost 的 ::1 2s 拒绝延迟。
         # Accept-Encoding 不含 zstd：httpx 0.28 装了 zstandard 时会声明 zstd，
-        # 但没有 zstd 解码器，OpenSearch 回 zstd 响应时读 body 挂到超时
-        self.client = httpx.Client(
-            base_url=self.url,
-            timeout=timeout,
-            # 本机 OpenSearch 必须绕过系统代理：FlClash 等代理接管后，
-            # 本地 9200 的 bulk 请求会经代理层超时（WinError 10060）。
-            trust_env=False,
-            headers={"Accept-Encoding": "gzip, deflate"},
-        )
+        # 但没有 zstd 解码器，OpenSearch 回 zstd 响应时读 body 挂到超时。
+        from ..network import make_local_client
+
+        self.client = make_local_client(base_url=self.url, timeout=timeout)
 
     # ---------- 基础操作 ----------
 
@@ -86,7 +91,7 @@ class OpenSearchStore:
     # 瞬时故障重试路径：查询类操作为幂等读，节点压力窗口的
     # 502/503/连接错误短退避重试即可消化（2026-09-18：本机出现过
     # 数秒级的 "all shards failed" 窗口，用户检索被打断）。
-    _RETRYABLE_PATHS = ("_search", "_count", "_delete_by_query")
+    _RETRYABLE_PATHS = ("_search", "_msearch", "_count", "_delete_by_query")
 
     def _request(self, method: str, path: str, **kwargs) -> dict:
         attempts = 3 if any(p in path for p in self._RETRYABLE_PATHS) else 1
@@ -159,6 +164,54 @@ class OpenSearchStore:
         actions.append({"add": {"index": physical, "alias": name}})
         self._request("POST", "/_aliases", json={"actions": actions})
         logger.info("别名 %s → %s", name, physical)
+
+    # ---------- 多模型索引别名（每个 embedding 模型一个） ----------
+
+    def alias_target(self, alias: str | None = None) -> str | None:
+        """别名指向的物理索引名（公开版，供迁移/健康检查使用）。"""
+        return self._alias_target(alias)
+
+    def add_alias(self, physical: str, alias: str) -> None:
+        """给已存在的物理索引挂一个别名（幂等：别名已存在则跳过）。"""
+        if not alias or self._alias_target(alias):
+            return
+        self._request(
+            "POST",
+            "/_aliases",
+            json={"actions": [{"add": {"index": physical, "alias": alias}}]},
+        )
+        logger.info("别名 %s → %s（新增）", alias, physical)
+
+    def remove_alias(self, alias: str, physical: str | None = None) -> None:
+        """摘除别名挂载（不动物理索引）。"""
+        target = physical or self._alias_target(alias)
+        if not alias or not target:
+            return
+        self._request(
+            "POST",
+            "/_aliases",
+            json={"actions": [{"remove": {"index": target, "alias": alias}}]},
+        )
+        logger.info("别名 %s 已从 %s 摘除", alias, target)
+
+    def list_aliases(self, prefix: str) -> list[str]:
+        """列出以 prefix 开头的别名（多模型健康检查/迁移用）。"""
+        if not prefix:
+            return []
+        response = self.client.get(f"/_cat/aliases/{prefix}*?format=json&h=alias")
+        if response.status_code != 200:
+            return []
+        try:
+            rows = response.json()
+        except Exception:
+            return []
+        return sorted(
+            {
+                str(row.get("alias", ""))
+                for row in rows
+                if str(row.get("alias", "")).startswith(prefix)
+            }
+        )
 
     def list_physical_indices(self, prefix: str) -> list[str]:
         """列出以 prefix 开头的物理索引（用于重建后清理旧索引）。"""
@@ -239,11 +292,15 @@ class OpenSearchStore:
         batch_size: int = 64,
         target: str | None = None,
         batch_guard=None,
+        refresh: bool = True,
     ) -> int:
         """本地嵌入后，把原文、分词文本、元数据、向量批量写入 OpenSearch。
 
         batch_guard：可选的上下文管理器，仅包住每批 embedding 调用
         （索引与检索共用 GPU 许可，不能整段重建持锁数分钟）。
+
+        refresh=False：整批写完先不 refresh，由调用方在结束时统一
+        `refresh_index()`；增量入库按文件调用，逐文件 refresh 会成为大头。
         """
         if not chunks:
             return 0
@@ -307,9 +364,14 @@ class OpenSearchStore:
                     f"{json.dumps(result.get('items', [])[:3], ensure_ascii=False)}"
                 )
             total += len(batch)
-        self._request("POST", f"/{index}/_refresh")
+        if refresh:
+            self.refresh_index(index)
         logger.info("已向 OpenSearch 写入 %d 个文本块", total)
         return total
+
+    def refresh_index(self, target: str | None = None) -> None:
+        """手动 refresh（bulk_index(refresh=False) 的收尾动作）。"""
+        self._request("POST", f"/{target or self.index_name}/_refresh")
 
     # ---------- 删除 ----------
 
@@ -336,6 +398,78 @@ class OpenSearchStore:
         logger.info("已删除文档 %s 的 %d 个块", relative_path, deleted)
         return deleted
 
+    # ---------- 检索 body 统一构造 ----------
+
+    @staticmethod
+    def _search_body(query: dict, size: int, *, highlight: dict | None = None) -> dict:
+        """检索 body 公共壳：_source 瘦身、不需要 total、可选高亮。"""
+        body = {
+            "_source": {"excludes": list(SEARCH_SOURCE_EXCLUDES)},
+            "query": query,
+            "size": size,
+            "track_total_hits": False,
+        }
+        if highlight is not None:
+            body["highlight"] = highlight
+        return body
+
+    @staticmethod
+    def _bm25_highlight() -> dict:
+        return {
+            "fields": {
+                "content_seg": {
+                    "fragment_size": 120,
+                    "number_of_fragments": 2,
+                }
+            },
+            "pre_tags": [HIGHLIGHT_PRE],
+            "post_tags": [HIGHLIGHT_POST],
+        }
+
+    @staticmethod
+    def _vector_query(
+        query_vector: list[float],
+        k: int,
+        filter_rel_path: str | None = None,
+        filter_rel_paths: list[str] | None = None,
+    ) -> dict:
+        knn = {"vector": query_vector, "k": k}
+        if filter_rel_paths:
+            knn["filter"] = {
+                "terms": {"metadata_relative_path": list(filter_rel_paths)}
+            }
+        elif filter_rel_path:
+            knn["filter"] = {"term": {"metadata_relative_path": filter_rel_path}}
+        return {"knn": {"vector": knn}}
+
+    @staticmethod
+    def _bm25_query(
+        query: str,
+        filter_rel_path: str | None = None,
+        filter_rel_paths: list[str] | None = None,
+    ) -> dict:
+        seg_query = " ".join(jieba_tokenize(query))
+        match = {"match": {"content_seg": seg_query}}
+        if filter_rel_paths:
+            return {
+                "bool": {
+                    "must": [match],
+                    "filter": [
+                        {"terms": {"metadata_relative_path": list(filter_rel_paths)}}
+                    ],
+                }
+            }
+        if filter_rel_path:
+            return {
+                "bool": {
+                    "must": [match],
+                    "filter": [
+                        {"term": {"metadata_relative_path": filter_rel_path}}
+                    ],
+                }
+            }
+        return match
+
     # ---------- 检索 ----------
 
     def search_vector(
@@ -351,14 +485,10 @@ class OpenSearchStore:
         生效）；filter_rel_paths：按多文档过滤（用户选择的"限定范围"，
         如整本书的多个文件）。
         """
-        knn = {"vector": query_vector, "k": k}
-        if filter_rel_paths:
-            knn["filter"] = {
-                "terms": {"metadata_relative_path": list(filter_rel_paths)}
-            }
-        elif filter_rel_path:
-            knn["filter"] = {"term": {"metadata_relative_path": filter_rel_path}}
-        body = {"query": {"knn": {"vector": knn}}, "size": k}
+        body = self._search_body(
+            self._vector_query(query_vector, k, filter_rel_path, filter_rel_paths),
+            k,
+        )
         data = self._request("POST", f"/{self.index_name}/_search", json=body)
         return [self._hit_to_doc(hit) for hit in data["hits"]["hits"]]
 
@@ -369,32 +499,270 @@ class OpenSearchStore:
         filter_rel_path: str | None = None,
         filter_rel_paths: list[str] | None = None,
     ) -> list[Document]:
-        """稀疏检索：BM25 关键词匹配（jieba 分词后查 content_seg）。"""
-        seg_query = " ".join(jieba_tokenize(query))
-        match = {"match": {"content_seg": seg_query}}
-        if filter_rel_paths:
-            query_body = {
-                "bool": {
-                    "must": [match],
-                    "filter": [
-                        {"terms": {"metadata_relative_path": list(filter_rel_paths)}}
-                    ],
-                }
-            }
-        elif filter_rel_path:
-            query_body = {
-                "bool": {
-                    "must": [match],
-                    "filter": [
-                        {"term": {"metadata_relative_path": filter_rel_path}}
-                    ],
-                }
-            }
-        else:
-            query_body = match
-        body = {"query": query_body, "size": k}
+        """稀疏检索：BM25 关键词匹配（jieba 分词后查 content_seg）。
+
+        highlight 返回命中片段（[[hl]]…[[/hl]] 标记），存入 metadata["highlight"]，
+        供来源卡片展示；标记不是 HTML，前端按段渲染 <mark>。
+        """
+        body = self._search_body(
+            self._bm25_query(query, filter_rel_path, filter_rel_paths),
+            k,
+            highlight=self._bm25_highlight(),
+        )
         data = self._request("POST", f"/{self.index_name}/_search", json=body)
         return [self._hit_to_doc(hit) for hit in data["hits"]["hits"]]
+
+    def msearch(self, searches: list[dict]) -> list[dict]:
+        """一次 `_msearch` 批量查询：searches=[{index, body}, ...]。
+
+        返回与请求顺序一致的 responses；任何一条带 error 都抛 RuntimeError，
+        由调用方决定回退（检索路径回退为两次单查）。
+        """
+        if not searches:
+            return []
+        lines: list[str] = []
+        for item in searches:
+            lines.append(json.dumps({"index": item.get("index") or self.index_name}))
+            lines.append(json.dumps(item["body"], ensure_ascii=False))
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        data = self._request(
+            "POST",
+            "/_msearch",
+            content=payload,
+            headers={"Content-Type": "application/x-ndjson"},
+        )
+        responses = data.get("responses") or []
+        if len(responses) != len(searches):
+            raise RuntimeError(
+                f"_msearch 响应数量不符：{len(responses)} != {len(searches)}"
+            )
+        for idx, response in enumerate(responses):
+            if response.get("error"):
+                raise RuntimeError(
+                    "_msearch 第 %d 条失败：%s"
+                    % (
+                        idx,
+                        json.dumps(response["error"], ensure_ascii=False)[:300],
+                    )
+                )
+        return responses
+
+    def search_hybrid(
+        self,
+        query_vector: list[float],
+        query: str,
+        k: int = 40,
+        filter_rel_path: str | None = None,
+        filter_rel_paths: list[str] | None = None,
+    ) -> tuple[list[Document], list[Document]]:
+        """一次 _msearch 返回 (稠密结果, 稀疏结果)。失败回退两次单查。
+
+        只是把两腿串行的两次 HTTP 合成一次往返；排序/过滤语义与单查完全一致。
+        """
+        vector_body = self._search_body(
+            self._vector_query(query_vector, k, filter_rel_path, filter_rel_paths),
+            k,
+        )
+        bm25_body = self._search_body(
+            self._bm25_query(query, filter_rel_path, filter_rel_paths),
+            k,
+            highlight=self._bm25_highlight(),
+        )
+        try:
+            responses = self.msearch(
+                [
+                    {"index": self.index_name, "body": vector_body},
+                    {"index": self.index_name, "body": bm25_body},
+                ]
+            )
+            return (
+                [self._hit_to_doc(hit) for hit in responses[0]["hits"]["hits"]],
+                [self._hit_to_doc(hit) for hit in responses[1]["hits"]["hits"]],
+            )
+        except Exception as exc:  # noqa: BLE001 - 回退路径必须兜住
+            logger.warning("_msearch 混合检索失败，回退两次单查：%s", exc)
+            return (
+                self.search_vector(
+                    query_vector,
+                    k,
+                    filter_rel_path=filter_rel_path,
+                    filter_rel_paths=filter_rel_paths,
+                ),
+                self.search_bm25(
+                    query,
+                    k,
+                    filter_rel_path=filter_rel_path,
+                    filter_rel_paths=filter_rel_paths,
+                ),
+            )
+
+    # ---------- 原生聚合 / 相关推荐 ----------
+
+    def related_documents(
+        self,
+        relative_path: str,
+        limit: int = 5,
+        seed_chunks: int = 3,
+    ) -> dict:
+        """more_like_this 相关文档：同类块 → 按文档 collapse 取最佳块。"""
+        seed_body = {
+            "_source": False,
+            "query": {"term": {"metadata_relative_path": relative_path}},
+            "size": max(1, min(int(seed_chunks), 10)),
+            "track_total_hits": False,
+        }
+        seed_data = self._request(
+            "POST", f"/{self.index_name}/_search", json=seed_body
+        )
+        seed_ids = [
+            hit.get("_id")
+            for hit in (seed_data.get("hits") or {}).get("hits", [])
+            if hit.get("_id")
+        ]
+        if not seed_ids:
+            return {"items": [], "indexed": False}
+
+        mlt = {
+            "more_like_this": {
+                "fields": ["content_seg"],
+                "like": [
+                    {"_index": self.index_name, "_id": chunk_id}
+                    for chunk_id in seed_ids
+                ],
+                "min_term_freq": 1,
+                "max_query_terms": 25,
+                "min_doc_freq": 1,
+            }
+        }
+        query = {
+            "bool": {
+                "must": [mlt],
+                "must_not": [
+                    {"term": {"metadata_relative_path": relative_path}}
+                ],
+            }
+        }
+        body = self._search_body(query, max(1, min(int(limit), 20)))
+        body["collapse"] = {
+            "field": "metadata_relative_path",
+            "inner_hits": {"name": "best", "size": 1},
+        }
+        data = self._request("POST", f"/{self.index_name}/_search", json=body)
+        items: list[dict] = []
+        for hit in (data.get("hits") or {}).get("hits", []):
+            source = hit.get("_source") or {}
+            metadata = source.get("metadata") or {}
+            inner = (
+                (((hit.get("inner_hits") or {}).get("best") or {}).get("hits") or {})
+                .get("hits")
+                or []
+            )
+            best_source = (inner[0].get("_source") if inner else source) or {}
+            best_metadata = best_source.get("metadata") or metadata
+            items.append(
+                {
+                    "relative_path": best_metadata.get("relative_path")
+                    or metadata.get("relative_path"),
+                    "name": best_metadata.get("source")
+                    or metadata.get("source")
+                    or "",
+                    "page": best_metadata.get("page"),
+                    "score": round(float(hit.get("_score") or 0.0), 4),
+                    "snippet": (
+                        best_source.get("content")
+                        or source.get("content")
+                        or ""
+                    )[:300],
+                }
+            )
+        return {"items": items, "indexed": True}
+
+    def tag_suggestions(self, relative_path: str, size: int = 10) -> dict:
+        """significant_text 提取该文档相对全库的显著词，作为标签候选。"""
+        limit = max(1, min(int(size), 30))
+        body = {
+            "size": 0,
+            "track_total_hits": True,
+            "query": {"term": {"metadata_relative_path": relative_path}},
+            "aggs": {
+                "sig": {
+                    "significant_text": {
+                        "field": "content_seg",
+                        "size": limit,
+                        "min_doc_count": 1,
+                        "shard_min_doc_count": 1,
+                    }
+                }
+            },
+        }
+        data = self._request("POST", f"/{self.index_name}/_search", json=body)
+        total = ((data.get("hits") or {}).get("total") or {}).get("value", 0)
+        buckets = (
+            ((data.get("aggregations") or {}).get("sig") or {}).get("buckets")
+            or []
+        )
+        tags: list[dict] = []
+        for bucket in buckets:
+            tag = str(bucket.get("key") or "").strip()
+            if len(tag) < 2 or tag.isdigit():
+                continue
+            if not re.search(r"[一-鿿A-Za-z]", tag):
+                continue
+            tags.append(
+                {
+                    "tag": tag,
+                    "score": round(float(bucket.get("score") or 0.0), 4),
+                    "doc_count": bucket.get("doc_count"),
+                    "bg_count": bucket.get("bg_count"),
+                }
+            )
+        return {"tags": tags[:limit], "indexed": bool(total)}
+
+    def stats(self, top_docs: int = 20) -> dict:
+        """原生聚合：按文档块数分布 + 解析后端分布。"""
+        limit = max(1, min(int(top_docs), 100))
+        body = {
+            "size": 0,
+            "track_total_hits": True,
+            "aggs": {
+                "by_path": {
+                    "terms": {
+                        "field": "metadata_relative_path",
+                        "size": limit,
+                    },
+                    "aggs": {
+                        "max_page": {"max": {"field": "metadata_page"}}
+                    },
+                },
+                "by_parse_backend": {
+                    "terms": {
+                        "field": "metadata_parse_backend",
+                        "size": 10,
+                    }
+                },
+            },
+        }
+        data = self._request("POST", f"/{self.index_name}/_search", json=body)
+        aggs = data.get("aggregations") or {}
+        by_path = [
+            {
+                "relative_path": bucket.get("key"),
+                "chunks": bucket.get("doc_count"),
+                "max_page": (bucket.get("max_page") or {}).get("value"),
+            }
+            for bucket in (aggs.get("by_path") or {}).get("buckets", [])
+        ]
+        by_backend = [
+            {"backend": bucket.get("key") or "", "chunks": bucket.get("doc_count")}
+            for bucket in (aggs.get("by_parse_backend") or {}).get("buckets", [])
+        ]
+        return {
+            "doc_count": ((data.get("hits") or {}).get("total") or {}).get(
+                "value", 0
+            ),
+            "by_path": by_path,
+            "by_parse_backend": by_backend,
+        }
 
     @staticmethod
     def _hit_to_doc(hit: dict) -> Document:
@@ -405,4 +773,8 @@ class OpenSearchStore:
         )
         doc.metadata["_id"] = hit.get("_id")
         doc.metadata["score"] = round(hit.get("_score") or 0.0, 4)
+        fragments = (hit.get("highlight") or {}).get("content_seg") or []
+        if fragments:
+            # [[hl]]…[[/hl]] 标记不是 HTML：前端切段渲染，避免 v-html 注入面。
+            doc.metadata["highlight"] = [str(f) for f in fragments[:3]]
         return doc

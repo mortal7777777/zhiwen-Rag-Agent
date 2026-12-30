@@ -51,11 +51,16 @@ _load_local_env()
 
 
 def _database_url() -> str:
-    return (
-        os.environ.get("ALEMBIC_DATABASE_URL")
-        or os.environ.get("MYSQL_URL")
-        or "sqlite:///./alembic_dev.db"
-    )
+    explicit = os.environ.get("ALEMBIC_DATABASE_URL")
+    if explicit:
+        return explicit
+    backend = os.environ.get("DB_BACKEND", "").strip().lower()
+    if backend == "sqlite":
+        from app.config import get_settings
+        from app.db.database import database_url as resolve_database_url
+
+        return resolve_database_url(get_settings())
+    return os.environ.get("MYSQL_URL") or "sqlite:///./alembic_dev.db"
 
 
 def run_migrations_offline() -> None:

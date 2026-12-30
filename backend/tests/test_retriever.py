@@ -7,6 +7,7 @@ from langchain_core.documents import Document
 from app.rag.llm import DeepSeekChat
 from app.rag.retriever import (
     group_book_paths,
+    hybrid_search,
     is_broad_question,
     is_enumeration_question,
     is_front_matter_like,
@@ -245,3 +246,44 @@ def test_parse_book_queries_json():
     )
     assert [item["book"] for item in items] == ["A", "B"]
     assert DeepSeekChat._parse_book_queries("not json") == []
+
+
+def test_hybrid_search_prefers_msearch_and_falls_back():
+    """生产 store 有 search_hybrid 时一次 msearch；测试桩没有时回退两次单查。"""
+
+    class _HybridStore:
+        def __init__(self):
+            self.calls = 0
+
+        def search_hybrid(
+            self, query_vector, query, k, filter_rel_path=None, filter_rel_paths=None
+        ):
+            self.calls += 1
+            return ([_doc("dense", "a")], [_doc("sparse", "b")])
+
+        def search_vector(self, *args, **kwargs):
+            raise AssertionError("不应调用单查")
+
+        def search_bm25(self, *args, **kwargs):
+            raise AssertionError("不应调用单查")
+
+    store = _HybridStore()
+    docs = hybrid_search(store, embeddings=None, question="q", query_vector=[0.1])
+    assert store.calls == 1
+    assert {d.page_content for d in docs} == {"dense", "sparse"}
+
+    class _LegacyStore:
+        def search_vector(
+            self, query_vector, k, filter_rel_path=None, filter_rel_paths=None
+        ):
+            return [_doc("dense", "a")]
+
+        def search_bm25(
+            self, query, k, filter_rel_path=None, filter_rel_paths=None
+        ):
+            return [_doc("sparse", "b")]
+
+    docs = hybrid_search(
+        _LegacyStore(), embeddings=None, question="q", query_vector=[0.1]
+    )
+    assert {d.page_content for d in docs} == {"dense", "sparse"}

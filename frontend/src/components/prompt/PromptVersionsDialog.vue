@@ -218,12 +218,12 @@ defineExpose({ load })
 }
 .pv-meta {
   margin-top: 3px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--el-text-color-secondary);
 }
 .pv-note {
   margin-top: 4px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--el-text-color-regular);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -238,7 +238,7 @@ defineExpose({ load })
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 8px;
-  font-size: 13px;
+  font-size: var(--font-sm);
   font-weight: 600;
 }
 .pv-head-actions {
@@ -254,7 +254,7 @@ defineExpose({ load })
   border-radius: 8px;
   background: var(--el-fill-color-lighter);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--font-xs);
   line-height: 1.65;
 }
 .pv-diff-head {
@@ -294,7 +294,7 @@ defineExpose({ load })
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--font-xs);
   line-height: 1.65;
 }
 </style>

@@ -22,7 +22,7 @@ for (const channel of ['chrome', 'msedge', undefined]) {
 }
 if (!browser) throw new Error('no browser')
 
-const TABS = ['外观', '模型', '技能', '工具', '审批', '检索', '记忆']
+const TABS = ['外观', '模型', '技能', '工具与审批', '知识库', '记忆', '扩展', '系统与维护']
 
 for (const theme of ['light', 'dark']) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 950 } })

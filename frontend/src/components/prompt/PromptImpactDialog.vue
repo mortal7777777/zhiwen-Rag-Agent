@@ -147,7 +147,7 @@ async function applySelected(items) {
 .pi-hint {
   margin-bottom: 10px;
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--font-xs);
   line-height: 1.7;
 }
 .pi-tag {
@@ -155,6 +155,6 @@ async function applySelected(items) {
 }
 .pi-muted {
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--font-xs);
 }
 </style>

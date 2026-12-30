@@ -1,0 +1,33 @@
+# 公网 HTTPS 覆盖层（可选）：Caddy 自动申请/续期证书。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#                  -f docker-compose.tls.yml up -d --build
+#
+# 需要 .env 里有 ZHIWEN_DOMAIN（如 zhiwen.example.com）并把域名 A/AAAA 解析到本机；
+# 80/443 必须可从公网访问。只用 Tailscale/WireGuard 的话不需要这个文件。
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: zhiwen-caddy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      ZHIWEN_DOMAIN: ${ZHIWEN_DOMAIN:?请在 .env 设置 ZHIWEN_DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+
+volumes:
+  caddy-data:
+  caddy-config:

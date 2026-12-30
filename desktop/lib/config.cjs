@@ -9,6 +9,11 @@ const { app } = require('electron')
 const DEFAULTS = Object.freeze({
   version: 1,
   mode: 'local',
+  // 首次使用显示启动向导；完成过一次成功连接后，后续优先静默复用上次连接方式
+  setupComplete: false,
+  lastConnected: { mode: '', remoteBaseUrl: '', at: 0 },
+  // 主界面最近一次外观快照（token 值），供启动页/原生标题栏保持同风格
+  appearance: null,
   remoteBaseUrl: 'http://127.0.0.1:5173',
   pythonPath: '',
   apiToken: '',
@@ -17,6 +22,7 @@ const DEFAULTS = Object.freeze({
   launchAtLogin: false,
   notifications: true,
   autoCheckUpdates: true,
+  trayHintShown: false,
   projectRoot: '',
   window: { x: null, y: null, width: 1280, height: 800, maximized: false },
 })
@@ -33,12 +39,61 @@ function logsDir() {
   return path.join(userDataDir(), 'logs')
 }
 
+const APPEARANCE_VAR_NAMES = new Set([
+  '--bg-app', '--bg-sidebar', '--bg-panel', '--bg-chat', '--bg-card', '--bg-card-2',
+  '--border', '--border-strong', '--text-1', '--text-2', '--text-3',
+  '--primary', '--primary-text', '--primary-grad', '--primary-solid', '--primary-soft',
+  '--text-on-brand', '--radius-sm', '--radius-md', '--radius-lg', '--shadow-soft',
+  '--shadow-pop', '--font-ui', '--font-display', '--font-mono', '--success',
+  '--success-text', '--warning', '--warning-text', '--warning-bg', '--warning-border',
+  '--danger', '--danger-text', '--danger-bg', '--danger-border', '--focus-ring',
+])
+
+function _hexColor(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return /^#[0-9a-fA-F]{6}$/.test(text) ? text : ''
+}
+
+function sanitizeAppearance(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const vars = {}
+  if (raw.vars && typeof raw.vars === 'object') {
+    for (const [key, value] of Object.entries(raw.vars)) {
+      if (!APPEARANCE_VAR_NAMES.has(key)) continue
+      const text = String(value == null ? '' : value).trim().slice(0, 300)
+      if (text) vars[key] = text
+    }
+  }
+  const out = {
+    theme: ['light', 'dark', 'system'].includes(raw.theme) ? raw.theme : 'system',
+    resolvedTheme: raw.resolvedTheme === 'dark' ? 'dark' : 'light',
+    style: typeof raw.style === 'string' ? raw.style.slice(0, 40) : 'default',
+    font: typeof raw.font === 'string' ? raw.font.slice(0, 40) : 'auto',
+    color: _hexColor(raw.color),
+    symbolColor: _hexColor(raw.symbolColor),
+    vars,
+  }
+  return out.color || Object.keys(vars).length ? out : null
+}
+
 function normalize(raw) {
   const c = raw && typeof raw === 'object' ? raw : {}
   const win = c.window && typeof c.window === 'object' ? c.window : {}
+  const last = c.lastConnected && typeof c.lastConnected === 'object' ? c.lastConnected : {}
+  const lastMode = last.mode === 'remote' || last.mode === 'local' ? last.mode : ''
   return {
     version: 1,
     mode: c.mode === 'remote' ? 'remote' : 'local',
+    setupComplete: c.setupComplete === true,
+    lastConnected: {
+      mode: lastMode,
+      remoteBaseUrl:
+        lastMode === 'remote' && typeof last.remoteBaseUrl === 'string'
+          ? last.remoteBaseUrl.trim().slice(0, 500)
+          : '',
+      at: Number.isFinite(last.at) && last.at > 0 ? last.at : 0,
+    },
+    appearance: sanitizeAppearance(c.appearance),
     remoteBaseUrl:
       typeof c.remoteBaseUrl === 'string' && c.remoteBaseUrl.trim()
         ? c.remoteBaseUrl.trim()
@@ -53,6 +108,7 @@ function normalize(raw) {
     launchAtLogin: c.launchAtLogin === true,
     notifications: c.notifications !== false,
     autoCheckUpdates: c.autoCheckUpdates !== false,
+    trayHintShown: c.trayHintShown === true,
     projectRoot: typeof c.projectRoot === 'string' ? c.projectRoot.trim() : '',
     window: {
       x: Number.isFinite(win.x) ? win.x : null,
@@ -67,7 +123,22 @@ function normalize(raw) {
 function load() {
   const file = configPath()
   try {
-    return normalize(JSON.parse(fs.readFileSync(file, 'utf8')))
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+    // 0.3.10 及更早版本没有 setupComplete / lastConnected：已有配置即视为已初始化，
+    // 升级后第一次启动直接沿用旧 mode，不重新弹启动器。
+    if (raw && typeof raw === 'object' && raw.setupComplete === undefined) {
+      const savedRoot = typeof raw.projectRoot === 'string' ? raw.projectRoot.trim() : ''
+      const savedMode = raw.mode === 'remote' ? 'remote' : 'local'
+      if (savedRoot || savedMode === 'remote' || raw.lastConnected) {
+        raw.setupComplete = true
+        raw.lastConnected = raw.lastConnected || {
+          mode: savedMode,
+          remoteBaseUrl: savedMode === 'remote' ? String(raw.remoteBaseUrl || '').trim() : '',
+          at: 0,
+        }
+      }
+    }
+    return normalize(raw)
   } catch (err) {
     if (err && err.code !== 'ENOENT') {
       try {
@@ -86,6 +157,10 @@ function save(patch) {
   const next = normalize({
     ...current,
     ...p,
+    lastConnected: {
+      ...current.lastConnected,
+      ...(p.lastConnected && typeof p.lastConnected === 'object' ? p.lastConnected : {}),
+    },
     window: { ...current.window, ...(p.window && typeof p.window === 'object' ? p.window : {}) },
   })
   const file = configPath()
@@ -111,4 +186,13 @@ function validateRemoteUrl(value) {
   return null
 }
 
-module.exports = { DEFAULTS, load, save, validateRemoteUrl, configPath, logsDir, userDataDir }
+module.exports = {
+  DEFAULTS,
+  load,
+  save,
+  validateRemoteUrl,
+  configPath,
+  logsDir,
+  userDataDir,
+  sanitizeAppearance,
+}

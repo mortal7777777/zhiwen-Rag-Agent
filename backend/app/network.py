@@ -82,7 +82,7 @@ def make_httpx_client(**kwargs) -> httpx.Client:
     """创建带代理回退的 httpx 客户端（用于远端 API 出站调用）。
 
     用法与 httpx.Client 一致（timeout 等参数透传）；
-    回环/本地服务不需要代理，请直接用 httpx.Client。
+    回环/本地服务不需要代理，请用 make_local_client。
     """
     headers = dict(kwargs.pop("headers", None) or {})
     # 同 rag/store.py：httpx 0.28 声明 zstd 但无解码器，远端回 zstd 时挂起
@@ -92,6 +92,75 @@ def make_httpx_client(**kwargs) -> httpx.Client:
         trust_env=False,
         headers=headers,
         **kwargs,
+    )
+
+
+class LoopbackTransport(httpx.BaseTransport):
+    """本机回环传输：localhost 优先 IPv4，连不上再兜底 IPv6。
+
+    2026-12-22 实测（Windows）：``localhost`` 先解析到 ``::1``；回环 IPv6
+    端口无人监听时 connect 要被系统拖约 2s 才失败，httpcore 逐地址串行
+    尝试且各自吃满 connect timeout——OpenSearch 未就绪时一次探活要 ~4.1s
+    （前端 4s 超时直接判成「无法连接后端服务」），就绪后每次新建客户端
+    也要白等 2s 才切到 127.0.0.1。这里对 localhost 先绑 IPv4
+    （local_address="0.0.0.0"，getaddrinfo 只剩 IPv4）并把 connect 压到
+    ≤0.5s（本机监听由内核即时 accept，0.5s 足够）；失败再绑 IPv6
+    （local_address="::"）兜底只监听 ::1 的服务。非 localhost 主机与
+    IPv6 字面量仍走默认双栈传输。
+    """
+
+    _LOCAL_CONNECT_TIMEOUT_S = 0.5
+
+    def __init__(self) -> None:
+        self._ipv4 = httpx.HTTPTransport(local_address="0.0.0.0")
+        self._ipv6 = httpx.HTTPTransport(local_address="::")
+        self._default = httpx.HTTPTransport()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        host = (request.url.host or "").lower()
+        if host != "localhost" and not host.endswith(".localhost"):
+            return self._default.handle_request(request)
+        extensions = dict(request.extensions)
+        timeout = dict(extensions.get("timeout") or {})
+        if timeout:
+            raw_connect = timeout.get("connect")
+            timeout["connect"] = (
+                self._LOCAL_CONNECT_TIMEOUT_S
+                if raw_connect is None
+                else min(float(raw_connect), self._LOCAL_CONNECT_TIMEOUT_S)
+            )
+            extensions["timeout"] = timeout
+            request.extensions = extensions
+        try:
+            return self._ipv4.handle_request(request)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as first_exc:
+            try:
+                return self._ipv6.handle_request(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # 两边都不通时保留 IPv4 首试的错误（通常是 "timed out"），
+                # 不暴露 IPv6 兜底传输的 getaddrinfo 细节。
+                raise first_exc
+
+    def close(self) -> None:
+        self._ipv4.close()
+        self._ipv6.close()
+        self._default.close()
+
+
+def make_local_client(**kwargs) -> httpx.Client:
+    """本地/回环服务客户端：完全不读系统代理。
+
+    OpenSearch / SearXNG 等本机服务若走系统代理（Clash 在运行时会把
+    localhost 请求也转发），会得到 502/连接失败；这里显式直连，并经
+    LoopbackTransport 避免 Windows 上 localhost 的 ::1 2s 拒绝延迟。
+    """
+    headers = dict(kwargs.pop("headers", None) or {})
+    headers.setdefault("Accept-Encoding", "gzip, deflate")
+    transport = kwargs.pop("transport", None)
+    if transport is None:
+        transport = LoopbackTransport()
+    return httpx.Client(
+        trust_env=False, headers=headers, transport=transport, **kwargs
     )
 
 

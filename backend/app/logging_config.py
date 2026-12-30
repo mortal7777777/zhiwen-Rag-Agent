@@ -20,7 +20,22 @@ from starlette.datastructures import MutableHeaders
 
 REQUEST_ID: ContextVar[str] = ContextVar("request_id", default="-")
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
-LOG_FILE = BACKEND_ROOT / "logs" / "app.log"
+
+
+def _resolve_log_dir() -> Path:
+    """日志目录：ZHIWEN_LOG_DIR（冻结 sidecar/桌面 userData）> backend/logs。
+
+    冻结核心后端的安装目录可能只读（resources/），应用日志必须落在用户可写目录，
+    与 OCR Worker 日志共用同一覆盖变量（见 rag/paddle_ocr.py:ocr_worker_log_dir）。
+    """
+    override = str(os.environ.get("ZHIWEN_LOG_DIR", "") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return BACKEND_ROOT / "logs"
+
+
+LOG_DIR = _resolve_log_dir()
+LOG_FILE = LOG_DIR / "app.log"
 _LOG_FORMAT = "%(asctime)s [%(levelname)s] [%(request_id)s] %(name)s: %(message)s"
 
 

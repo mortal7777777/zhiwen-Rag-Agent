@@ -78,8 +78,11 @@ export async function consumeAgentStream(response, handlers = {}) {
         handlers.onDone(data)
       } else if (event === 'error') {
         const err = new Error(data?.message || '请求失败')
-        // 结构化错误码（会话闸门类，如 conversation_busy）：调用方按码恢复 UI
+        // 结构化错误码（会话闸门类，如 conversation_busy）：调用方按码恢复 UI；
+        // 错误卡片按 code/status 分类（empty_answer / 429 / cost_budget_exceeded…）
         if (data?.code) err.code = data.code
+        if (data?.status != null) err.status = Number(data.status) || 0
+        if (data?.phase) err.phase = data.phase
         throw err
       }
     }
@@ -122,6 +125,7 @@ export async function streamRequest(url, payload = {}, handlers = {}, options = 
     // conversation_busy…）：调用方按码恢复挂起卡/中断条，不再匹配中文文案
     const code = response.headers?.get?.('x-zhiwen-code')
     if (code) err.code = code
+    err.status = Number(response.status) || 0
     throw err
   }
   // 桌面端运行态：任务栏进度 + 阻止显示器休眠（浏览器/Node 环境自动 no-op）

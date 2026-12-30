@@ -49,12 +49,48 @@ def _fake_refresh():
 
 
 def test_switch_permission_mode_roundtrip(isolated):
+    # 旧值 acceptedits 兼容映射为 auto（权限模型 v2）
     res = settings_api.switch_tool_permission_mode(
         {"mode": "acceptedits"}, db=object()
     )
 
-    assert res["tool_permission_mode"] == "acceptedits"
-    assert rc._overrides["tool_permission_mode"] == "acceptedits"
+    assert res["tool_permission_mode"] == "auto"
+    assert rc._overrides["tool_permission_mode"] == "auto"
+    assert res["permission_summary"]["mode"] == "auto"
+
+
+def test_switch_permission_mode_new_values_and_aliases(isolated):
+    for raw, expected in (
+        ("ask", "manual"),
+        ("manual", "manual"),
+        ("auto", "auto"),
+        ("readonly", "readonly"),
+    ):
+        res = settings_api.switch_tool_permission_mode({"mode": raw}, db=object())
+        assert res["tool_permission_mode"] == expected
+        assert rc._overrides["tool_permission_mode"] == expected
+
+
+def test_switch_to_bypass_host_requires_confirm(isolated, monkeypatch):
+    """C4：host 模式下切到 bypass 必须强警告确认（confirm_bypass=true）。"""
+    from app.config import get_settings
+
+    settings = get_settings()
+    old_env = settings.command_sandbox
+    object.__setattr__(settings, "command_sandbox", "subprocess")
+    try:
+        with pytest.raises(HTTPException) as exc:
+            settings_api.switch_tool_permission_mode({"mode": "allow"}, db=object())
+        assert exc.value.status_code == 409
+        assert "等价于本机用户权限" in exc.value.detail
+
+        res = settings_api.switch_tool_permission_mode(
+            {"mode": "bypass", "confirm_bypass": True}, db=object()
+        )
+        assert res["tool_permission_mode"] == "bypass"
+        assert res["permission_summary"]["bypass_host_warning"] is True
+    finally:
+        object.__setattr__(settings, "command_sandbox", old_env)
 
 
 def test_switch_permission_mode_rejects_unknown(isolated):

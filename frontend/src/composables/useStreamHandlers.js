@@ -13,21 +13,26 @@
  * @param {object} deps.state  只读状态：{ activeId, currentTitle, streamMsg, pendingText }
  *                             （ref / 普通对象，直接改 .value 或对象属性）
  * @param {object} deps.actions 组件副作用回调：
- *   clearActivity, setActivity, closeThinkingSegment, dropStreamedRound, flushTypewriter,
- *   focusPermissionCard, focusPlanCard, pushSuspendedCards, scrollToBottom,
- *   startTypewriter, toolName, upsertSession
+ *   clearActivity, setActivity, updateActivityText, closeThinkingSegment, dropStreamedRound,
+ *   flushTypewriter, focusPermissionCard, focusPlanCard, pushSuspendedCards, scrollToBottom,
+ *   startTypewriter, toolName, upsertSession, reloadSessions
  * @param {object} deps.live   需要**实时读写**的组件级 let 变量（不能用值捕获，否则会读到旧值）：
  *   { getSkipNextToken, setSkipNextToken, getStreamedLen, setStreamedLen, setSuspended }
  */
 import { nextTick } from 'vue'
 import { sortSources } from './useChatUtils.js'
-import { desktopShell } from '../utils/desktopShell.js'
+import {
+  desktopShell,
+  doneNotifyPayload,
+  suspendedNotifyPayload,
+} from '../utils/desktopShell.js'
 
 export function createStreamHandlers({ state, actions, live }) {
   const { activeId, currentTitle, streamMsg, pendingText } = state
   const {
     clearActivity,
     setActivity,
+    updateActivityText,
     closeThinkingSegment,
     dropStreamedRound,
     flushTypewriter,
@@ -39,6 +44,7 @@ export function createStreamHandlers({ state, actions, live }) {
     startTypewriter,
     toolName,
     upsertSession,
+    reloadSessions,
     onAnswerComplete,
   } = actions
 
@@ -74,12 +80,21 @@ export function createStreamHandlers({ state, actions, live }) {
 
   return {
     onSession: (data) => {
-      activeId.value = data.conversation_id
-      if (data.title) currentTitle.value = data.title
+      // 发起流时用户可能已经切到别的会话：只更新发起会话自己的标题，
+      // 不把当前视图拽回后台会话；conversationId 记在 turn 上供归属判断
+      if (activeId.value == null || String(activeId.value) === String(data.conversation_id)) {
+        activeId.value = data.conversation_id
+        if (data.title) currentTitle.value = data.title
+      }
       // 方案 A（2026-11-19）：断连不再自动中止——「停止」按钮要靠 run_id 走
       // /agent/cancel 显式取消；三个流式入口（send/resume/continue）共用本
       // 处理器，turn 由 useSuspension.buildStreamHandlers 注入（Node 单测无 turn）
-      if (data.run_id && state.turn) state.turn.runId = data.run_id
+      if (state.turn) {
+        if (data.conversation_id != null) {
+          state.turn.conversationId = data.conversation_id
+        }
+        if (data.run_id) state.turn.runId = data.run_id
+      }
       upsertSession(data)
     },
     onTitle: (data) => {
@@ -93,12 +108,18 @@ export function createStreamHandlers({ state, actions, live }) {
       }
     },
     onReasoningDelta: (text) => {
-      // 原始思考链增量（仅展示）：按轮分段落进工具轨迹时间线
+      // 原始思考链增量（仅展示）：按轮聚合成 thinking 段，由 ToolTraceList
+      // 以可折叠块呈现（默认收起、点击展开全文）。状态条不再滚动展示思考
+      // 内容——两处同步同一段文字既重复又会在 48 字处截断；相位文案仍由
+      // 后端 status 事件驱动。
       if (!text || !streamMsg) return
-      setActivity('reasoning', '思考中…')
       const trace = streamMsg.tool_trace
       let seg = trace[trace.length - 1]
-      if (!seg || seg.kind !== 'thinking' || seg.done) {
+      if (seg && seg.kind === 'thinking') {
+        // 同一轮思考可能被聚合窗口/微小正文增量切成多次增量：相邻即续写，
+        // 避免界面上堆出两条只隔半句话的「深度思考」行
+        if (seg.done) seg.done = false
+      } else {
         seg = {
           kind: 'thinking',
           text: '',
@@ -112,6 +133,7 @@ export function createStreamHandlers({ state, actions, live }) {
       seg.text += text
       scrollToBottom()
       nextTick(() => {
+        // 仅当用户展开了正在生成的那段时才自动跟随到底部
         const els = document.querySelectorAll('.think-body.live')
         const el = els[els.length - 1]
         if (el) el.scrollTop = el.scrollHeight
@@ -169,7 +191,11 @@ export function createStreamHandlers({ state, actions, live }) {
       if (data.max_rounds) trace.maxRounds = data.max_rounds
       if (data.phase === 'tool' && data.tool) {
         trace.currentTool = data.tool
-        if (data.hint) trace.currentHint = data.hint
+        if (data.hint) {
+          trace.currentHint = data.hint
+          // 状态条跟随子代理正在做的事（并行时以最后上报的为准）
+          updateActivityText(`子代理：${data.hint}`, 'subagent')
+        }
       }
       scrollToBottom()
     },
@@ -194,12 +220,17 @@ export function createStreamHandlers({ state, actions, live }) {
     },
     onToolStart: (data) => {
       closeThinkingSegment()
-      setActivity('tool', `${toolName(data.name)}…`)
+      // 后端带一句话提示（检索什么/读哪个文件/子任务目标）：状态条直接显示，
+      // 没有提示时回退到工具名
+      const hint = data.hint || ''
+      const phase = data.name === 'subagent' ? 'subagent' : 'tool'
+      setActivity(phase, hint || `${toolName(data.name)}…`)
       streamMsg.tool_trace.push({
         // 后端 tool_start 带 LangChain tool_call id（并行同名工具靠它区分归属）
         id: data.id || null,
         name: data.name,
         arguments: data.arguments,
+        hint,
         summary: '',
         status: 'running',
       })
@@ -219,8 +250,6 @@ export function createStreamHandlers({ state, actions, live }) {
       setActivity('vision', '识别图片中…')
     },
     onToolResult: (data) => {
-      // 工具完成后保持反馈连续，衔接下一轮思考（避免状态条闪空）
-      setActivity('thinking', '继续思考…')
       // 归属优先按 call_id 精确回填（并行子代理各跑一次 bash 时按名字
       // +无 summary 匹配会把第二个结果挂到第一条轨迹上）；无 id 的
       // 旧事件回退按名字兜底
@@ -242,6 +271,16 @@ export function createStreamHandlers({ state, actions, live }) {
         // 子代理结果携带产物清单（右侧「子代理/产出」页签用）
         if (Array.isArray(data.artifacts)) trace.artifacts = data.artifacts
       }
+      // 并行工具还没跑完时继续显示其中一个的提示；全部完成才回到"思考"
+      const running = (streamMsg.tool_trace || []).filter(
+        (t) => t.status === 'running' && t.name !== 'subagent',
+      )
+      if (running.length) {
+        const next = running[running.length - 1]
+        setActivity('tool', next.hint || `${toolName(next.name)}…`)
+      } else {
+        setActivity('thinking', '继续思考…')
+      }
       if (Array.isArray(data.sources) && data.sources.length) {
         // 只接受来源对象；旧版子代理事件发过编号数组，不能让整数污染列表
         const items = data.sources.filter(
@@ -253,6 +292,9 @@ export function createStreamHandlers({ state, actions, live }) {
           streamMsg.sources = sortSources(streamMsg.sources)
         }
       }
+      // 会话交接：子会话已在后台建好（start 立即返回），立刻刷新侧栏，
+      // 不用等父会话这一轮结束（否则新交接的会话要等很久才出现）
+      if (data.name === 'handoff_task') reloadSessions?.()
       scrollToBottom()
     },
     onSuspended: (data) => {
@@ -265,6 +307,7 @@ export function createStreamHandlers({ state, actions, live }) {
         submitted: false,
         planPending: false,
         questionPending: false,
+        mcpTrustPending: false,
         // 已提交的问答答案（等其余审批卡凑齐后一并 resume）
         answers: [],
         // 批次戳：客户端轮询 /agent/pending 时据此区分「同一批」与「超时后新挂起的一批」
@@ -281,12 +324,28 @@ export function createStreamHandlers({ state, actions, live }) {
           _suspended: true,
         }
       }
+      const mcpTrust = data.mcp_trust || []
+      if (mcpTrust.length) {
+        // C6：首次 MCP 信任配置卡（与 ops 一并收齐决定后一次 resume）
+        pending.mcpTrustPending = true
+        streamMsg.mcpTrustRequest = {
+          requests: mcpTrust,
+          decisions: {},
+          state: 'pending',
+          _suspended: true,
+        }
+      }
       if (data.plan && (data.plan.steps || []).length) {
         pending.planPending = true
+        const preview = Array.isArray(data.plan.bundle_preview) ? data.plan.bundle_preview : []
         streamMsg.planApproval = {
           text: (data.plan.steps || []).map((s) => String(s)).join('\n'),
           steps: (data.plan.steps || []).map((s) => String(s)),
           summary: data.plan.summary || '',
+          // Phase 2：计划确认权限包（默认勾选；不改变全局权限模式）
+          bundle: preview.length > 0,
+          bundlePreview: preview,
+          bundleDescription: data.plan.bundle_description || '',
           state: 'pending',
           _suspended: true,
         }
@@ -297,8 +356,18 @@ export function createStreamHandlers({ state, actions, live }) {
         focusPermissionCard()
       }
       scrollToBottom()
-      // 桌面端：挂起等待人工确认时提醒（浏览器/Node 环境自动 no-op）
-      desktopShell.notify({ title: '知问', body: '有操作待你确认' })
+      // 桌面端：挂起等待人工确认时提醒（浏览器/Node 环境自动 no-op）；
+      // 带会话 id + 类型（点击直达会话并定位等待卡）；单一批次的普通审批/计划
+      // 通知还会附带「批准/拒绝」按钮，可在通知上直接决定
+      const suspendedConvId = data.conversation_id ?? pending.conversationId ?? activeId.value ?? null
+      desktopShell.notify(
+        suspendedNotifyPayload({
+          ops: data.ops,
+          plan: data.plan,
+          questions,
+          convId: suspendedConvId,
+        }),
+      )
       desktopShell.attention()
     },
     onStreamDelta: (text) => {
@@ -354,6 +423,13 @@ export function createStreamHandlers({ state, actions, live }) {
       if (Array.isArray(data?.sources)) {
         streamMsg.sources = sortSources(data.sources)
       }
+      // 每轮用量折叠行 + 助手消息 id（历史由消息接口 run 字段带回）；
+      // id 用于质量反馈 👍/👎（PUT /messages/{id}/feedback）
+      if (data && data.run) {
+        streamMsg.run = data.run
+        if (data.run.message_id && !streamMsg.id) streamMsg.id = data.run.message_id
+      }
+      if (streamMsg) streamMsg.error = null
       closeThinkingSegment()
       clearActivity()
       flushTypewriter()
@@ -364,8 +440,9 @@ export function createStreamHandlers({ state, actions, live }) {
       }
       // 回答完成：拉取输入框「下一步建议」（本地即时版已在视图侧渲染）
       onAnswerComplete?.(streamMsg)
-      // 桌面端：窗口未聚焦时发系统通知（主进程会按焦点过滤）
-      desktopShell.notify({ title: '知问', body: '回答已完成' })
+      // 桌面端：窗口未聚焦时发系统通知（主进程会按焦点过滤）；点击可回到该会话
+      const doneConvId = state.turn?.conversationId ?? activeId.value ?? null
+      desktopShell.notify(doneNotifyPayload(doneConvId))
     },
   }
 }

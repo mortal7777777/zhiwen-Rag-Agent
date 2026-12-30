@@ -93,3 +93,60 @@ def test_settings_api_token_from_env(monkeypatch):
 
     monkeypatch.delenv("ZHIWEN_API_TOKEN")
     assert Settings.from_env().api_token == ""
+
+
+def test_middleware_fail_closed_without_token():
+    """拿不到令牌时不能放行（C3 fail-closed）。"""
+    client = _build(token="")
+    assert client.get("/api/hello", headers={"Authorization": "Bearer "}).status_code == 401
+
+
+def test_middleware_token_provider_dynamic():
+    """token_provider 支持运行时变更令牌（不再只在启动时读一次）。"""
+    app = FastAPI()
+    state = {"token": "t1"}
+
+    @app.get("/api/hello")
+    def hello() -> dict:
+        return {"ok": True}
+
+    app.add_middleware(ApiTokenMiddleware, token_provider=lambda: state["token"])
+    client = TestClient(app, headers={})
+    assert client.get("/api/hello").status_code == 401
+    assert client.get("/api/hello", headers={"Authorization": "Bearer t1"}).status_code == 200
+    state["token"] = "t2"
+    assert client.get("/api/hello", headers={"Authorization": "Bearer t1"}).status_code == 401
+    assert client.get("/api/hello", headers={"Authorization": "Bearer t2"}).status_code == 200
+
+
+def test_init_api_token_generates_and_reuses_file(tmp_path, monkeypatch):
+    """Web/CLI 形态：首次启动生成 data_dir/.api_token 并写盘，重启复用；env 覆盖。"""
+    from types import SimpleNamespace
+
+    from app import api_auth
+
+    monkeypatch.delenv("ZHIWEN_API_TOKEN", raising=False)
+    api_auth.reset_api_token_state()
+    settings = SimpleNamespace(data_dir=tmp_path, tool_workspace="")
+    try:
+        info = api_auth.init_api_token(settings)
+        assert info["generated"] is True
+        token = info["token"]
+        assert len(token) >= 24
+        token_file = tmp_path / ".api_token"
+        assert token_file.is_file()
+        assert token_file.read_text(encoding="utf-8").strip() == token
+        assert api_auth.get_active_token(settings) == token
+
+        api_auth.reset_api_token_state()
+        info2 = api_auth.init_api_token(settings)
+        assert info2["generated"] is False
+        assert info2["token"] == token
+
+        # 环境变量显式覆盖
+        monkeypatch.setenv("ZHIWEN_API_TOKEN", "env-token")
+        assert api_auth.get_active_token(settings) == "env-token"
+        api_auth.reset_api_token_state()
+        assert api_auth.init_api_token(settings)["source"] == "env"
+    finally:
+        api_auth.reset_api_token_state()

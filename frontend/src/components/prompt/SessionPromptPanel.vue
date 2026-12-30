@@ -156,16 +156,16 @@ defineExpose({ load, status })
   width: 76px;
   flex-shrink: 0;
   color: var(--el-text-color-secondary);
-  font-size: 13px;
+  font-size: var(--font-sm);
 }
 .sp-value {
-  font-size: 13px;
+  font-size: var(--font-sm);
   font-weight: 500;
 }
 .sp-sub {
   margin-left: 8px;
   font-weight: 400;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--el-text-color-secondary);
 }
 .sp-muted {
@@ -184,12 +184,12 @@ defineExpose({ load, status })
 }
 .sp-version {
   margin-left: 4px;
-  font-size: 11px;
+  font-size: var(--font-2xs);
   opacity: 0.8;
 }
 .sp-explain {
   margin-top: 14px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   line-height: 1.7;
   color: var(--el-text-color-secondary);
 }

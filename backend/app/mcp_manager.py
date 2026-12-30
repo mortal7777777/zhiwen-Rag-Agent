@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -26,6 +27,8 @@ from typing import Any
 
 from langchain_core.tools import BaseTool, StructuredTool
 
+from .tool_output import DEFAULT_MCP_OUTPUT_CHARS, mcp_output_limit
+
 logger = logging.getLogger(__name__)
 
 # 连接超时：npx 首次冷启动实测可达 70s+（@playwright/mcp），20s 必然超时；
@@ -33,6 +36,115 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONNECT_TIMEOUT = 120.0
 # 断连后的重试冷却：距上次尝试超过该秒数，才在请求路径上再触发一次后台连接
 RECONNECT_COOLDOWN = 60.0
+
+# 已包装的 MCP 工具元数据：lc_name → {server_id, server_name, tool}。
+# 权限判定（C6 mcp_trust / 只读分类）需要知道工具属于哪个服务器与原始工具名。
+_MCP_TOOL_REGISTRY: dict[str, dict] = {}
+
+
+def mcp_tool_info(lc_name: str) -> dict | None:
+    """按 LangChain 工具名查 MCP 服务器元数据（非 MCP 工具返回 None）。"""
+    info = _MCP_TOOL_REGISTRY.get(str(lc_name or ""))
+    return dict(info) if info else None
+
+
+def registered_mcp_tools(server_id: str | None = None) -> list[dict]:
+    """当前已注册的 MCP 工具（可按 server_id 过滤）：[{name, server_id, ...}]。"""
+    out = []
+    for name, info in list(_MCP_TOOL_REGISTRY.items()):
+        if server_id is not None and str(info.get("server_id") or "") != str(server_id):
+            continue
+        out.append({"name": name, **info})
+    return out
+
+
+# ---------------- C6：Playwright blocked-origins 轻量挡板 ----------------
+# 重要：Playwright 官方的 origin blocklist「does not serve as a security boundary
+# and does not affect redirects」，页面内 JS 也可自行发请求。主要边界是 C3 默认
+# API Token + 鉴权收敛（401 即不可用）；这里只是减少误导航到本地管理/内置服务。
+
+_PLAYWRIGHT_BUILTIN_PORTS = (8000, 9200, 8888, 8090)
+
+
+def _port_from_url(url: str, default: int) -> int:
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(str(url or "").strip())
+        port = parsed.port
+        if port and 0 < port < 65536:
+            return int(port)
+    except Exception:  # noqa: BLE001
+        pass
+    return default
+
+
+def playwright_blocked_origins(settings=None) -> list[str]:
+    """需要给 Playwright 挡掉的 origin（知问后端 + 内置服务端口，端口取自 settings）。"""
+    ports = set(_PLAYWRIGHT_BUILTIN_PORTS)
+    try:
+        if settings is None:
+            from .config import get_settings
+
+            settings = get_settings()
+    except Exception:  # noqa: BLE001
+        settings = settings
+    if settings is not None:
+        ports.add(_port_from_url(getattr(settings, "opensearch_url", ""), 9200))
+        ports.add(_port_from_url(getattr(settings, "searxng_base_url", ""), 8888))
+        ports.add(_port_from_url(getattr(settings, "paddle_ocr_url", ""), 8090))
+    try:
+        env_port = int(str(os.environ.get("ZHIWEN_PORT") or "8000").strip())
+        if 0 < env_port < 65536:
+            ports.add(env_port)
+    except Exception:  # noqa: BLE001
+        pass
+    hosts = ("127.0.0.1", "localhost", "[::1]", "0.0.0.0")
+    return [f"http://{host}:{port}" for port in sorted(ports) for host in hosts]
+
+
+def is_playwright_server(config: dict | None) -> bool:
+    """MCP 服务器配置是否指向 Playwright MCP（按 id/name/command/args/url 判定）。"""
+    cfg = config or {}
+    parts = [
+        str(cfg.get("id") or ""),
+        str(cfg.get("name") or ""),
+        str(cfg.get("command") or ""),
+        str(cfg.get("url") or ""),
+    ]
+    parts.extend(str(a) for a in (cfg.get("args") or []))
+    hay = " ".join(parts).lower()
+    return (
+        "@playwright/mcp" in hay
+        or "playwright-mcp" in hay
+        or ("playwright" in hay and "mcp" in hay)
+    )
+
+
+def apply_playwright_guard(config: dict | None, settings=None) -> list[str]:
+    """返回 MCP stdio 启动参数：Playwright 服务器强制注入 --blocked-origins。
+
+    已有 --blocked-origins 参数被替换（避免用户配置把它覆盖成空/更窄列表）；
+    非 Playwright 服务器原样返回。
+    """
+    cfg = config or {}
+    args = [str(a) for a in (cfg.get("args") or [])]
+    if not is_playwright_server(cfg):
+        return args
+    cleaned: list[str] = []
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--blocked-origins":
+            skip_next = True
+            continue
+        if arg.startswith("--blocked-origins="):
+            continue
+        cleaned.append(arg)
+    cleaned.extend(["--blocked-origins", ";".join(playwright_blocked_origins(settings))])
+    return cleaned
 
 
 def _server_signature(cfg: dict) -> str:
@@ -202,15 +314,16 @@ class MCPServerSession:
         path = self._cache_path()
         if path is None or not self.tools:
             return
+        data = json.dumps(
+            {"name": self.name, "tools": self.tools}, ensure_ascii=False
+        )
         try:
+            # 内容没变就不重写：mtime 只在 schema 真变化时更新，便于排查
+            # "何时开始漂移"，也避免无意义的磁盘写。
+            if path.exists() and path.read_text(encoding="utf-8") == data:
+                return
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(
-                    {"name": self.name, "tools": self.tools},
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+            path.write_text(data, encoding="utf-8")
         except Exception as exc:
             logger.debug("MCP 工具缓存写入失败 %s：%s", path, exc)
 
@@ -314,7 +427,9 @@ class MCPServerSession:
                 from mcp.client.stdio import StdioServerParameters, stdio_client
 
                 command = self.config.get("command") or ""
-                args = [str(a) for a in (self.config.get("args") or [])]
+                # C6：Playwright 启动参数注入 --blocked-origins 轻量挡板
+                #（禁知问后端/内置服务端口；不作为安全边界，主边界是 API Token）
+                args = apply_playwright_guard(self.config)
                 # 自定义环境变量合并进安全默认环境（SDK 语义：默认集 | 自定义）
                 env = {
                     str(k): str(v)
@@ -343,7 +458,8 @@ class MCPServerSession:
                 for t in result.tools
             ]
             self.connected = True
-            prev_names = [t.get("name") for t in self.cached_tools]
+            prev_tools = self.cached_tools
+            prev_names = [t.get("name") for t in prev_tools]
             now_names = [t.get("name") for t in self.tools]
             if prev_names and prev_names != now_names:
                 logger.warning(
@@ -352,6 +468,15 @@ class MCPServerSession:
                     self.name,
                     len(prev_names),
                     len(now_names),
+                )
+            elif prev_tools and prev_tools != self.tools:
+                # 名称不变但描述/schema 变了同样改 tools_hash（实测 2026-12-18
+                # @playwright/mcp / @upstash/context7-mcp 被 npx @latest 拉新版
+                # 重写 schema，工具面 +19 字符，会话中途 c1 命中 99%→29%）。
+                logger.warning(
+                    "MCP 服务器 %s 工具 schema 内容变化（名称未变）：所有会话的"
+                    "工具定义前缀缓存将失效；常见于 npx @latest 升级，建议锁定版本",
+                    self.name,
                 )
             self._save_cached_tools()
             logger.info("MCP 服务器 %s 就绪，%d 个工具", self.name, len(self.tools))
@@ -431,7 +556,12 @@ class MCPManager:
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.connect_timeout = connect_timeout
 
-    def configure(self, servers: list[dict]) -> list[BaseTool]:
+    def configure(
+        self,
+        servers: list[dict],
+        *,
+        output_limit: int = DEFAULT_MCP_OUTPUT_CHARS,
+    ) -> list[BaseTool]:
         """按配置启停服务器，返回工具定义（未连通用上次 schema 兜底）。
 
         连接在后台线程进行、不阻塞请求；连接失败也不再丢工具——用缓存
@@ -488,6 +618,7 @@ class MCPManager:
                             t["description"],
                             t["inputSchema"],
                             lc_name=name,
+                            default_output_limit=output_limit,
                         )
                     )
             return tools
@@ -595,8 +726,15 @@ def make_mcp_tool(
     input_schema: dict | None,
     *,
     lc_name: str | None = None,
+    default_output_limit: int = DEFAULT_MCP_OUTPUT_CHARS,
 ) -> BaseTool:
-    """把 MCP 工具包装成 LangChain StructuredTool（同步调用）。"""
+    """把 MCP 工具包装成 LangChain StructuredTool（同步调用）。
+
+    输出截断/落盘不在工具层做（工具层返回原文 + `_output_limit` 分级上限），
+    由节点统一调用 `tool_output.prepare_tool_result_output` 处理——这样 MCP
+    与内置工具共用同一套显式截断标记与完整输出落盘。
+    """
+    output_limit = mcp_output_limit(server_cfg, tool_name, default_output_limit)
 
     def _invoke(**kwargs):
         if not server.connected:
@@ -613,17 +751,19 @@ def make_mcp_tool(
             # 补默认参数：Playwright MCP 部分工具 schema 声明可选但服务端必填
             call_args = _mcp_default_args(tool_name, kwargs)
             output, is_error = server.call_tool(tool_name, call_args or {})
-            text = _append_error_hint(_truncate(output, 1500))
+            text = "" if output is None else str(output)
             if is_error:
                 # 服务端 isError=true：让工具结果按失败处理（不进缓存、状态标红），
                 # 不要把错误文本当成功输出喂给模型
                 return {
                     "summary": f"MCP[{server.name}] {tool_name} 调用失败",
                     "error": text or "MCP 工具返回错误（无错误详情）",
+                    "_output_limit": output_limit,
                 }
             return {
                 "summary": f"MCP[{server.name}] {tool_name} 调用完成",
                 "output": text,
+                "_output_limit": output_limit,
             }
         except Exception as exc:
             return {
@@ -639,9 +779,15 @@ def make_mcp_tool(
         if tool_name == "browser_snapshot"
         else ""
     )
+    tool_lc_name = lc_name or _tool_name(server_cfg, tool_name)
+    _MCP_TOOL_REGISTRY[tool_lc_name] = {
+        "server_id": str(server_cfg.get("id") or getattr(server, "id", "") or ""),
+        "server_name": str(server_cfg.get("name") or getattr(server, "name", "") or ""),
+        "tool": str(tool_name),
+    }
     return StructuredTool.from_function(
         func=_invoke,
-        name=lc_name or _tool_name(server_cfg, tool_name),
+        name=tool_lc_name,
         description=(
             f"MCP 工具（服务器：{server.name}）：{description or tool_name}。"
             "当用户要求使用该能力、或任务需要该工具时调用。"

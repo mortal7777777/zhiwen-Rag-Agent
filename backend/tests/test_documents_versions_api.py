@@ -24,7 +24,7 @@ BASE_TEXT = "".join(f"第{i}章，这是用于近重复检测的正文内容，�
 
 def _install_fake_repo(monkeypatch) -> dict:
     """把 repository 的版本/元数据函数替换为内存实现，返回内部状态。"""
-    state = {"versions": {}, "next_id": 1, "renamed": []}
+    state = {"versions": {}, "next_id": 1, "renamed": [], "meta_deleted": []}
 
     def add_document_version(db, *, doc_relative_path, version_no, file_name,
                              original_name, size=0, note=""):
@@ -82,7 +82,12 @@ def _install_fake_repo(monkeypatch) -> dict:
     monkeypatch.setattr(repo, "version_no_exists", version_no_exists)
     monkeypatch.setattr(repo, "rename_document_versions", rename_document_versions)
     monkeypatch.setattr(repo, "rename_document_meta", lambda db, o, n: True)
-    monkeypatch.setattr(repo, "delete_document_meta", lambda db, p: True)
+
+    def delete_document_meta(db, relative_path):
+        state["meta_deleted"].append(relative_path)
+        return True
+
+    monkeypatch.setattr(repo, "delete_document_meta", delete_document_meta)
     monkeypatch.setattr(repo, "delete_document_versions_all", lambda db, p: 0)
     return state
 
@@ -366,6 +371,17 @@ def test_delete_version_route_order_not_swallowed(app_env):
     resp = app_env.client.delete("/documents/versions/999")
     assert resp.status_code == 404
     assert "版本不存在" in resp.json()["detail"]
+
+
+def test_delete_document_removes_meta_row(app_env):
+    (app_env.data / "主书.txt").write_text("主", encoding="utf-8")
+    resp = app_env.client.delete("/documents/主书.txt")
+    assert resp.status_code == 200
+    assert app_env.state["meta_deleted"] == ["主书.txt"]
+
+    missing = app_env.client.delete("/documents/不存在.txt")
+    assert missing.status_code == 404
+    assert app_env.state["meta_deleted"] == ["主书.txt"]
 
 
 def test_delete_document_purge_versions(app_env):

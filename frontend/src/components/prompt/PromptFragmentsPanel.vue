@@ -268,7 +268,7 @@ defineExpose({ load })
 <style scoped>
 .pf-hint {
   margin-bottom: 12px;
-  font-size: 13px;
+  font-size: var(--font-sm);
   line-height: 1.7;
   color: var(--el-text-color-secondary);
 }
@@ -298,14 +298,14 @@ defineExpose({ load })
 }
 .pf-desc {
   margin-top: 4px;
-  font-size: 13px;
+  font-size: var(--font-sm);
   color: var(--el-text-color-regular);
 }
 .pf-meta {
   display: flex;
   gap: 14px;
   margin-top: 5px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--el-text-color-secondary);
 }
 .pf-meta code {
@@ -320,13 +320,13 @@ defineExpose({ load })
   margin-bottom: 10px;
   padding: 8px 10px;
   border-radius: 6px;
-  font-size: 12px;
-  color: var(--el-color-danger);
+  font-size: var(--font-xs);
+  color: var(--danger-text);
   background: var(--el-color-danger-light-9);
 }
 .pf-placeholder {
   margin-bottom: 10px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--el-text-color-secondary);
 }
 .pf-note-input {

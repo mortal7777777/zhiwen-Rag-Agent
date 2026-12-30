@@ -8,6 +8,7 @@
  */
 import {
   computed,
+  h,
   nextTick,
   onActivated,
   onBeforeUnmount,
@@ -31,14 +32,33 @@ import {
   continueAgentRun,
   getPendingApproval,
   resumeAgentChat,
+  revokeRememberedCommandRule,
 } from '../api'
 import { nextLocalMsgKey, toolName } from './useChatUtils'
+
+/** 是否有可见的弹窗/抽屉/确认框遮挡聊天视图（焦点未必在其中，例如打开后焦点仍在背景） */
+function hasOpenModal() {
+  if (typeof document === 'undefined') return false
+  const nodes = document.querySelectorAll(
+    '.el-overlay, .el-dialog, .el-drawer, .el-message-box, [role="dialog"][aria-modal="true"]',
+  )
+  for (const el of nodes) {
+    if (!(el instanceof HTMLElement)) continue
+    if (el.classList.contains('el-overlay') && el.style.display === 'none') continue
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden') continue
+    const rect = el.getBoundingClientRect()
+    if (rect.width > 0 && rect.height > 0) return true
+  }
+  return false
+}
 
 export function useSuspension({
   activeId,
   currentTitle,
   loading,
   setActivity,
+  updateActivityText,
   clearActivity,
   messages,
   questionInput,
@@ -54,6 +74,8 @@ export function useSuspension({
 }) {
   // 原生挂起（interrupt）的审批批次：{ conversationId, msg, submitted }
   let suspended = null
+  // 挂起恢复令牌：并发调用（切换会话恢复 + 通知按钮强制刷新）只认最后一次结果
+  let restoreToken = 0
   // pending 轮询定时器：服务端 permission_timeout 触发自动拒绝时，客户端要能感知
   let approvalWatchId = null
   // 审批超时后后端在无人值守续跑：期间锁住输入，避免用户立刻追问撞 409
@@ -72,6 +94,7 @@ export function useSuspension({
       actions: {
         clearActivity,
         setActivity,
+        updateActivityText,
         closeThinkingSegment,
         dropStreamedRound: typewriter.drop,
         flushTypewriter: typewriter.flush,
@@ -83,6 +106,7 @@ export function useSuspension({
         startTypewriter: typewriter.start,
         toolName,
         upsertSession,
+        reloadSessions,
         onAnswerComplete,
       },
       live: {
@@ -126,23 +150,187 @@ export function useSuspension({
     autoRunState.value = false
   }
 
+  /** 「记住」后给可撤销 toast：撤销刚写入的作用域规则（本会话 / 本工作区） */
+  function showRememberUndoToast(command, scope = 'session') {
+    const cmd = String(command || '').trim()
+    if (!cmd) return
+    const short = cmd.length > 24 ? `${cmd.slice(0, 24)}…` : cmd
+    const scopeLabel = scope === 'workspace' ? '本工作区' : '本会话'
+    let toast = null
+    const undo = async () => {
+      try {
+        await revokeRememberedCommandRule({
+          command: cmd,
+          scope,
+          conversation_id: activeId.value,
+        })
+        toast?.close?.()
+        ElMessage.success(`已撤销记住（${scopeLabel}）：${short}`)
+      } catch (error) {
+        ElMessage.error(
+          error.response?.data?.detail ||
+            '撤销失败，请到「设置 → 工具与审批 → 高级选项」手动移除',
+        )
+      }
+    }
+    toast = ElMessage({
+      type: 'success',
+      duration: 8000,
+      showClose: true,
+      message: h('span', { class: 'perm-undo-toast' }, [
+        `已${scopeLabel}记住「${short}」`,
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'toast-undo-btn',
+            onClick: () => {
+              void undo()
+            },
+          },
+          '撤销',
+        ),
+      ]),
+    })
+  }
+
+  /** 收集本批 MCP 只读信任配置卡决定（{server_id: bool}） */
+  function collectMcpTrustDecisions() {
+    const out = {}
+    for (const msg of messages.value) {
+      const request = msg.mcpTrustRequest
+      if (!request || !request._suspended) continue
+      for (const [sid, value] of Object.entries(request.decisions || {})) {
+        if (sid) out[sid] = !!value
+      }
+    }
+    return out
+  }
+
+  /** C6：首次 MCP 信任配置卡 —— 记录单服务器决定；全部决定后随审批卡一并 resume */
+  async function decideMcpTrust(msg, serverId, approve) {
+    const request = msg?.mcpTrustRequest
+    if (!request || request.state !== 'pending') return
+    if (!serverId || !suspended || suspended.submitted) return
+    request.decisions = { ...(request.decisions || {}), [serverId]: !!approve }
+    const allDecided = (request.requests || []).every((item) =>
+      Object.prototype.hasOwnProperty.call(request.decisions, item.server_id),
+    )
+    if (allDecided) {
+      request.state = 'decided'
+      suspended.mcpTrustPending = false
+      await maybeSubmitSuspension()
+    }
+  }
+
   async function decidePermission(p, optionIndex) {
     if (!p || p.status !== 'pending') return
     const approve = optionIndex !== 1
-    const remember = optionIndex === 2
+    // 选项序号与 CLI 统一：0=批准 / 1=拒绝 / 2=批准并本会话记住 / 3=批准并本工作区记住
+    // 权限模型 v2：去掉全局永久允许，记住作用域化（本会话 / 本工作区）
+    const rememberSession = optionIndex === 2 && approve
+    const rememberWorkspace = optionIndex === 3 && approve
+    const rememberScope = rememberWorkspace ? 'workspace' : rememberSession ? 'session' : ''
     // 记录决定；整批决定齐了由 maybeSubmitSuspension 一次性提交（/agent/resume）
     p._decision = {
       call_id: p.id,
       approve,
       reason: p.reason || '',
-      remember_session: false,
-      remember_forever: !!remember && approve,
+      remember_session: rememberSession,
+      remember_workspace: rememberWorkspace,
     }
     p.status = approve ? 'approved' : 'denied'
-    if (remember && approve) {
-      p.reason = (p.reason ? `${p.reason}；` : '') + '已记住，下次不再询问'
+    if (rememberSession || rememberWorkspace) {
+      p.reason =
+        (p.reason ? `${p.reason}；` : '') +
+        (rememberWorkspace ? '已在本工作区记住，下次不再询问' : '已在本会话记住，下次不再询问')
+    }
+    if (rememberScope && p.rememberable && p.args?.command) {
+      showRememberUndoToast(p.args.command, rememberScope)
     }
     await maybeSubmitSuspension()
+  }
+
+  /** 同一轮多个待审批操作一键全部批准（不含「记住」；高危命令仍只批准本次） */
+  async function approveAllSuspended() {
+    if (!suspended || suspended.submitted) return
+    const pending = collectSuspendedCards(messages).filter(
+      (c) => !c._decision && c.status === 'pending',
+    )
+    for (const card of pending) {
+      await decidePermission(card, 0)
+    }
+  }
+
+  /** 同一轮多个待审批操作一键全部拒绝（不含记住；通知按钮用） */
+  async function rejectAllSuspended() {
+    if (!suspended || suspended.submitted) return
+    const pending = collectSuspendedCards(messages).filter(
+      (c) => !c._decision && c.status === 'pending',
+    )
+    for (const card of pending) {
+      await decidePermission(card, 1)
+    }
+  }
+
+  /**
+   * 桌面通知按钮直接批准/拒绝或确认/取消计划：当前会话须已切到目标会话。
+   * 以服务端最新挂起状态为准重建卡片后走与界面相同的 /agent/resume 流程
+   * （不等待续跑流结束）；返回 false 时调用方应回退到界面让用户手动处理。
+   */
+  async function applyNotificationDecision(conversationId, action) {
+    const id = Number(conversationId)
+    const decision = action === 'approve' ? 'approve' : action === 'reject' ? 'reject' : ''
+    if (!id || !decision) return false
+    if (String(activeId.value) !== String(id)) return false
+    if (loading.value) return false
+    if (
+      suspended &&
+      suspended.submitted &&
+      String(suspended.conversationId) === String(id)
+    ) {
+      return false
+    }
+    let res
+    try {
+      res = await getPendingApproval(id)
+    } catch {
+      return false
+    }
+    if (!res || !res.pending || res.interrupted) return false
+    if (String(activeId.value) !== String(id) || loading.value) return false
+    await restorePendingApproval(id, { force: true, preloaded: res })
+    if (!suspended || suspended.submitted) return false
+    if (String(suspended.conversationId) !== String(id)) return false
+    // 含 MCP 信任配置卡时通知按钮不自动决定（需用户逐项确认只读信任）
+    if (suspended.mcpTrustPending) return false
+    const cards = collectSuspendedCards(messages).filter(
+      (c) => !c._decision && c.status === 'pending',
+    )
+    // 仅计划批次：确认/拒绝走与计划卡相同的 resume 载荷
+    if (suspended.planPending && !suspended.questionPending && !cards.length) {
+      const msg = suspended.msg
+      if (decision === 'approve') confirmPlan(msg)
+      else cancelPlan(msg)
+      return !!suspended && suspended.submitted
+    }
+    // 仅操作审批批次：整批批准/拒绝（与界面「全部批准」同口径，不含永久记住）
+    if (cards.length && !suspended.planPending && !suspended.questionPending) {
+      for (const card of cards) {
+        card._decision = {
+          call_id: card.id,
+          approve: decision === 'approve',
+          reason: card.reason || '',
+          remember_session: false,
+          remember_workspace: false,
+        }
+        card.status = decision === 'approve' ? 'approved' : 'denied'
+      }
+      // maybeSubmitSuspension 会同步置 submitted=true，随后异步启动恢复流
+      void maybeSubmitSuspension()
+      return !!suspended && suspended.submitted
+    }
+    return false
   }
 
   function focusPermissionCard() {
@@ -196,6 +384,18 @@ export function useSuspension({
   /** 全局键盘：数字键/Enter 在当前可见审批卡上可用；方向键/Esc 只在卡片内生效。 */
   function onPermissionKeydown(event) {
     if (!viewActive.value) return
+    // 组合键属于浏览器/系统快捷键，不抢；输入法组字中的 Enter 也不是确认
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return
+    // 焦点在弹窗/抽屉/确认框内，或聊天视图被模态遮挡时：数字键/Enter 不能直接作出审批决定
+    const targetEl = event.target instanceof Element ? event.target : null
+    if (
+      targetEl?.closest?.(
+        '.el-overlay, .el-dialog, .el-drawer, .el-message-box, [role="dialog"], [aria-modal="true"]',
+      ) ||
+      hasOpenModal()
+    ) {
+      return
+    }
     if (
       typeof document !== 'undefined' &&
       !document.querySelector('.permission-card.pending')
@@ -211,7 +411,7 @@ export function useSuspension({
       ? findPendingPermission(messages, cardEl.getAttribute('data-perm-id'))
       : firstPendingPermission(messages)
     if (!p) return
-    const count = p.rememberable ? 3 : 2
+    const count = p.rememberable ? 4 : 2
     if (event.key >= '1' && event.key <= String(count)) {
       event.preventDefault()
       decidePermission(p, Number(event.key) - 1)
@@ -254,14 +454,20 @@ export function useSuspension({
     if (!suspended || suspended.submitted) return
     suspended.planPending = false
     suspended.submitted = true
+    // 计划确认权限包（Phase 2）：勾选且服务端给出预览时随计划一起提交
+    const planDecision = { approved: true, steps, reason: '' }
+    if (approval.bundle && (approval.bundlePreview || []).length) {
+      planDecision.bundle = true
+    }
     runResumeStream(
       suspended.conversationId,
       collectSuspendedCards(messages)
         .map((c) => c._decision)
         .filter(Boolean),
       false,
-      { approved: true, steps, reason: '' },
+      planDecision,
       suspended.answers || [],
+      collectMcpTrustDecisions(),
     )
   }
 
@@ -280,6 +486,7 @@ export function useSuspension({
         false,
         { approved: false, steps: [], reason: '用户取消了该计划' },
         suspended.answers || [],
+        collectMcpTrustDecisions(),
       )
       return
     }
@@ -308,9 +515,17 @@ export function useSuspension({
     if (!suspended || suspended.submitted) return
     if (suspended.planPending) return
     if (suspended.questionPending) return
+    if (suspended.mcpTrustPending) return
     const cards = collectSuspendedCards(messages)
     if (cards.some((c) => !c._decision)) return
-    if (!cards.length && !(suspended.answers || []).length) return
+    const mcpTrust = collectMcpTrustDecisions()
+    if (
+      !cards.length &&
+      !(suspended.answers || []).length &&
+      !Object.keys(mcpTrust).length
+    ) {
+      return
+    }
     suspended.submitted = true
     await runResumeStream(
       suspended.conversationId,
@@ -318,6 +533,7 @@ export function useSuspension({
       false,
       null,
       suspended.answers || [],
+      mcpTrust,
     )
   }
 
@@ -348,6 +564,11 @@ export function useSuspension({
         request.state = 'cancelled'
         request._suspended = false
       }
+      const trustReq = msg.mcpTrustRequest
+      if (trustReq && trustReq._suspended && trustReq.state === 'pending') {
+        trustReq.state = 'cancelled'
+        trustReq._suspended = false
+      }
     }
     const plan = suspended.planPending
       ? { approved: false, steps: [], reason: '用户停止了回答' }
@@ -369,9 +590,12 @@ export function useSuspension({
     stopped,
     plan = null,
     answers = null,
+    mcpTrust = null,
   ) {
     if (!conversationId || loading.value) return
     stopApprovalWatch()
+    turn.conversationId = conversationId
+    turn.runId = null
     const submittedBatch = suspended
     typewriter.flush()
     if (submittedBatch && submittedBatch.msg) turn.streamMsg = submittedBatch.msg
@@ -389,6 +613,7 @@ export function useSuspension({
     }
     if (plan) body.plan = plan
     if (answers && answers.length) body.answers = answers
+    if (mcpTrust && Object.keys(mcpTrust).length) body.mcp_trust = mcpTrust
     try {
       const handlers = buildStreamHandlers()
       const originOnSession = handlers.onSession
@@ -411,32 +636,48 @@ export function useSuspension({
       } else if (!turn.sessionReceived && submittedBatch) {
         // HTTP 层失败：决定可能根本没送达后端。整批回滚为待决定并重启轮询，
         // 用户直接重试提交（此前只能靠再发一条消息撞 409 才能恢复入口）
-        resetSuspendedCards(messages)
-        const msg = submittedBatch.msg
-        submittedBatch.submitted = false
-        submittedBatch.answers = []
-        submittedBatch.planPending = !!(
-          msg.planApproval &&
-          msg.planApproval._suspended &&
-          msg.planApproval.state === 'pending'
-        )
-        submittedBatch.questionPending = !!(
-          msg.questionRequest &&
-          msg.questionRequest._suspended &&
-          msg.questionRequest.state === 'pending'
-        )
-        suspended = submittedBatch
-        rolledBack = true
-        startApprovalWatch()
-        ElMessage.error(error.message || '提交失败，请重试')
-        if (submittedBatch.planPending) focusPlanCard()
-        else if (submittedBatch.questionPending) focusQuestionCard()
-        else focusPermissionCard()
+        const viewing = String(activeId.value) === String(conversationId)
+        if (viewing) {
+          resetSuspendedCards(messages)
+          const msg = submittedBatch.msg
+          submittedBatch.submitted = false
+          submittedBatch.answers = []
+          submittedBatch.planPending = !!(
+            msg.planApproval &&
+            msg.planApproval._suspended &&
+            msg.planApproval.state === 'pending'
+          )
+          submittedBatch.questionPending = !!(
+            msg.questionRequest &&
+            msg.questionRequest._suspended &&
+            msg.questionRequest.state === 'pending'
+          )
+          submittedBatch.mcpTrustPending = !!(
+            msg.mcpTrustRequest &&
+            msg.mcpTrustRequest._suspended &&
+            msg.mcpTrustRequest.state === 'pending'
+          )
+          suspended = submittedBatch
+          rolledBack = true
+          startApprovalWatch()
+          ElMessage.error(error.message || '提交失败，请重试')
+          if (submittedBatch.planPending) focusPlanCard()
+          else if (submittedBatch.questionPending) focusQuestionCard()
+          else focusPermissionCard()
+        } else {
+          // 用户已切走：不要改当前会话的消息数组；切回时 restorePendingApproval 按后端重建
+          ElMessage.error(error.message || '提交失败，请重试')
+          needsReconcile = true
+        }
       } else {
         const detail = error.message || '恢复执行失败，请确认后端服务已启动'
         ElMessage.error(detail)
         if (turn.streamMsg) {
-          turn.streamMsg.content = turn.streamMsg.content || `恢复失败：${detail}`
+          turn.streamMsg.error = {
+            message: detail,
+            code: error.code || '',
+            status: Number(error.status) || 0,
+          }
         }
         // 流中途失败：运行状态以后端为准（可能已中断/又挂起一批），
         // loading 释放后按服务端状态重建
@@ -452,7 +693,7 @@ export function useSuspension({
       if (!rolledBack && suspended === submittedBatch) suspended = null
       if (!suspended) stopApprovalWatch()
       await reloadSessions()
-      scrollToBottom()
+      if (String(activeId.value) === String(conversationId)) scrollToBottom()
       if (needsReconcile) await restorePendingApproval(conversationId)
     }
   }
@@ -460,24 +701,36 @@ export function useSuspension({
   /**
    * 刷新/切换会话后按后端状态恢复未完成的一轮。
    * 挂起/中断的一轮还没落库（finalize 才写 MySQL），不恢复的话会话会被闸门挡住。
+   * force：内部轮询（waitAutoRunThenReload）在 loading=true 期间复用本函数，
+   * 常规入口仍以 loading 防并发重建。
    */
-  async function restorePendingApproval(conversationId) {
-    if (!conversationId || loading.value) return
+  async function restorePendingApproval(conversationId, { force = false, preloaded = null } = {}) {
+    if (!conversationId || (loading.value && !force)) return
+    // 只恢复当前正在看的会话：后台会话的结果不能落到当前消息数组上
+    if (String(activeId.value) !== String(conversationId)) return
+    const token = ++restoreToken
     try {
-      const res = await getPendingApproval(conversationId)
+      const res = preloaded || (await getPendingApproval(conversationId))
+      if (token !== restoreToken) return
       if (!res) return
+      // await 期间用户可能又切走了
+      if (String(activeId.value) !== String(conversationId)) return
+      turn.conversationId = conversationId
       // 幂等：先清掉上一次恢复出的提示条/挂起卡，避免同一批次重复渲染
       messages.value = messages.value.filter((m) => !m._unfinishedBar)
       for (const m of messages.value) {
         m.permissions = (m.permissions || []).filter((p) => !p._suspended)
         if (m.planApproval && m.planApproval._suspended) m.planApproval = null
         if (m.questionRequest && m.questionRequest._suspended) m.questionRequest = null
+        if (m.mcpTrustRequest && m.mcpTrustRequest._suspended) m.mcpTrustRequest = null
       }
       if (!res.pending && !res.interrupted) {
         // 方案 A（2026-11-19）：上一轮还在后台跑（断连不中止，刷新回来接状态）。
         // 挂「后台生成中」占位气泡 + 复用审批超时的轮询等它落库；期间输入锁住
         // （autoRunning），停止按钮可用（run_id 来自 /agent/pending）。
-        if (res.active && res.run_id) {
+        // 2026-11-27：交接子会话的后台 run 没有 run_id（不在 _ACTIVE_CONVS），
+        // 但 active=True——同样挂占位并轮询，不能落到「未完成」提示条。
+        if (res.active) {
           let target = messages.value[messages.value.length - 1]
           if (!target || target.role !== 'assistant') {
             target = {
@@ -498,14 +751,18 @@ export function useSuspension({
             messages.value.push(target)
           }
           turn.streamMsg = target
-          turn.runId = res.run_id
+          turn.runId = res.run_id || null
+          turn.conversationId = conversationId
           loading.value = true
           scrollToBottom()
           try {
-            await waitAutoRunThenReload(conversationId)
+            await waitAutoRunThenReload(
+              conversationId,
+              res.run_id ? '等待后端自动处理…' : '后台运行中…',
+            )
           } finally {
             loading.value = false
-            scrollToBottom()
+            if (String(activeId.value) === String(conversationId)) scrollToBottom()
           }
         }
         return
@@ -544,6 +801,7 @@ export function useSuspension({
         submitted: false,
         planPending: false,
         questionPending: false,
+        mcpTrustPending: false,
         answers: [],
         batchCreatedAt: Number(res.created_at || 0),
       }
@@ -556,12 +814,25 @@ export function useSuspension({
           _suspended: true,
         }
       }
+      if ((res.mcp_trust || []).length) {
+        suspended.mcpTrustPending = true
+        target.mcpTrustRequest = {
+          requests: res.mcp_trust,
+          decisions: {},
+          state: 'pending',
+          _suspended: true,
+        }
+      }
       if (res.plan && (res.plan.steps || []).length) {
         suspended.planPending = true
+        const preview = Array.isArray(res.plan.bundle_preview) ? res.plan.bundle_preview : []
         target.planApproval = {
           text: (res.plan.steps || []).map((s) => String(s)).join('\n'),
           steps: (res.plan.steps || []).map((s) => String(s)),
           summary: res.plan.summary || '',
+          bundle: preview.length > 0,
+          bundlePreview: preview,
+          bundleDescription: res.plan.bundle_description || '',
           state: 'pending',
           _suspended: true,
         }
@@ -578,10 +849,10 @@ export function useSuspension({
     }
   }
 
-  /** 审批超时后后端在独立流里继续跑：等它结束或再次挂起，然后刷新界面 */
-  async function waitAutoRunThenReload(conversationId) {
+  /** 后台在独立流里继续跑：等它结束或再次挂起，然后刷新界面 */
+  async function waitAutoRunThenReload(conversationId, label = '等待后端自动处理…') {
     autoRunState.value = true
-    setActivity('waiting', '等待后端自动处理…')
+    setActivity('waiting', label)
     try {
       for (let i = 0; i < 300; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 2000))
@@ -593,12 +864,13 @@ export function useSuspension({
           continue
         }
         if (state.pending) {
-          await restorePendingApproval(conversationId)
+          // 轮询期间 loading 仍为 true（本函数由占位分支持锁）：强制重建
+          await restorePendingApproval(conversationId, { force: true })
           return
         }
         if (state.active) continue
         if (state.interrupted) {
-          await restorePendingApproval(conversationId)
+          await restorePendingApproval(conversationId, { force: true })
           return
         }
         await reloadMessages(conversationId)
@@ -670,14 +942,17 @@ export function useSuspension({
   /** 续跑被中断的运行：新 SSE 流渲染进提示条所在气泡 */
   async function continueInterrupted(msg) {
     if (!activeId.value || loading.value) return
+    const conversationId = activeId.value
     typewriter.flush()
     turn.streamMsg = msg
+    turn.conversationId = conversationId
+    turn.runId = null
     msg._unfinishedBar = false
     loading.value = true
     setActivity('resume', '正在继续执行…')
     turn.abortController = new AbortController()
     try {
-      await continueAgentRun(activeId.value, buildStreamHandlers(), {
+      await continueAgentRun(conversationId, buildStreamHandlers(), {
         signal: turn.abortController.signal,
       })
     } catch (error) {
@@ -690,6 +965,11 @@ export function useSuspension({
       } else {
         const detail = error.message || '续跑失败，请确认后端服务已启动'
         ElMessage.error(detail)
+        msg.error = {
+          message: detail,
+          code: error.code || '',
+          status: Number(error.status) || 0,
+        }
         msg._unfinishedBar = true
       }
     } finally {
@@ -698,8 +978,10 @@ export function useSuspension({
       clearActivity()
       if (turn.streamMsg) turn.streamMsg._streaming = false
       await reloadSessions()
-      await reloadPrompt()
-      scrollToBottom()
+      if (String(activeId.value) === String(conversationId)) {
+        await reloadPrompt(conversationId)
+        scrollToBottom()
+      }
     }
   }
 
@@ -729,10 +1011,14 @@ export function useSuspension({
     hasSuspendedPending,
     buildStreamHandlers,
     decidePermission,
+    approveAllSuspended,
+    rejectAllSuspended,
+    applyNotificationDecision,
     confirmPlan,
     cancelPlan,
     onPlanCardKeydown,
     submitQuestions,
+    decideMcpTrust,
     stopSuspended,
     restorePendingApproval,
     continueInterrupted,

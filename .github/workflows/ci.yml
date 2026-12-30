@@ -3,13 +3,17 @@
 # 定位：本机 pre-commit 钩子只做"提前反馈"，CI 才是唯一权威——
 # 钩子可被 --no-verify 跳过、可因解释器缺失而放行，CI 不能。
 #
-# 四个 job：
-#   backend   —— 全量 pytest（900+ 用例，不需要 GPU / MySQL / 外网；lite 依赖即可跑，
-#                顺带验证 lite 档没有偷偷依赖 torch）
-#   frontend  —— 构建 + 裸 hex 防回退 + 对比度审计（两个守门脚本都是纯 Python，无浏览器依赖）
-#   docker    —— 后端 lite 镜像构建守门（全新检出没有 torch_wheels/，构建不得依赖它）
-#   eval-gate —— RAGAS 回归门槛：需要真实后端（OpenSearch/MySQL/模型 API），
-#                只在手动触发且配置了自托管 runner 时执行，默认跳过
+# 六个 job：
+#   backend         —— 全量 pytest（900+ 用例，不需要 GPU / MySQL / 外网；lite 依赖即可跑，
+#                      顺带验证 lite 档没有偷偷依赖 torch）
+#   backend-windows —— 同一套用例在 windows-latest / 3.12 再跑一遍（本机开发环境是 Windows）
+#   frontend        —— 构建 + 裸 hex 防回退 + 对比度审计（两个守门脚本都是纯 Python，无浏览器依赖）
+#   docker          —— 后端 lite 镜像构建守门（全新检出没有 torch_wheels/，构建不得依赖它）
+#   compose-smoke   —— 真实起栈冒烟：nginx → backend → MySQL/OpenSearch 就绪 + 首页可访问
+#   eval-gate       —— RAGAS 回归门槛：需要真实后端（OpenSearch/MySQL/模型 API），
+#                      只在手动触发且配置了自托管 runner 时执行，默认跳过
+#
+# OCR 镜像（paddle，约 1.5GB 依赖）单独由 ocr-image.yml 按路径触发，避免每次提交都构建。
 #
 # 本地等价命令（提交前自查）：
 #   python -m pytest backend/tests -q
@@ -58,6 +62,31 @@ jobs:
         run: python scripts/check_effective_readpoints.py
       - name: 协议守门（SSE 事件前后端一致）
         run: python scripts/check_sse_protocol.py
+      - name: 鉴权守门（全部 /api/* 默认需 API Token）
+        run: python scripts/check_api_auth.py
+      - name: 备份脚本语法检查
+        run: python -m py_compile scripts/backup.py
+      - name: 模型下载脚本语法检查
+        run: python -m py_compile scripts/download_models.py
+
+  backend-windows:
+    # 开发机与用户部署都以 Windows 为主：路径分隔符、文件锁、SQLite 检查点等
+    # 在 Linux 上测不出来，这里用同一套用例在 windows-latest 跑一遍。
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-lite.txt
+      - name: 安装依赖（lite + 测试夹具）
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements-lite.txt pytest pillow
+      - name: 后端测试（Windows）
+        run: python -m pytest backend/tests -q
 
   frontend:
     runs-on: ubuntu-latest
@@ -88,6 +117,7 @@ jobs:
         run: |
           python scripts/check_frontend_hex.py
           python scripts/contrast_audit.py
+          python scripts/check_text_tokens.py
 
   docker:
     # 后端 lite 镜像构建守门：全新检出没有 torch_wheels/（gitignored），构建不得依赖它。
@@ -100,6 +130,34 @@ jobs:
         env:
           DEEPSEEK_API_KEY: dummy  # 仅为通过 ${VAR:?} 插值校验
         run: docker compose config -q
+      - name: compose prod/tls 配置校验
+        env:
+          DEEPSEEK_API_KEY: dummy
+          ZHIWEN_API_TOKEN: dummy
+          MYSQL_ROOT_PASSWORD: dummy
+          MYSQL_PASSWORD: dummy
+          ZHIWEN_DOMAIN: example.com
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.tls.yml config -q
+          docker compose --profile search config -q
+      - name: compose full/CPU 配置校验
+        env:
+          DEEPSEEK_API_KEY: dummy
+        run: |
+          # CI 无 local_models/ 也不该阻止 config（配置校验不 stat 挂载源）
+          docker compose -f docker-compose.yml -f docker-compose.full.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.full.yml -f docker-compose.cpu.yml config -q
+      - name: compose OCR sidecar 配置校验
+        env:
+          DEEPSEEK_API_KEY: dummy
+          ZHIWEN_API_TOKEN: dummy
+          MYSQL_ROOT_PASSWORD: dummy
+          MYSQL_PASSWORD: dummy
+          PADDLE_OCR_TOKEN: dummy
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.ocr.yml --profile ocr config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ocr.yml --profile ocr config -q
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
@@ -108,6 +166,52 @@ jobs:
           push: false
           cache-from: type=gha,scope=docker-lite
           cache-to: type=gha,mode=max,scope=docker-lite
+
+  compose-smoke:
+    # 真实起栈冒烟：不只是"镜像能构建"，而是 nginx → backend → MySQL/OpenSearch
+    # 整条链路能起来并对外服务（覆盖 docker_migrate、健康检查依赖顺序、nginx 反代）。
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: 构建后端 lite 镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: lite
+          load: true
+          tags: rag_knowledge_base-backend:latest
+          cache-from: type=gha,scope=docker-lite
+      - name: 构建前端镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          load: true
+          tags: rag_knowledge_base-frontend:latest
+          cache-from: type=gha,scope=docker-frontend
+          cache-to: type=gha,mode=max,scope=docker-frontend
+      - name: 起栈（等待健康）
+        env:
+          DEEPSEEK_API_KEY: dummy
+          MYSQL_ROOT_PASSWORD: smoke-root
+        run: docker compose up -d --wait --wait-timeout 300
+      - name: 冒烟断言
+        run: |
+          set -e
+          # 前端首页（nginx 静态产物）
+          curl -fsS http://127.0.0.1:5173/ | grep -q '<div id="app">'
+          # nginx → backend → MySQL + OpenSearch（readyz 全链探测）
+          curl -fsS http://127.0.0.1:5173/api/readyz
+          # 应用健康与版本
+          curl -fsS http://127.0.0.1:5173/api/health \
+            | python -c "import json,sys; d=json.load(sys.stdin); assert d['status']=='ok', d; print('version', d['version'])"
+      - name: 失败时导出日志
+        if: failure()
+        run: docker compose logs --tail=120
+      - name: 清理
+        if: always()
+        run: docker compose down -v
 
   eval-gate:
     # 需要真实后端（OpenSearch + MySQL + 模型 API）。默认跳过：

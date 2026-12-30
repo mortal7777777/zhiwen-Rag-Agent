@@ -12,6 +12,7 @@ import sys
 from cli.term import (
     USE_COLOR,
     clip,
+    highlight,
     paint,
     safe_text,
     strip_ansi,
@@ -43,11 +44,11 @@ def _wrap(text: str, width: int) -> list[str]:
 
 
 def _print_plain(lines: list[str], title: str) -> None:
-    print(paint(title, "cyan", bold=True))
+    print(paint(title, "accent", bold=True))
     for line in lines[:200]:
-        print(paint(line, "dim"))
+        print(paint(line, "muted"))
     if len(lines) > 200:
-        print(paint(f"…（共 {len(lines)} 行，已截断）", "dim"))
+        print(paint(f"…（共 {len(lines)} 行，已截断）", "muted"))
 
 
 def page_text(text: str, title: str, reader=None) -> None:
@@ -62,27 +63,33 @@ def page_text(text: str, title: str, reader=None) -> None:
     page_size = max(5, height - 3)
     top = 0
     matches: list[int] = []
+    match_lines: set[int] = set()
+    query = ""
     match_idx = -1
     message = ""
 
     def draw(prompt: str | None = None) -> None:
         sys.stdout.write("\033[H\033[2J")
-        sys.stdout.write(paint(clip(title, width), "cyan", bold=True) + "\n")
-        sys.stdout.write(paint("─" * width, "dim") + "\n")
+        sys.stdout.write(paint(clip(title, width), "accent", bold=True) + "\n")
+        sys.stdout.write(paint("─" * width, "border") + "\n")
         view = lines[top : top + page_size]
-        for line in view:
-            sys.stdout.write(paint(line, "dim") + "\n")
+        for idx, line in enumerate(view, start=top):
+            if query and idx in match_lines:
+                sys.stdout.write(highlight(line, query) + "\n")
+            else:
+                sys.stdout.write(paint(line, "muted") + "\n")
         for _ in range(page_size - len(view)):
             sys.stdout.write("\n")
         if prompt is None:
             hint = "↑/↓ PgUp/PgDn · g/G 首尾 · / 搜索 · n/N 下一处 · q 返回"
             end = min(top + page_size, len(lines))
-            footer = f"{top + 1}-{end}/{len(lines)} · {hint}"
+            pct = int(100 * end / len(lines)) if lines else 100
+            footer = f"{top + 1}-{end}/{len(lines)} · {pct}% · {hint}"
             if message:
                 footer = f"{message} · {footer}"
         else:
             footer = prompt
-        sys.stdout.write(paint(clip(footer, width), "yellow"))
+        sys.stdout.write(paint(clip(footer, width), "warn"))
         sys.stdout.flush()
 
     def read_query() -> str | None:
@@ -132,16 +139,18 @@ def page_text(text: str, title: str, reader=None) -> None:
                 top = paginate(lines, page_size, len(lines))
                 message = ""
             elif name == "char" and key.data == "/":
-                query = read_query()
-                if query is not None:
+                q = read_query()
+                if q is not None:
+                    query = q
                     matches = find_matches(lines, query)
+                    match_lines = set(matches)
                     if matches:
                         match_idx = 0
                         top = paginate(lines, page_size, matches[0] - page_size // 2)
                         message = f"找到 {len(matches)} 处（1/{len(matches)}）"
                     else:
                         match_idx = -1
-                        message = f"未找到「{query}」"
+                        message = f"未找到「{query}」" if query else ""
             elif name == "char" and key.data in ("n", "N") and matches:
                 step = 1 if key.data == "n" else -1
                 match_idx = (match_idx + step) % len(matches)

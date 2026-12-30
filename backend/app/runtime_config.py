@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ class FieldSpec:
     非数值跳过、枚举非法跳过；坏值不拖垮整批保存）。
     default 仅用于展示与 schema（运行期读取一律走 effective/effective_or，
     避免出现"默认值"与"读点"两个真相）。
+    recommended 为推荐值（空 = 与 default 相同），同样只用于展示。
     """
 
     kind: str
@@ -55,6 +57,7 @@ class FieldSpec:
     choices: tuple[str, ...] = ()
     label: str = ""
     group: str = "other"
+    recommended: object = None
 
 
 _SPECS: dict[str, FieldSpec] = {
@@ -80,6 +83,14 @@ _SPECS: dict[str, FieldSpec] = {
     "agent_subagent_max_llm_calls": FieldSpec(
         "int", 24, 1, 200, label="单次运行子代理 LLM 调用总上限", group="agent"
     ),
+    # 检索次数预算（2026-12-04）：只统计 knowledge_base_search + web_search，
+    # 不含其它工具（工具调用总闸仍是 agent_max_iterations）。0=不限制。
+    "agent_search_max_calls": FieldSpec(
+        "int", 16, 0, 100, label="检索次数上限（普通轮次）", group="agent"
+    ),
+    "agent_task_search_max_calls": FieldSpec(
+        "int", 24, 0, 200, label="检索次数上限（项目任务）", group="agent"
+    ),
     "agent_llm_stall_timeout_s": FieldSpec(
         "float", 150.0, 10.0, 1800.0, label="流式卡死看门狗（秒）", group="agent"
     ),
@@ -89,6 +100,15 @@ _SPECS: dict[str, FieldSpec] = {
     "agent_subagents_enabled": FieldSpec(
         "bool", True, label="子代理并行", group="agent"
     ),
+    "handoff_enabled": FieldSpec(
+        "bool", True, label="会话交接（handoff_task）", group="agent"
+    ),
+    "handoff_max_children": FieldSpec(
+        "int", 3, 1, 10, label="每父会话并发交接上限", group="agent"
+    ),
+    "handoff_max_active_root": FieldSpec(
+        "int", 8, 1, 50, label="每根会话活跃交接总数上限", group="agent"
+    ),
     "plan_mode_allowed": FieldSpec(
         "bool", True, label="计划模式", group="agent"
     ),
@@ -96,11 +116,37 @@ _SPECS: dict[str, FieldSpec] = {
         "bool", False, label="展示思考过程", group="agent"
     ),
     "chat_temperature": FieldSpec(
-        "float", 0.5, 0.0, 2.0, label="回答温度", group="model"
+        "float", 0.6, 0.0, 2.0, label="回答温度", group="model"
+    ),
+    "kb_auto_meta_enabled": FieldSpec(
+        "bool", True, label="文档 AI 元数据自动生成", group="model"
+    ),
+    # 模型调用点（任务模型，2026-12-21）：空 = 跟随当前对话供应商的默认模型；
+    # 配置了当前供应商模型列表之外的模型时 resolver 自动回退主模型（避免 400）。
+    "agent_title_model": FieldSpec(
+        "str", "", label="会话标题生成模型", group="model", recommended=""
+    ),
+    "agent_summary_model": FieldSpec(
+        "str", "", label="上下文摘要 / 压缩模型", group="model", recommended=""
+    ),
+    "agent_suggestion_model": FieldSpec(
+        "str", "", label="欢迎页 / 下一步建议模型", group="model", recommended=""
+    ),
+    "rag_rewrite_model": FieldSpec(
+        "str", "", label="知识库查询扩展 / 改写模型", group="model", recommended=""
+    ),
+    "kb_auto_meta_model": FieldSpec(
+        "str", "", label="文档 AI 元数据生成模型", group="model", recommended=""
     ),
     # ---- 检索与上下文 ----
     "kb_chat_min_score": FieldSpec(
         "float", 0.2, 0.0, 1.0, label="知识库相关度门槛", group="retrieval"
+    ),
+    # Agent 知识库检索出口的相关度下限（2026-12-04）：按**原始 rerank_score**
+    # 过滤低分片段（不用检索层的 _adjusted 分数——书名加分会把噪声抬过线）。
+    # 与 kb_chat_min_score 不同：后者是直答路径的 top1 门槛，这里是逐条过滤。
+    "agent_kb_min_score": FieldSpec(
+        "float", 0.15, 0.0, 1.0, label="Agent 知识库相关度下限", group="retrieval"
     ),
     "crag_fallback_enabled": FieldSpec(
         "bool", True, label="知识库不足时补联网", group="retrieval"
@@ -113,6 +159,57 @@ _SPECS: dict[str, FieldSpec] = {
     ),
     "history_max_tokens": FieldSpec(
         "int", 400000, 1000, 600000, label="历史 token 预算", group="context"
+    ),
+    "auto_compact_at_pct": FieldSpec(
+        "int", 90, 50, 100, label="自动压缩阈值（% 历史预算）", group="context"
+    ),
+    # 上下文窗口快捷设置（上下文面板下拉）：0=自动（模板类别预算），
+    # >0 直接作为历史 token 预算（仍受模型窗口 − 预留钳制）。
+    "context_budget_override": FieldSpec(
+        "int", 0, 0, 1000000, label="上下文窗口快捷预算（tokens，0=自动）", group="context"
+    ),
+    # 上下文预算/摘要（2026-12 上页：窗口预留 + 按模板类别预算 + 摘要上限）
+    "context_window_reserve": FieldSpec(
+        "int", 64000, 4000, 500000, label="模型窗口预留（tokens）", group="context"
+    ),
+    "history_budget_general": FieldSpec(
+        "int", 400000, 1000, 1000000, label="通用类历史预算", group="context"
+    ),
+    "history_budget_knowledge": FieldSpec(
+        "int", 400000, 1000, 1000000, label="知识类历史预算", group="context"
+    ),
+    "history_budget_coding": FieldSpec(
+        "int", 400000, 1000, 1000000, label="编码类历史预算", group="context"
+    ),
+    "history_budget_writing": FieldSpec(
+        "int", 400000, 1000, 1000000, label="写作类历史预算", group="context"
+    ),
+    "history_budget_translate": FieldSpec(
+        "int", 64000, 1000, 1000000, label="翻译类历史预算", group="context"
+    ),
+    "history_budget_learning": FieldSpec(
+        "int", 400000, 1000, 1000000, label="学习类历史预算", group="context"
+    ),
+    "summary_max_chars": FieldSpec(
+        "int", 800, 200, 8000, label="摘要上限·未分类（字符）", group="context"
+    ),
+    "summary_max_chars_general": FieldSpec(
+        "int", 800, 200, 8000, label="通用类摘要上限", group="context"
+    ),
+    "summary_max_chars_knowledge": FieldSpec(
+        "int", 1000, 200, 8000, label="知识类摘要上限", group="context"
+    ),
+    "summary_max_chars_coding": FieldSpec(
+        "int", 1500, 200, 8000, label="编码类摘要上限", group="context"
+    ),
+    "summary_max_chars_writing": FieldSpec(
+        "int", 1500, 200, 8000, label="写作类摘要上限", group="context"
+    ),
+    "summary_max_chars_translate": FieldSpec(
+        "int", 800, 200, 8000, label="翻译类摘要上限", group="context"
+    ),
+    "summary_max_chars_learning": FieldSpec(
+        "int", 1000, 200, 8000, label="学习类摘要上限", group="context"
     ),
     "vision_max_images": FieldSpec(
         "int", 6, 1, 10, label="单次最多识图数", group="context"
@@ -129,7 +226,7 @@ _SPECS: dict[str, FieldSpec] = {
     # ---- 文档解析（2026-11-17 PP-StructureV3 混合解析）----
     "pdf_parse_backend": FieldSpec(
         "enum", "auto",
-        choices=("auto", "pymupdf", "paddle"),
+        choices=("auto", "pymupdf", "paddle", "vlm"),
         label="PDF 解析模式",
         group="parsing",
     ),
@@ -137,8 +234,16 @@ _SPECS: dict[str, FieldSpec] = {
         "enum", "cpu", choices=("cpu", "gpu"),
         label="OCR Worker 设备", group="parsing"
     ),
+    "paddle_ocr_start_mode": FieldSpec(
+        "enum", "on_demand",
+        choices=("on_demand", "background", "always_on", "manual"),
+        label="OCR Worker 启动方式", group="parsing"
+    ),
     "paddle_ocr_lazy_start": FieldSpec(
         "bool", True, label="OCR Worker 懒启动", group="parsing"
+    ),
+    "paddle_ocr_prewarm_on_start": FieldSpec(
+        "bool", False, label="启动时预热 OCR Worker", group="parsing"
     ),
     "paddle_ocr_idle_timeout_s": FieldSpec(
         "int", 600, 0, 7200, label="OCR Worker 空闲退出（秒，0=不退出）", group="parsing"
@@ -165,15 +270,6 @@ _SPECS: dict[str, FieldSpec] = {
         "int", 30, 0, 1440, label="GPU 模型空闲释放（分钟，0=常驻）", group="model"
     ),
     # ---- 记忆 ----
-    "memory_auto_extract_min_chars": FieldSpec(
-        "int", 400, 50, 5000, label="自动提取记忆的最小回答字数", group="memory"
-    ),
-    "memory_consolidate_threshold": FieldSpec(
-        "int", 10, 2, 500, label="记忆整合触发条数", group="memory"
-    ),
-    "memory_consolidate_interval_hours": FieldSpec(
-        "int", 24, 1, 720, label="记忆整合间隔（小时）", group="memory"
-    ),
     "project_memory_max_chars": FieldSpec(
         "int", 2600, 500, 20000, label="项目记忆注入上限（字符）", group="memory"
     ),
@@ -183,9 +279,6 @@ _SPECS: dict[str, FieldSpec] = {
     # ---- 技能与工具 ----
     "skills_enabled": FieldSpec(
         "bool", True, label="技能总开关", group="skills"
-    ),
-    "skills_index_max_chars": FieldSpec(
-        "int", 12000, 2000, 100000, label="技能索引字符预算", group="skills"
     ),
     "skills_full_view_max_chars": FieldSpec(
         "int", 24000, 4000, 200000, label="技能全文返回上限", group="skills"
@@ -202,7 +295,22 @@ _SPECS: dict[str, FieldSpec] = {
     "advanced_tools_enabled": FieldSpec(
         "bool", True, label="受控执行工具（文件/命令）", group="tools"
     ),
+    # ---- 可选扩展能力（P1）：关闭后核心不依赖这些重组件 ----
+    "knowledge_base_enabled": FieldSpec(
+        "bool", False, label="知识库扩展（OpenSearch + 嵌入/重排）", group="tools"
+    ),
+    "ocr_enabled": FieldSpec(
+        "bool", False, label="OCR 扫描件解析扩展", group="tools"
+    ),
     "mcp_enabled": FieldSpec("bool", True, label="MCP 工具接入", group="tools"),
+    "mcp_output_max_chars": FieldSpec(
+        "int",
+        2500,
+        500,
+        20000,
+        label="MCP 单次输出上限（字符）",
+        group="tools",
+    ),
     "skill_sandbox_enabled": FieldSpec(
         "bool", False, label="技能沙箱执行", group="tools"
     ),
@@ -221,13 +329,19 @@ _SPECS: dict[str, FieldSpec] = {
     # ---- 审批 ----
     "tool_permission_mode": FieldSpec(
         "enum",
-        "ask",
-        choices=("ask", "acceptedits", "allow"),
-        label="敏感操作确认模式",
+        "auto",
+        choices=("manual", "auto", "readonly", "bypass"),
+        label="权限模式",
         group="permission",
     ),
     "permission_timeout": FieldSpec(
         "int", 0, 0, 3600, label="确认超时（秒，0=无限等待）", group="permission"
+    ),
+    "permission_strict_mode": FieldSpec(
+        "bool",
+        False,
+        label="严格档（工作区信任 + 文件隔离）",
+        group="permission",
     ),
     "command_sandbox": FieldSpec(
         "enum", "subprocess", choices=("subprocess", "docker"), label="命令执行环境", group="permission"
@@ -235,20 +349,228 @@ _SPECS: dict[str, FieldSpec] = {
     "sandbox_auto_allow": FieldSpec(
         "bool", False, label="沙箱内命令免确认", group="permission"
     ),
+    # Docker 沙箱增强（Phase 3 可选）：持久容器复用 + 协作式出网代理
+    "sandbox_container_mode": FieldSpec(
+        "enum",
+        "ephemeral",
+        choices=("ephemeral", "persistent"),
+        label="Docker 容器模式",
+        group="permission",
+    ),
+    "sandbox_network": FieldSpec(
+        "enum",
+        "none",
+        choices=("none", "proxy"),
+        label="Docker 沙箱网络",
+        group="permission",
+    ),
+    "sandbox_egress_proxy": FieldSpec(
+        "str", "", label="Docker 沙箱出网代理", group="permission"
+    ),
+    "sandbox_container_idle_minutes": FieldSpec(
+        "int", 30, 0, 1440, label="持久容器空闲回收（分钟）", group="permission"
+    ),
+    # 密钥存储位置（Phase 3 可选）：db=数据库明文（默认）/ os=OS 凭据库（DPAPI/keyring）
+    "credential_store_mode": FieldSpec(
+        "enum",
+        "db",
+        choices=("db", "os"),
+        label="密钥存储位置",
+        group="permission",
+    ),
+    # C1：网页剪藏内网开关（回环/link-local/metadata 永远拒绝；RFC1918 私网默认拒绝）
+    "webclip_allow_private": FieldSpec(
+        "bool", False, label="允许网页剪藏访问内网", group="permission"
+    ),
+    # 权限分类器（Phase 3 §3.5；2026-12-28 起默认开启）：auto 模式下由分类器接管
+    # 原本要 ask 的日常拦截（日常档：受保护路径/对外副作用/系统目录与持久化/未信任只读 MCP/
+    # 其余 host 命令 T2；严格档仅 T2 命令）；没有可用模型配置时视同未启用。
+    # 模型槽空=跟随当前对话供应商默认模型
+    "permission_classifier_enabled": FieldSpec(
+        "bool", True, label="权限分类器（auto 辅助，默认开启）", group="permission"
+    ),
+    "permission_classifier_model": FieldSpec(
+        "str", "", label="权限分类器模型", group="model", recommended=""
+    ),
     # ---- 联网搜索 ----
     "web_search_provider": FieldSpec(
         "enum",
         "duckduckgo",
-        choices=("duckduckgo", "searxng", "tavily", "off"),
+        choices=("duckduckgo", "searxng", "tavily", "exa", "off"),
         label="搜索供应商",
         group="web",
     ),
     "web_search_max_results": FieldSpec(
         "int", 6, 1, 20, label="单次搜索结果条数", group="web"
     ),
+    "web_search_provider_chain": FieldSpec(
+        "str",
+        "exa,searxng,duckduckgo",
+        label="搜索降级链（逗号/箭头分隔）",
+        group="web",
+    ),
+    "web_search_language": FieldSpec(
+        "enum",
+        "auto",
+        choices=("auto", "zh-CN", "en-US"),
+        label="检索语言（auto=按查询检测）",
+        group="web",
+    ),
+    "web_search_snippet_budget": FieldSpec(
+        "int", 2200, 500, 8000, label="单次摘要总预算（字符）", group="web"
+    ),
+    "web_search_max_per_domain": FieldSpec(
+        "int", 2, 1, 5, label="单域最多保留条数", group="web"
+    ),
+    "web_search_domain_rules": FieldSpec(
+        "str", "", label="自定义来源域名可信度（JSON）", group="web"
+    ),
+    # ---- 存储保留（天，0=不自动清理；每日后台执行一次）----
+    "retention_traces_days": FieldSpec(
+        "int", 30, 0, 3650, label="运行轨迹保留（天，0=不清理）", group="maintenance"
+    ),
+    "retention_ocr_cache_days": FieldSpec(
+        "int", 30, 0, 3650, label="OCR 页缓存保留（天，0=不清理）", group="maintenance"
+    ),
+    "retention_agent_runs_days": FieldSpec(
+        "int", 90, 0, 3650, label="运行记录保留（天，0=不清理）", group="maintenance"
+    ),
+    "retention_conversations_days": FieldSpec(
+        "int", 0, 0, 3650, label="会话保留（天，0=不清理）", group="maintenance"
+    ),
+    # ---- 成本护栏（与用量面板同一套估算口径）----
+    "cost_budget_monthly_cny": FieldSpec(
+        "float", 0.0, 0.0, 1000000.0, label="月度成本预算（元，0=关闭）", group="cost"
+    ),
+    "cost_warn_ratio": FieldSpec(
+        "float", 0.8, 0.1, 1.0, label="成本预警比例（0.8=80%）", group="cost"
+    ),
+    "cost_guard_action": FieldSpec(
+        "enum", "warn", choices=("warn", "block"), label="超预算动作", group="cost"
+    ),
     # ---- 视觉 ----
     "main_model_vision": FieldSpec(
         "bool", False, label="主模型原生支持视觉", group="vision"
+    ),
+    # ---- 扩展官方源 / 镜像 / 目录签名（2026-12-17）----
+    "extension_catalog_url": FieldSpec(
+        "str", "", label="远程扩展目录 URL", group="extensions"
+    ),
+    "extension_catalog_public_key": FieldSpec(
+        "str",
+        "",
+        label="扩展目录验签公钥（Ed25519，base64 或 PEM）",
+        group="extensions",
+    ),
+    "provisioning_opensearch_url": FieldSpec(
+        "str",
+        "https://artifacts.opensearch.org/releases/bundle/opensearch/3.5.0/opensearch-3.5.0-windows-x64.zip",
+        label="OpenSearch 官方发行包 URL",
+        group="extensions",
+    ),
+    "provisioning_python_url": FieldSpec(
+        "str",
+        "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+        label="独立 Python 运行时下载 URL",
+        group="extensions",
+    ),
+    "provisioning_pip_index_url": FieldSpec(
+        "str",
+        "https://pypi.org/simple",
+        label="PyPI 镜像（pip --index-url）",
+        group="extensions",
+    ),
+    "provisioning_paddle_index_url": FieldSpec(
+        "str",
+        "https://www.paddlepaddle.org.cn/packages/stable/cpu/",
+        label="PaddlePaddle CPU 源",
+        group="extensions",
+    ),
+    "provisioning_torch_index_url": FieldSpec(
+        "str",
+        "https://download.pytorch.org/whl/cpu",
+        label="PyTorch CPU 源",
+        group="extensions",
+    ),
+    "provisioning_model_sources": FieldSpec(
+        "str",
+        "modelscope,huggingface",
+        label="BGE 模型下载源顺序（逗号分隔）",
+        group="extensions",
+    ),
+    "provisioning_hf_endpoint": FieldSpec(
+        "str",
+        "https://huggingface.co",
+        label="HuggingFace 端点",
+        group="extensions",
+    ),
+    "provisioning_modelscope_endpoint": FieldSpec(
+        "str",
+        "https://modelscope.cn",
+        label="ModelScope 端点",
+        group="extensions",
+    ),
+    "provisioning_paddle_model_source": FieldSpec(
+        "enum",
+        "bos",
+        choices=("bos", "modelscope", "huggingface"),
+        label="Paddle 模型下载源",
+        group="extensions",
+    ),
+    # ---- 认知库与学习闭环 V2（2026-12-25，18 键：15 learning_* + 3 cognition_*）----
+    "cognition_enabled": FieldSpec(
+        "bool", True, label="个人认知库（读/注入总开关）", group="memory"
+    ),
+    "cognition_index_max_chars": FieldSpec(
+        "int", 18000, 2000, 30000, label="认知索引注入预算（字符）", group="memory"
+    ),
+    "cognition_semantic_fallback": FieldSpec(
+        "bool", False, label="memory_read 语义兜底（默认关）", group="memory"
+    ),
+    "learning_enabled": FieldSpec(
+        "bool", True, label="学习写入总开关", group="memory"
+    ),
+    "learning_review_enabled": FieldSpec(
+        "bool", True, label="系统兜底复盘开关", group="memory"
+    ),
+    "learning_review_on_task_end": FieldSpec(
+        "bool", True, label="任务周期结束触发复盘", group="memory"
+    ),
+    "learning_review_on_session_idle": FieldSpec(
+        "bool", True, label="会话空闲触发复盘", group="memory"
+    ),
+    "learning_review_idle_minutes": FieldSpec(
+        "int", 30, 5, 1440, label="会话空闲多久算可复盘（分钟）", group="memory"
+    ),
+    "learning_review_min_new_messages": FieldSpec(
+        "int", 2, 1, 50, label="空闲复盘最少新增消息数", group="memory"
+    ),
+    "learning_review_max_per_day": FieldSpec(
+        "int", 10, 0, 500, label="每日复盘上限（0=不限）", group="memory"
+    ),
+    "learning_manual_cooldown_minutes": FieldSpec(
+        "int", 5, 0, 1440, label="手动复盘冷却（分钟，0=不限）", group="memory"
+    ),
+    "learning_auto_save_memory": FieldSpec(
+        "bool", True, label="学习自动落盘/生效（可撤销）", group="memory"
+    ),
+    "learning_auto_enable_skills": FieldSpec(
+        "bool", False, label="正向反馈新技能自动启用（默认关）", group="memory"
+    ),
+    "learning_auto_save_knowledge": FieldSpec(
+        "bool", False, label="笔记类学习自动落盘", group="memory"
+    ),
+    "learning_review_days": FieldSpec(
+        "int", 180, 0, 3650, label="记忆/经验/方法复核周期（天）", group="memory"
+    ),
+    "learning_preference_review_days": FieldSpec(
+        "int", 365, 0, 3650, label="偏好复核周期（天）", group="memory"
+    ),
+    "learning_retention_days": FieldSpec(
+        "int", 180, 0, 3650, label="学习记录保留天数（0=不清理）", group="memory"
+    ),
+    "learning_skill_digest_enabled": FieldSpec(
+        "bool", False, label="新/变更启用技能自动消化（默认关）", group="memory"
     ),
 }
 
@@ -260,6 +582,7 @@ _EDITABLE_LEGACY = {
     "deepseek_base_url",
     "deepseek_model",
     "agent_title_model",
+    "kb_auto_meta_model",
     "chat_temperature",
     "main_model_vision",
     # 知识库数据目录（可在知识库管理页修改，改动即时生效并持久化）
@@ -278,6 +601,7 @@ _EDITABLE_LEGACY = {
     "web_search_provider",
     "web_search_max_results",
     "tavily_api_key",
+    "exa_api_key",
     "searxng_base_url",
     "searxng_engines",
     # 技能总开关
@@ -301,10 +625,7 @@ _EDITABLE_LEGACY = {
     "vision_max_images",
     "history_max_messages",
     "history_max_tokens",
-    "memory_auto_extract_min_chars",
     "project_memory_max_chars",
-    "memory_consolidate_threshold",
-    "memory_consolidate_interval_hours",
     "checkpoint_keep_per_thread",
     "verify_command",
     "verify_auto_detect",
@@ -332,6 +653,11 @@ _EDITABLE_LEGACY = {
     "reranker_api_base_url",
     "reranker_api_key",
     "reranker_api_model",
+    # 多模型多索引（2026-12）：模型条目列表 + 当前选中项（列表为空时回退旧键）
+    "embedding_models",
+    "active_embedding_model",
+    "reranker_models",
+    "active_reranker_model",
 }
 
 # 无需类型校验的普通键（字符串 / 密钥 / 路径 / 供应商列表）= 历史全集 − 类型化键
@@ -365,13 +691,38 @@ _BOOL_KEYS = {key for key, spec in _SPECS.items() if spec.kind == "bool"}
 _ENUM_KEYS = {
     key: spec.choices for key, spec in _SPECS.items() if spec.kind == "enum"
 }
+_STR_KEYS = {key for key, spec in _SPECS.items() if spec.kind == "str"}
+_MAX_STR_SPEC_LEN = 2048
+
+
+def _hash_secret_key(key: str) -> bool:
+    """密钥类键：schema 不暴露默认值/推荐值（避免把历史默认密钥打给前端）。"""
+    lowered = key.lower()
+    return lowered.endswith("api_key") or any(
+        word in lowered for word in ("secret", "password", "token")
+    )
+
+
+def _plain_defaults(key: str):
+    """普通键的默认/推荐值（来自 Settings 默认构造；密钥/敏感值返回 None）。"""
+    if _hash_secret_key(key):
+        return None
+    try:
+        from .config import Settings
+
+        value = getattr(Settings(), key, None)
+        if isinstance(value, Path):
+            return str(value)
+        return value
+    except Exception:  # noqa: BLE001 - schema 只是展示辅助，读取失败返回 None
+        return None
 
 
 def editable_schema() -> list[dict]:
     """可调项元数据（供设置页渲染表单；新增一项只需改 _SPECS）。
 
-    只暴露"填写辅助"信息，不含任何敏感值——密钥类键在 _PLAIN_KEYS 里，
-    这里不带 default，避免 schema 端点泄露。
+    只暴露"填写辅助"信息，不含任何敏感值——密钥类键的 default/recommended
+    恒为 None，避免 schema 端点泄露。
     """
     rows: list[dict] = []
     for key, spec in _SPECS.items():
@@ -380,6 +731,9 @@ def editable_schema() -> list[dict]:
                 "key": key,
                 "kind": spec.kind,
                 "default": spec.default,
+                "recommended": (
+                    spec.recommended if spec.recommended is not None else spec.default
+                ),
                 "lo": spec.lo,
                 "hi": spec.hi,
                 "choices": list(spec.choices),
@@ -388,11 +742,13 @@ def editable_schema() -> list[dict]:
             }
         )
     for key in sorted(_PLAIN_KEYS):
+        fallback = _plain_defaults(key)
         rows.append(
             {
                 "key": key,
                 "kind": "str",
-                "default": None,
+                "default": fallback,
+                "recommended": fallback,
                 "lo": None,
                 "hi": None,
                 "choices": [],
@@ -436,6 +792,46 @@ def _apply_data_dir_override(settings, value) -> None:
         logger.warning("应用 data_dir 覆盖失败（%s）：%s", value, exc)
 
 
+# 学习闭环 V2 退役的可编辑旧键（§9.1 / P1-4）：load_overrides 幂等清理并迁移
+RETIRED_OVERRIDE_KEYS = (
+    "skills_index_max_chars",
+    "memory_auto_extract_min_chars",
+    "memory_consolidate_interval_hours",
+    "memory_consolidate_threshold",
+    "memory_index_enabled",
+    "memory_index_max_lines",
+    "memory_index_summary_chars",
+    "memory_read_max_ids",
+    "memory_recall_enabled",
+    "agent_memory_model",
+)
+
+
+def _cleanup_retired_overrides(data: dict) -> tuple[dict, list[str]]:
+    """幂等清理退役键：skills_index_max_chars → cognition_index_max_chars=max(旧值,2000)。"""
+    removed: list[str] = []
+    if "skills_index_max_chars" in data:
+        raw_budget = data.pop("skills_index_max_chars")
+        removed.append("skills_index_max_chars")
+        try:
+            old_value = int(float(raw_budget))
+        except (TypeError, ValueError):
+            old_value = None
+        if old_value is not None and "cognition_index_max_chars" not in data:
+            data["cognition_index_max_chars"] = max(2000, min(30000, old_value))
+            logger.info(
+                "运行时设置迁移：skills_index_max_chars=%s → cognition_index_max_chars=%s",
+                raw_budget,
+                data["cognition_index_max_chars"],
+            )
+    for key in RETIRED_OVERRIDE_KEYS:
+        if key in data:
+            data.pop(key, None)
+            if key not in removed:
+                removed.append(key)
+    return data, removed
+
+
 def load_overrides(db) -> dict:
     """从数据库加载覆盖值（启动时 / 保存后调用）。"""
     global _overrides
@@ -450,14 +846,59 @@ def load_overrides(db) -> dict:
                 data = parsed
         except Exception as exc:
             logger.warning("runtime_overrides 解析失败：%s", exc)
+    data, _removed_retired = _cleanup_retired_overrides(data)
+    if _removed_retired:
+        logger.info("运行时设置清理退役键：%s", ", ".join(_removed_retired))
+    # 权限模型 v2（Phase 1）：旧模式值读取层兼容映射（ask→manual / acceptedits→auto /
+    # allow→bypass）；落库值保持原样，下次保存写回新值。
+    if "tool_permission_mode" in data:
+        try:
+            from .permission.capabilities import normalize_permission_mode
+
+            data["tool_permission_mode"] = normalize_permission_mode(
+                data.get("tool_permission_mode")
+            )
+        except Exception:  # noqa: BLE001
+            data.pop("tool_permission_mode", None)
+    # 密钥引用解码：DB 里 credential_store_mode=os 时存的是 __os_secret__:<name> 引用，
+    # 进程内始终持有明文（与改造前调用方读取语义一致）。
+    try:
+        from . import secret_store
+
+        data = secret_store.decode_overrides(db, data)
+    except Exception as exc:  # noqa: BLE001 - 解密失败保持原值，不阻断启动
+        logger.warning("运行时设置密钥解码失败：%s", exc)
     with _lock:
         _overrides = data
+    if _removed_retired:
+        try:
+            _persist_overrides(db, data)
+        except Exception as exc:  # noqa: BLE001 - 清理写回失败不阻断启动
+            logger.warning("退役设置键写回失败：%s", exc)
     # 重启后恢复 data_dir：直接改 settings 单例（RAGService 读属性不走 effective）
     if data.get("data_dir"):
         from .config import get_settings  # 本模块此前漏了这个 import（仅 data_dir 路径触发）
 
         _apply_data_dir_override(get_settings(), data["data_dir"])
     return data
+
+
+def _persist_overrides(db, data: dict) -> None:
+    """写 runtime_overrides：credential_store_mode=os 时密钥加密进 OS 凭据库、库里只留引用。"""
+    from .db import repository as repo
+
+    mode = str(data.get("credential_store_mode") or "db").strip().lower()
+    try:
+        from . import secret_store
+
+        if mode == "os" and secret_store.backend_available():
+            payload = secret_store.encode_overrides(db, data)
+        else:
+            payload = secret_store.decode_overrides(db, data)
+    except Exception as exc:  # noqa: BLE001 - 凭据库异常时退回明文，不阻断设置保存
+        logger.warning("密钥存储处理失败（按明文保存）：%s", exc)
+        payload = data
+    repo.set_meta(db, "runtime_overrides", json.dumps(payload, ensure_ascii=False))
 
 
 def get_overrides() -> dict:
@@ -481,6 +922,15 @@ def save_overrides(db, updates: dict, settings=None) -> dict:
             if isinstance(value, list):
                 clean[key] = _validate_providers(value, settings=settings)
             continue
+        if key in ("embedding_models", "reranker_models"):
+            if isinstance(value, list):
+                clean[key] = _validate_model_entries(
+                    value, "embedding" if key == "embedding_models" else "reranker"
+                )
+            continue
+        if key in ("active_embedding_model", "active_reranker_model"):
+            clean[key] = str(value).strip()
+            continue
         if key == "data_dir":
             # 路径校验 + 即时同步到 settings 单例（RAGService 读属性不走 effective）
             _apply_data_dir_override(settings, value)
@@ -490,6 +940,18 @@ def save_overrides(db, updates: dict, settings=None) -> dict:
                 else Path(str(value)).expanduser().resolve()
             )
             continue
+        if key == "tool_workspace":
+            # 工作区根校验（C5）：拒绝盘根/用户主目录/系统目录；坏值跳过（不拖垮整批）
+            value = str(value).strip()
+            if value:
+                from .permission.paths import forbidden_workspace_root_reason
+
+                reason = forbidden_workspace_root_reason(value)
+                if reason:
+                    logger.warning("拒绝保存工作区 %s（%s）", value, reason)
+                    continue
+            clean[key] = value
+            continue
         if key in ("active_chat_provider", "active_vision_provider"):
             clean[key] = str(value).strip()
             continue
@@ -497,8 +959,43 @@ def save_overrides(db, updates: dict, settings=None) -> dict:
             value = str(value).strip()
             if not value:
                 continue  # 空串表示不修改
+        elif key == "sandbox_egress_proxy":
+            if not isinstance(value, str):
+                continue
+            value = value.strip()
+            if value:
+                from .tools_extra.docker_sandbox import validate_proxy_url
+
+                if not validate_proxy_url(value):
+                    logger.warning("拒绝保存无效的沙箱出网代理地址：%s", value[:80])
+                    continue
+        elif key == "credential_store_mode":
+            value = str(value).strip().lower()
+            if value not in ("db", "os"):
+                continue
+            if value == "os":
+                from . import secret_store
+
+                if not secret_store.backend_available():
+                    logger.warning("当前平台没有可用的 OS 凭据库，忽略 credential_store_mode=os")
+                    continue
+        elif key in _STR_KEYS:
+            if not isinstance(value, str):
+                continue  # 非字符串：跳过该键（不拖垮整批保存）
+            value = value.strip()
+            if len(value) > _MAX_STR_SPEC_LEN:
+                continue
         elif key in _ENUM_KEYS:
             value = str(value).strip()
+            if key == "tool_permission_mode":
+                # 旧值兼容映射（ask→manual、acceptedits→auto、allow→bypass），
+                # 保存层规范化后写回新值；无法识别的值跳过该键（不拖垮整批）。
+                from .permission.capabilities import MODE_ALIASES
+
+                alias = MODE_ALIASES.get(value.lower())
+                if alias is None:
+                    continue
+                value = alias
             if value not in _ENUM_KEYS[key]:
                 continue  # 非法枚举：跳过该键（不拖垮整批保存）
         elif key in _INT_RANGES:
@@ -517,13 +1014,90 @@ def save_overrides(db, updates: dict, settings=None) -> dict:
             value = bool(value)
         clean[key] = value
 
+    # OCR 启动方式与旧开关保持一致（旧读点仍可能读这两个键）
+    if "paddle_ocr_start_mode" in clean:
+        mode = clean["paddle_ocr_start_mode"]
+        clean["paddle_ocr_lazy_start"] = mode != "manual"
+        clean["paddle_ocr_prewarm_on_start"] = mode in ("background", "always_on")
+
+    # 用户切回 auto：重置分类器阻断回退（该会话暂停 auto → 恢复可用）
+    if clean.get("tool_permission_mode") == "auto":
+        try:
+            from .permission.classifier import reset_classifier_blocks
+
+            reset_classifier_blocks()
+        except Exception:  # noqa: BLE001
+            pass
+
     with _lock:
         _overrides.update(clean)
         _sync_legacy_to_providers(set(clean))
         _fix_active_provider_ids()
+        _fix_active_model_ids()
         merged = dict(_overrides)
-    repo.set_meta(db, "runtime_overrides", json.dumps(merged, ensure_ascii=False))
+    if clean.get("credential_store_mode") == "db":
+        # 从 OS 凭据库切回数据库：先把库里仍为引用的密钥（含 MCP）解回明文并清理密文
+        try:
+            from . import secret_store
+
+            secret_store.migrate_to_db(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("密钥迁回数据库失败：%s", exc)
+    _persist_overrides(db, merged)
+    if str(merged.get("credential_store_mode") or "db") == "os":
+        # 删除供应商/模型/密钥后清理不再被引用的密文条目
+        try:
+            from . import secret_store
+
+            secret_store.gc_orphans(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("清理 OS 凭据库孤立密文失败：%s", exc)
+    if clean.get("credential_store_mode") == "os":
+        # 切到 OS 凭据库时把 MCP 服务器配置里的明文密钥一并迁移
+        try:
+            from . import secret_store
+
+            secret_store.migrate_mcp_to_os(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("MCP 密钥迁移到 OS 凭据库失败：%s", exc)
     return merged
+
+
+def clear_overrides(db, keys: list[str] | None = None, settings=None) -> dict:
+    """清除运行时覆盖（恢复默认设置）：keys=None 清空全部；否则只清指定键。
+
+    只清 DB 覆盖值，环境变量/.env 默认配置不受影响；data_dir 被清除时同步
+    恢复 settings 单例默认值。
+    """
+    from .db import repository as repo
+
+    with _lock:
+        current = dict(_overrides)
+    if keys is None:
+        remaining: dict = {}
+    else:
+        drop = {str(k) for k in keys}
+        remaining = {k: v for k, v in current.items() if k not in drop}
+    cleared = sorted(set(current) - set(remaining))
+    with _lock:
+        _overrides.clear()
+        _overrides.update(remaining)
+    if "credential_store_mode" in cleared:
+        try:
+            from . import secret_store
+
+            secret_store.migrate_to_db(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("清除密钥存储模式时迁回数据库失败：%s", exc)
+    _persist_overrides(db, remaining)
+    if "data_dir" in cleared and settings is not None:
+        try:
+            from .config import Settings as _DefaultSettings
+
+            _apply_data_dir_override(settings, _DefaultSettings().data_dir)
+        except Exception as exc:  # noqa: BLE001 - 恢复默认路径失败不影响清除
+            logger.warning("恢复默认 data_dir 失败：%s", exc)
+    return {"cleared": cleared, "overrides": remaining}
 
 
 # 自定义请求头的约束：名字按 RFC 7230 token 字符集；这些头由传输层管理，
@@ -635,6 +1209,45 @@ def _validate_providers(value, settings=None) -> list[dict]:
                     entry["max_tokens"] = max(256, min(200000, n))
             except (TypeError, ValueError):
                 pass
+        # 视觉能力声明（supports_vision / vision_models）。
+        # 2026-12 修：此前清洗白名单遗漏这两个字段，保存一次设置就静默丢失，
+        # provider_vision_capability 永远读不到声明（视觉判定只剩全局兜底）。
+        if raw.get("supports_vision") is not None:
+            entry["supports_vision"] = bool(raw.get("supports_vision"))
+        vision_models = [
+            str(m).strip()
+            for m in (raw.get("vision_models") or [])
+            if str(m).strip()
+        ]
+        if vision_models:
+            entry["vision_models"] = vision_models[:50]
+        # 上下文窗口声明：context_window = 接口级默认（tokens），
+        # model_context_windows = {模型通配符: 窗口}，按当前模型名 fnmatch 优先匹配。
+        cw = raw.get("context_window")
+        if cw is not None and str(cw).strip() != "":
+            try:
+                n = int(cw)
+                if n > 0:
+                    entry["context_window"] = max(2048, min(10_000_000, n))
+            except (TypeError, ValueError):
+                pass
+        mcw = raw.get("model_context_windows")
+        if isinstance(mcw, dict):
+            windows: dict[str, int] = {}
+            for pattern, val in mcw.items():
+                pat = str(pattern).strip()
+                if not pat or len(pat) > 120:
+                    continue
+                try:
+                    n = int(val)
+                except (TypeError, ValueError):
+                    continue
+                if n > 0:
+                    windows[pat] = max(2048, min(10_000_000, n))
+                if len(windows) >= 20:
+                    break
+            if windows:
+                entry["model_context_windows"] = windows
         headers = _clean_headers(raw.get("headers"))
         if headers:
             # 敏感头值的 "****" 掩码还原：与 api_key 同约定，只认同 id 的旧值；
@@ -739,6 +1352,74 @@ def effective_or(settings, key: str, fallback):
         return overrides[key]
     value = getattr(settings, key, None)
     return fallback if value is None else value
+
+
+# 辅助模型调用点 -> runtime_config 键（空值 = 跟随当前对话供应商默认模型）。
+TASK_MODEL_KEYS: dict[str, str] = {
+    "title": "agent_title_model",
+    "summary": "agent_summary_model",
+    "suggestion": "agent_suggestion_model",
+    "rewrite": "rag_rewrite_model",
+    "ai_meta": "kb_auto_meta_model",
+    "classifier": "permission_classifier_model",
+}
+
+
+def resolve_task_model_name(settings, key: str, cfg: dict | None = None) -> str:
+    """解析任务模型名：空 = 供应商默认模型；不在当前供应商模型列表时回退默认模型。
+
+    防止切换供应商后遗留的旧模型名（例如 OpenCode Go 上不存在的
+    deepseek-v4-flash）让标题/摘要/记忆等全部辅助调用 400。
+    返回空串时由 build_chat_model 的默认兜底处理（正常总有 cfg.model）。
+    """
+    provider = cfg if cfg is not None else (chat_provider_config(settings) or {})
+    default_model = str(provider.get("model") or "").strip()
+    wanted = str(effective(settings, key) or "").strip()
+    if not wanted:
+        return default_model
+    models = [
+        str(model).strip()
+        for model in (provider.get("models") or [])
+        if str(model).strip()
+    ]
+    if models and wanted not in models:
+        logger.warning(
+            "任务模型 %s=%s 不在当前对话供应商模型列表 %s 中，已回退默认模型 %s",
+            key,
+            wanted,
+            models[:20],
+            default_model or "(空)",
+        )
+        return default_model
+    return wanted
+
+
+OCR_START_MODES = ("on_demand", "background", "always_on", "manual")
+
+
+def resolve_ocr_start_mode(settings) -> str:
+    """OCR Worker 启动方式（2026-12-17）。
+
+    - on_demand（默认）：首次需要 OCR 时启动 Worker 并预热模型，空闲自动退出；
+    - background：应用启动、界面与知识库就绪后后台预热一次；空闲退出后按需拉起；
+    - always_on：随应用启动并常驻（空闲不退出，异常退出由 Supervisor 拉起）；
+    - manual：不自动拉起，由用户/外部管理 Worker。
+
+    新键 ``paddle_ocr_start_mode`` 为非默认值时直接生效；为默认值或缺省时
+    兼容旧版两个开关（旧 DB 覆盖 prewarm=True → background，lazy=False → manual）。
+    """
+    raw = str(
+        effective_or(settings, "paddle_ocr_start_mode", "") or ""
+    ).strip().lower()
+    if raw in OCR_START_MODES and raw != "on_demand":
+        return raw
+    prewarm = bool(effective_or(settings, "paddle_ocr_prewarm_on_start", False))
+    lazy = bool(effective_or(settings, "paddle_ocr_lazy_start", True))
+    if prewarm:
+        return "background"
+    if not lazy:
+        return "manual"
+    return "on_demand"
 
 
 # ---------------- 供应商 API 格式（OpenAI 兼容 / Anthropic 兼容） ----------------
@@ -1083,7 +1764,7 @@ def build_chat_model(
         **_clean_headers(cfg.get("headers")),
     }
     model_name = model or cfg.get("model") or "deepseek-v4-flash"
-    temp = temperature if temperature is not None else 0.5
+    temp = temperature if temperature is not None else 0.6
     if fmt == "anthropic":
         temp = min(temp, 1.0)  # Anthropic 协议温度上界是 1，超界直接 400
         kwargs: dict = dict(
@@ -1261,6 +1942,274 @@ def provider_vision_capability(cfg: dict | None) -> bool | None:
     if flag is True:
         return True
     return None
+
+
+def provider_context_window(cfg: dict | None) -> int | None:
+    """供应商声明的上下文窗口（tokens）；未声明返回 None。
+
+    优先级：model_context_windows 按当前模型名通配符匹配 > context_window
+    接口级默认。声明值让上下文预算摆脱"按模型名猜（[1m] 后缀/128K）"。
+    """
+    if not cfg:
+        return None
+    model = str(cfg.get("model") or "").strip()
+    windows = cfg.get("model_context_windows")
+    if model and isinstance(windows, dict):
+        from fnmatch import fnmatchcase
+
+        for pattern, value in windows.items():
+            try:
+                n = int(value)
+            except (TypeError, ValueError):
+                continue
+            if n > 0 and fnmatchcase(model, str(pattern)):
+                return n
+    try:
+        default = int(cfg.get("context_window") or 0)
+    except (TypeError, ValueError):
+        default = 0
+    return default if default > 0 else None
+
+
+# ============================================================
+# Embedding / Reranker 多模型（2026-12，多模型多索引切换）
+# ------------------------------------------------------------
+# embedding_models / reranker_models：模型条目列表（仿 providers + active id）；
+# active_embedding_model / active_reranker_model：当前选择的条目 id。
+# 列表为空时按旧的 embedding_* / reranker_* 键合成一个隐式 "legacy" 条目，
+# 行为与改造前完全一致（索引命名、别名迁移都从这里取模型身份）。
+# ============================================================
+
+_MODEL_SLUG_RE = re.compile(r"[^0-9a-zA-Z]+")
+_MAX_MODEL_ENTRIES = 50
+
+
+def _model_slug(text: str) -> str:
+    return _MODEL_SLUG_RE.sub("_", str(text or "")).strip("_").lower() or "model"
+
+
+def default_embedding_model_dir(settings) -> Path:
+    """默认本地 embedding 目录：显式 EMBEDDING_MODEL_DIR env > 知识库扩展声明 > settings 默认。"""
+    env_value = str(os.environ.get("EMBEDDING_MODEL_DIR", "") or "").strip()
+    if env_value:
+        return Path(env_value).expanduser()
+    try:
+        from .extensions import extension_model_dir
+
+        ext_dir = extension_model_dir("knowledge_base", "embedding_model_dir", settings=settings)
+        if ext_dir is not None and ext_dir.is_dir():
+            return ext_dir
+    except Exception:  # noqa: BLE001 - 扩展解析失败回退设置
+        pass
+    return Path(getattr(settings, "embedding_model_dir", "") or "")
+
+
+def default_reranker_cache_dir(settings) -> Path:
+    """默认 reranker 缓存目录：显式 RERANKER_CACHE_DIR env > 知识库扩展声明 > settings 默认。"""
+    env_value = str(os.environ.get("RERANKER_CACHE_DIR", "") or "").strip()
+    if env_value:
+        return Path(env_value).expanduser()
+    try:
+        from .extensions import extension_model_dir
+
+        ext_dir = extension_model_dir("knowledge_base", "reranker_cache_dir", settings=settings)
+        if ext_dir is not None and ext_dir.is_dir():
+            return ext_dir
+    except Exception:  # noqa: BLE001 - 扩展解析失败回退设置
+        pass
+    return Path(getattr(settings, "reranker_cache_dir", "") or "")
+
+
+def _legacy_embedding_entry(settings) -> dict:
+    provider = str(effective(settings, "embedding_provider") or "local")
+    return {
+        "id": "legacy",
+        "name": "当前配置",
+        "provider": provider if provider in ("local", "api") else "local",
+        "model_dir": str(default_embedding_model_dir(settings) or ""),
+        "base_url": str(effective(settings, "embedding_api_base_url") or ""),
+        "api_key": str(effective(settings, "embedding_api_key") or ""),
+        "model": str(effective(settings, "embedding_api_model") or ""),
+        "_legacy": True,
+    }
+
+
+def _legacy_reranker_entry(settings) -> dict:
+    provider = str(effective(settings, "reranker_provider") or "local")
+    return {
+        "id": "legacy",
+        "name": "当前配置",
+        "provider": provider if provider in ("local", "api") else "local",
+        "model_dir": str(default_reranker_cache_dir(settings) or ""),
+        "base_url": str(effective(settings, "reranker_api_base_url") or ""),
+        "api_key": str(effective(settings, "reranker_api_key") or ""),
+        "model": str(effective(settings, "reranker_api_model") or ""),
+        "_legacy": True,
+    }
+
+
+def _model_entries(settings, key: str, legacy_factory) -> list[dict]:
+    raw = _overrides.get(key)
+    entries = (
+        [dict(e) for e in raw if isinstance(e, dict)]
+        if isinstance(raw, list)
+        else []
+    )
+    return entries or [legacy_factory(settings)]
+
+
+def embedding_model_entries(settings) -> list[dict]:
+    return _model_entries(settings, "embedding_models", _legacy_embedding_entry)
+
+
+def reranker_model_entries(settings) -> list[dict]:
+    return _model_entries(settings, "reranker_models", _legacy_reranker_entry)
+
+
+def _active_entry(settings, entries: list[dict], active_key: str) -> dict:
+    active_id = str(_overrides.get(active_key) or "").strip()
+    for entry in entries:
+        if str(entry.get("id")) == active_id:
+            return entry
+    return entries[0]
+
+
+def active_embedding_entry(settings) -> dict:
+    return _active_entry(
+        settings, embedding_model_entries(settings), "active_embedding_model"
+    )
+
+
+def active_reranker_entry(settings) -> dict:
+    return _active_entry(
+        settings, reranker_model_entries(settings), "active_reranker_model"
+    )
+
+
+def embedding_entry_slug(entry: dict) -> str:
+    """模型身份 slug：进入物理索引名与每个模型的索引别名，必须与旧命名兼容。
+
+    旧规则 = local 取 embedding_model_dir.name / api 取 embedding_api_model；
+    隐式 legacy 条目的 model_dir / model 就是旧键值，因此 slug 与升级前一致。
+    """
+    provider = str(entry.get("provider") or "local")
+    if provider == "api":
+        return _model_slug(str(entry.get("model") or entry.get("name") or "api_embed"))
+    model_dir = str(entry.get("model_dir") or "").strip()
+    if model_dir:
+        return _model_slug(Path(model_dir).name)
+    return _model_slug(str(entry.get("name") or "local_embed"))
+
+
+def embedding_entry_alias(settings, entry: dict) -> str:
+    """该模型对应的逻辑索引别名：{opensearch_index}__{slug}。"""
+    return f"{settings.opensearch_index}__{embedding_entry_slug(entry)}"
+
+
+def embedding_model_identity(settings) -> str:
+    """模型身份指纹（评测检索缓存键用）：provider:slug。"""
+    entry = active_embedding_entry(settings)
+    return f"{entry.get('provider') or 'local'}:{embedding_entry_slug(entry)}"
+
+
+def resolve_embedding_model_dir(settings, entry: dict) -> Path:
+    """条目里的本地模型目录：相对路径按 local_models 根解析。"""
+    fallback = default_embedding_model_dir(settings)
+    raw_text = str(entry.get("model_dir") or "").strip()
+    raw = Path(raw_text or str(fallback)).expanduser()
+    if not raw.is_absolute():
+        raw = fallback.expanduser().parent / raw
+    return raw
+
+
+def resolve_reranker_model_dir(settings, entry: dict) -> Path:
+    fallback = default_reranker_cache_dir(settings)
+    raw_text = str(entry.get("model_dir") or "").strip()
+    raw = Path(raw_text or str(fallback)).expanduser()
+    if not raw.is_absolute():
+        raw = fallback.expanduser().parent / raw
+    return raw
+
+
+def _validate_model_entries(value, kind: str) -> list[dict]:
+    """清洗模型条目列表（**** 开头的 api_key = 未修改，取同 id 旧值）。"""
+    if not isinstance(value, list):
+        return []
+    key = f"{kind}_models"
+    prev = _overrides.get(key)
+    prev_by_id = (
+        {str(e.get("id")): e for e in prev if isinstance(e, dict)}
+        if isinstance(prev, list)
+        else {}
+    )
+    cleaned: list[dict] = []
+    seen: set[str] = set()
+    seen_slugs: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, dict):
+            continue
+        mid = str(raw.get("id") or "").strip()[:60]
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        provider = str(raw.get("provider") or "local").strip().lower()
+        if provider not in ("local", "api"):
+            provider = "local"
+        api_key = str(raw.get("api_key") or "").strip()
+        if api_key.startswith("****"):
+            api_key = str(prev_by_id.get(mid, {}).get("api_key") or "").strip()
+        entry = {
+            "id": mid,
+            "name": str(raw.get("name") or "").strip()[:60] or mid,
+            "provider": provider,
+            "model_dir": str(raw.get("model_dir") or "").strip()[:500],
+            "base_url": str(raw.get("base_url") or "").strip()[:300],
+            "api_key": api_key,
+            "model": str(raw.get("model") or "").strip()[:200],
+        }
+        if kind == "embedding":
+            # 两个条目映射到同一索引别名会互相覆盖：按 slug 去重，只留第一个
+            slug = embedding_entry_slug(entry)
+            if slug in seen_slugs:
+                continue
+            seen_slugs.add(slug)
+        try:
+            dim = int(raw.get("dimension") or 0)
+        except (TypeError, ValueError):
+            dim = 0
+        if dim > 0:
+            entry["dimension"] = min(10000, dim)
+        cleaned.append(entry)
+        if len(cleaned) >= _MAX_MODEL_ENTRIES:
+            break
+    return cleaned
+
+
+def _fix_active_model_ids() -> None:
+    """激活模型必须指向列表中的条目；列表为空/失效时回退第一个。"""
+    for kind in ("embedding", "reranker"):
+        entries = _overrides.get(f"{kind}_models")
+        if not isinstance(entries, list):
+            continue
+        ids = [str(e.get("id")) for e in entries if isinstance(e, dict)]
+        active_key = f"active_{kind}_model"
+        if not ids:
+            _overrides[active_key] = ""
+            continue
+        if _overrides.get(active_key) not in ids:
+            _overrides[active_key] = ids[0]
+
+
+def mask_model_entries(entries) -> list[dict]:
+    """模型条目列表脱敏（GET /settings / 导出用）。"""
+    out: list[dict] = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        item = dict(entry)
+        item["api_key"] = mask_key(entry.get("api_key"))
+        out.append(item)
+    return out
 
 
 def chat_model_supports_vision(settings) -> bool:

@@ -32,6 +32,10 @@ export function providerToPayload(p) {
           .map((m) => m.trim())
           .filter(Boolean)
       : (p.vision_models || [])
+  out.model_context_windows =
+    p._modelWindowsText != null
+      ? parseModelWindowsText(p._modelWindowsText)
+      : (p.model_context_windows || {})
   if (p.supports_vision != null) out.supports_vision = p.supports_vision === true
   out.note = p.note || ''
   if (p.type === 'chat') {
@@ -71,5 +75,28 @@ export function headersToText(headers) {
   if (!headers || typeof headers !== 'object') return ''
   return Object.entries(headers)
     .map(([name, value]) => `${name}: ${value}`)
+    .join('\n')
+}
+
+/** "模型通配符: tokens" 每行一条 → {pattern: window}；坏行跳过 */
+export function parseModelWindowsText(text) {
+  const out = {}
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const m = trimmed.match(/^([^:=]+?)\s*[:=]\s*(\d+)\s*$/)
+    if (!m) continue
+    const pattern = m[1].trim()
+    const n = parseInt(m[2], 10)
+    if (pattern && n > 0) out[pattern] = n
+  }
+  return out
+}
+
+/** {pattern: window} → 多行文本（与 parseModelWindowsText 往返） */
+export function modelWindowsToText(windows) {
+  if (!windows || typeof windows !== 'object') return ''
+  return Object.entries(windows)
+    .map(([pattern, n]) => `${pattern}: ${n}`)
     .join('\n')
 }

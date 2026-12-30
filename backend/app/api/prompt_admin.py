@@ -19,6 +19,7 @@ from ..agent.prompts import (
     FRAGMENTS_BY_KEY,
     compose_system_prompt,
     find_mid_sentence_breaks,
+    kb_inventory_lines,
     lint_fragment_content,
     lint_template_content,
     normalize_mid_sentence_breaks,
@@ -249,7 +250,7 @@ def get_template_version(
     version = repo.get_template_version(db, template_id, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="版本不存在")
-    return repo._template_version_to_dict(version)
+    return repo.template_version_to_dict(version)
 
 
 @templates_router.post("/templates/{template_id}/restore")
@@ -925,9 +926,9 @@ def preview_prompt(
                 entries = [s for s in scanned if s["name"] in enabled]
                 budget = int(
                     effective_or(
-                        settings, "skills_index_max_chars", 12000
+                        settings, "cognition_index_max_chars", 18000
                     )
-                    or 12000
+                    or 18000
                 )
                 index = build_skill_index(entries, budget=budget)
                 skills_catalog = index.text
@@ -945,9 +946,10 @@ def preview_prompt(
     if payload.include_live_context and payload.use_knowledge_base:
         try:
             rag = getattr(agent, "rag", None)
-            documents = rag.list_documents() if rag is not None else []
-            kb_total = len(documents)
-            kb_documents = [item["name"] for item in documents][:30]
+            kb_documents, kb_total, _kb_described = kb_inventory_lines(
+                rag.list_documents() if rag is not None else [],
+                repo.list_document_meta(db),
+            )
         except Exception:
             kb_documents = []
             kb_total = 0

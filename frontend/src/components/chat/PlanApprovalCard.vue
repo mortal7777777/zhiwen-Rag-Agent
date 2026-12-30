@@ -23,6 +23,24 @@
       <div class="plan-approval-hint">
         直接编辑上面的步骤（一行一步）；<b>Enter 或 Ctrl+Enter 确认执行</b>，Esc 取消。
       </div>
+      <!-- 计划确认权限包（Phase 2）：仅本次计划执行段生效，不改变全局权限模式 -->
+      <div v-if="showBundle" class="plan-bundle">
+        <el-checkbox
+          :model-value="approval.bundle !== false"
+          size="small"
+          @update:model-value="onBundle"
+        >
+          同时授予本次计划权限包（仅本次计划执行段）
+        </el-checkbox>
+        <div v-if="approval.bundleDescription" class="plan-bundle-desc">
+          {{ approval.bundleDescription }}
+        </div>
+        <div class="plan-bundle-list">
+          <span v-for="item in approval.bundlePreview" :key="item" class="plan-bundle-item">
+            {{ item }}
+          </span>
+        </div>
+      </div>
       <div class="plan-approval-actions">
         <el-button
           type="primary"
@@ -56,6 +74,7 @@
  * 样式：`.plan-approval-*`/`.plan-head` 随组件一起搬过来；步骤清单用共享的
  * `PlanSteps` 组件（样式随它走，不依赖父组件 :deep 穿透）。
  */
+import { computed } from 'vue'
 import { List } from '@element-plus/icons-vue'
 import PlanSteps from './PlanSteps.vue'
 
@@ -65,10 +84,20 @@ const props = defineProps({
 })
 const emit = defineEmits(['confirm', 'cancel', 'keydown'])
 
+const showBundle = computed(
+  () => Array.isArray(props.approval?.bundlePreview) && props.approval.bundlePreview.length > 0,
+)
+
 function onText(value) {
   // 故意原地写回：与拆分前 v-model="msg.planApproval.text" 使用同一份对象
   // eslint-disable-next-line vue/no-mutating-props
   props.approval.text = value
+}
+
+function onBundle(value) {
+  // 同上：原地写回，confirmPlan 读取同一份 approval
+  // eslint-disable-next-line vue/no-mutating-props
+  props.approval.bundle = !!value
 }
 </script>
 
@@ -79,6 +108,11 @@ function onText(value) {
   border-radius: var(--radius-md);
   background: var(--plan-bg);
   border: 1px solid var(--primary);
+}
+
+.plan-approval-box:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
 }
 
 .plan-approval-summary {
@@ -108,13 +142,43 @@ function onText(value) {
   gap: 8px;
 }
 
+.plan-bundle {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card-2);
+}
+
+.plan-bundle-desc {
+  margin: 4px 0;
+  font-size: var(--font-xs);
+  color: var(--text-2);
+  line-height: 1.6;
+}
+
+.plan-bundle-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.plan-bundle-item {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--font-2xs);
+  color: var(--text-1);
+}
+
 .plan-head {
   display: flex;
   align-items: center;
   gap: 6px;
   font-size: var(--font-sm);
   font-weight: 600;
-  color: var(--primary);
+  color: var(--primary-text);
   margin-bottom: 6px;
 }
 </style>

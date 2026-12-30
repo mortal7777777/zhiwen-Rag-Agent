@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -20,9 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-import httpx
-
-from ..runtime_config import effective_or
+from ..network import make_local_client
+from ..runtime_config import effective_or, resolve_ocr_start_mode
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +30,145 @@ HEALTH_TTL_S = 20.0
 # 启动失败后的冷却：重建时每个文件都会尝试懒启动，不冷却会反复等满
 # start_timeout（paddle 环境坏掉时 N 个文件 = N×120s）
 START_FAIL_COOLDOWN_S = 60.0
+
+# 进程内共享的 Worker 登记：懒启动客户端与扩展 Supervisor 共用同一套
+# 解释器 / 日志 / 令牌规则；Supervisor 据此能停止本进程拉起的 Worker。
+_WORKER_LOCK = threading.Lock()
+_WORKER_PROC: subprocess.Popen | None = None
+_AUTO_OCR_TOKEN = uuid.uuid4().hex
+_AUTO_TOKEN_IN_USE = False
+
+
+def shared_ocr_token() -> str:
+    """Worker 共享令牌：环境变量优先；本进程拉起 Worker 时统一使用自动令牌。"""
+    env_tok = os.environ.get("PADDLE_OCR_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if _AUTO_TOKEN_IN_USE:
+        return _AUTO_OCR_TOKEN
+    return ""
+
+
+def owned_ocr_worker() -> subprocess.Popen | None:
+    """本进程拉起的 OCR Worker（已退出则清理并返回 None）。"""
+    global _WORKER_PROC
+    with _WORKER_LOCK:
+        proc = _WORKER_PROC
+    if proc is not None and proc.poll() is not None:
+        with _WORKER_LOCK:
+            if _WORKER_PROC is proc:
+                _WORKER_PROC = None
+        return None
+    return proc
+
+
+def clear_owned_ocr_worker(proc: subprocess.Popen | None = None) -> None:
+    global _WORKER_PROC
+    with _WORKER_LOCK:
+        if proc is None or _WORKER_PROC is proc:
+            _WORKER_PROC = None
+
+
+def ocr_worker_log_dir(settings=None) -> Path:
+    """OCR Worker 日志目录：ZHIWEN_LOG_DIR > backend/logs > meta_dir/logs。"""
+    candidates: list[Path] = []
+    log_dir = str(os.environ.get("ZHIWEN_LOG_DIR", "") or "").strip()
+    if log_dir:
+        candidates.append(Path(log_dir).expanduser())
+    candidates.append(Path(__file__).resolve().parents[2] / "logs")
+    meta_dir = getattr(settings, "meta_dir", None)
+    if meta_dir:
+        candidates.append(Path(meta_dir) / "logs")
+    for path in candidates:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+        except OSError:
+            continue
+    raise OSError("无法创建 OCR Worker 日志目录")
+
+
+def spawn_ocr_worker(settings, base_url: str | None = None) -> subprocess.Popen:
+    """拉起本地 PP-StructureV3 Worker（独立进程）。
+
+    懒启动（PaddleOCRClient）与扩展 Supervisor 共用本函数：统一解释器探测
+    （OCR_WORKER_PYTHON 优先）、日志落盘、设备/空闲/页数参数与共享令牌。
+    """
+    global _AUTO_TOKEN_IN_USE, _WORKER_PROC
+    from ..capabilities import (
+        is_local_url,
+        ocr_worker_python,
+        ocr_worker_script,
+    )
+    from ..extensions import resolve_ocr_worker_env, resolve_ocr_url
+
+    script = ocr_worker_script(settings=settings)
+    if not script.exists():
+        raise FileNotFoundError(f"Worker 脚本不存在：{script}")
+    python = ocr_worker_python(settings=settings)
+    if not python or not Path(python).exists():
+        raise FileNotFoundError(
+            f"OCR Worker 解释器不可用：{python or '未配置 OCR_WORKER_PYTHON'}"
+        )
+    url = str(base_url or resolve_ocr_url(settings)).strip()
+    if not is_local_url(url):
+        raise ValueError(f"OCR Worker 地址不是本机地址：{url}")
+    repo_script = Path(__file__).resolve().parents[2] / "scripts" / "dev" / "paddle_ocr_worker.py"
+    try:
+        is_repo_script = script.resolve() == repo_script.resolve()
+    except OSError:
+        is_repo_script = False
+    # 仓库内 Worker 以 backend/ 为工作目录；扩展包 Worker 以脚本所在目录为工作目录
+    backend = script.parents[2] if is_repo_script else script.parent
+    log_dir = ocr_worker_log_dir(settings)
+    env = os.environ.copy()
+    for key, value in resolve_ocr_worker_env(settings=settings).items():
+        env[key] = value
+    env.setdefault("PADDLE_PDX_MODEL_SOURCE", "bos")
+    device = str(effective_or(settings, "paddle_ocr_device", "cpu") or "cpu").lower()
+    env["PADDLE_OCR_DEVICE"] = device if device in ("cpu", "gpu") else "cpu"
+    env["PADDLE_OCR_PORT"] = str(urlparse(url).port or 8090)
+    if resolve_ocr_start_mode(settings) == "always_on":
+        # 常驻模式：空闲不退出（由 Supervisor 在异常退出/页数轮换后拉起）
+        env["PADDLE_OCR_IDLE_TIMEOUT_S"] = "0"
+    else:
+        env["PADDLE_OCR_IDLE_TIMEOUT_S"] = str(
+            int(effective_or(settings, "paddle_ocr_idle_timeout_s", 600))
+        )
+    env["PADDLE_OCR_PAGES_PER_PROCESS"] = str(
+        int(effective_or(settings, "paddle_ocr_pages_per_process", 300))
+    )
+    if not env.get("PADDLE_OCR_TOKEN", "").strip():
+        env["PADDLE_OCR_TOKEN"] = _AUTO_OCR_TOKEN
+        _AUTO_TOKEN_IN_USE = True
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    out = open(log_dir / "paddle_ocr_worker.log", "ab")
+    err = open(log_dir / "paddle_ocr_worker.err.log", "ab")
+    try:
+        proc = subprocess.Popen(
+            [python, "-u", str(script)],
+            cwd=str(backend),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=err,
+            creationflags=flags,
+            close_fds=True,
+        )
+    finally:
+        out.close()
+        err.close()
+    with _WORKER_LOCK:
+        _WORKER_PROC = proc
+    logger.info(
+        "已启动 OCR Worker（pid=%s, device=%s, idle=%ss）",
+        proc.pid,
+        env["PADDLE_OCR_DEVICE"],
+        env["PADDLE_OCR_IDLE_TIMEOUT_S"],
+    )
+    return proc
 
 
 @dataclass
@@ -45,6 +182,9 @@ class PageOCR:
     image_ocr_chars: int = 0
     elapsed_s: float = 0.0
     from_cache: bool = False
+    lines: list[dict] = field(default_factory=list)
+    width: int = 0
+    height: int = 0
 
     @property
     def has_content(self) -> bool:
@@ -58,6 +198,33 @@ def _file_key(path: Path) -> str:
         return "missing"
     raw = f"{stat.st_size}:{stat.st_mtime_ns}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _vlm_cache_dir(meta_dir: Path | str, pdf_path: Path | str) -> Path:
+    """VLM 页缓存的目录（与 Paddle 页缓存同卷，文件名前缀区分管线）。"""
+    return Path(meta_dir) / "ocr_cache" / CACHE_VERSION / _file_key(Path(pdf_path))
+
+
+def load_cached_vlm_text(
+    meta_dir: Path | str, pdf_path: Path | str, page: int
+) -> str:
+    path = _vlm_cache_dir(meta_dir, pdf_path) / f"{VLM_CACHE_VERSION}_p{page:04d}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("text") or "")
+    except Exception:
+        return ""
+
+
+def save_cached_vlm_text(
+    meta_dir: Path | str, pdf_path: Path | str, page: int, text: str
+) -> None:
+    cache_dir = _vlm_cache_dir(meta_dir, pdf_path)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / f"{VLM_CACHE_VERSION}_p{page:04d}.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"text": text}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(target)
 
 
 def profile_pdf(path: Path, sample_pages: int = 80) -> dict:
@@ -106,7 +273,7 @@ def profile_pdf(path: Path, sample_pages: int = 80) -> dict:
 def choose_pdf_backend(profile: dict, requested: str) -> str:
     """auto：扫描件/课件/图片密度高 → paddle；健康文本层书籍 → pymupdf。"""
     requested = (requested or "auto").strip().lower()
-    if requested in ("pymupdf", "paddle"):
+    if requested in ("pymupdf", "paddle", "vlm"):
         return requested
     if profile.get("pages", 0) <= 0:
         return "pymupdf"
@@ -138,14 +305,12 @@ class PaddleOCRClient:
         self._start_proc: subprocess.Popen | None = None
         self._health_data: dict = {}
         self._settings_checked = False
-        self._auto_token = uuid.uuid4().hex
-        self._spawned_with_auto_token = False
 
     @property
     def base_url(self) -> str:
-        return str(
-            effective_or(self.settings, "paddle_ocr_url", "http://127.0.0.1:8090")
-        ).rstrip("/")
+        from ..extensions import resolve_ocr_url
+
+        return str(resolve_ocr_url(self.settings)).rstrip("/")
 
     @property
     def dpi(self) -> int:
@@ -161,10 +326,13 @@ class PaddleOCRClient:
 
     @property
     def lazy_start(self) -> bool:
-        return bool(effective_or(self.settings, "paddle_ocr_lazy_start", True))
+        # manual 模式不自动拉起；其余模式（按需 / 后台预热 / 常驻）首次需要时都允许拉起并预热
+        return resolve_ocr_start_mode(self.settings) != "manual"
 
     @property
     def idle_timeout_s(self) -> int:
+        if resolve_ocr_start_mode(self.settings) == "always_on":
+            return 0
         return int(effective_or(self.settings, "paddle_ocr_idle_timeout_s", 600))
 
     @property
@@ -180,13 +348,8 @@ class PaddleOCRClient:
 
     @property
     def token(self) -> str:
-        """共享令牌：优先环境变量 PADDLE_OCR_TOKEN；懒启动子进程时自动注入实例级令牌。"""
-        env_tok = os.environ.get("PADDLE_OCR_TOKEN", "").strip()
-        if env_tok:
-            return env_tok
-        if self._spawned_with_auto_token:
-            return self._auto_token
-        return ""
+        """共享令牌：环境变量 PADDLE_OCR_TOKEN 或本进程拉起 Worker 时的自动令牌。"""
+        return shared_ocr_token()
 
     def _headers(self) -> dict[str, str]:
         return {"X-OCR-Token": self.token} if self.token else {}
@@ -201,7 +364,7 @@ class PaddleOCRClient:
 
     def _probe_health(self) -> bool:
         try:
-            with httpx.Client(timeout=3.0, trust_env=False) as client:
+            with make_local_client(timeout=3.0) as client:
                 resp = client.get(f"{self.base_url}/health")
             data = resp.json() if resp.status_code == 200 else {}
             self._health_data = data if isinstance(data, dict) else {}
@@ -217,52 +380,20 @@ class PaddleOCRClient:
         return self._healthy
 
     def available(self, force: bool = False) -> bool:
+        from ..capabilities import capability_enabled
+
+        if not capability_enabled("ocr", self.settings):
+            self._healthy = False
+            self._last_error = "OCR 扫描件解析扩展未启用"
+            return False
         now = time.monotonic()
         if not force and now < self._healthy_until:
             return self._healthy
         return self._probe_health()
 
     def _spawn_worker(self) -> None:
-        """按需拉起 Worker（独立进程；优先复用已有日志）。"""
-        backend = Path(__file__).resolve().parents[2]
-        script = backend / "scripts" / "dev" / "paddle_ocr_worker.py"
-        if not script.exists():
-            raise FileNotFoundError(f"Worker 脚本不存在：{script}")
-        log_dir = backend / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env.setdefault("PADDLE_PDX_MODEL_SOURCE", "bos")
-        env["PADDLE_OCR_DEVICE"] = self.device
-        env["PADDLE_OCR_PORT"] = str(urlparse(self.base_url).port or 8090)
-        env["PADDLE_OCR_IDLE_TIMEOUT_S"] = str(self.idle_timeout_s)
-        env["PADDLE_OCR_PAGES_PER_PROCESS"] = str(self.pages_per_process)
-        if not env.get("PADDLE_OCR_TOKEN", "").strip():
-            env["PADDLE_OCR_TOKEN"] = self._auto_token
-            self._spawned_with_auto_token = True
-        flags = 0
-        if os.name == "nt":
-            flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-        out = open(log_dir / "paddle_ocr_worker.log", "ab")
-        err = open(log_dir / "paddle_ocr_worker.err.log", "ab")
-        try:
-            self._start_proc = subprocess.Popen(
-                [sys.executable, "-u", str(script)],
-                cwd=str(backend),
-                env=env,
-                stdout=out,
-                stderr=err,
-                creationflags=flags,
-                close_fds=True,
-            )
-        finally:
-            out.close()
-            err.close()
-        logger.info(
-            "已按需启动 OCR Worker（pid=%s, device=%s, idle=%ss）",
-            self._start_proc.pid,
-            self.device,
-            self.idle_timeout_s,
-        )
+        """按需拉起 Worker（与扩展 Supervisor 共用启动实现）。"""
+        self._start_proc = spawn_ocr_worker(self.settings, self.base_url)
 
     def ensure_started(self) -> bool:
         """Worker 不可用时按需拉起并等待就绪（懒启动）。
@@ -270,6 +401,11 @@ class PaddleOCRClient:
         启动失败（子进程退出 / 就绪超时）后进入 START_FAIL_COOLDOWN_S 冷却，
         避免重建期间每个文件都重新拉起并等满 start_timeout。
         """
+        from ..capabilities import capability_enabled
+
+        if not capability_enabled("ocr", self.settings):
+            self._last_error = "OCR 扫描件解析扩展未启用"
+            return False
         if self.available(force=True):
             return True
         if not self.lazy_start:
@@ -349,7 +485,7 @@ class PaddleOCRClient:
             self.pages_per_process,
         )
         try:
-            with httpx.Client(timeout=3.0, trust_env=False) as client:
+            with make_local_client(timeout=3.0) as client:
                 resp = client.post(
                     f"{self.base_url}/shutdown", headers=self._headers()
                 )
@@ -385,22 +521,10 @@ class PaddleOCRClient:
             return 0
 
     def load_vlm_text(self, pdf_path: Path, page: int) -> str:
-        path = self._cache_dir(pdf_path) / f"{VLM_CACHE_VERSION}_p{page:04d}.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return str(data.get("text") or "")
-        except Exception:
-            return ""
+        return load_cached_vlm_text(self.settings.meta_dir, pdf_path, page)
 
     def save_vlm_text(self, pdf_path: Path, page: int, text: str) -> None:
-        cache_dir = self._cache_dir(pdf_path)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        target = cache_dir / f"{VLM_CACHE_VERSION}_p{page:04d}.json"
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps({"text": text}, ensure_ascii=False), encoding="utf-8"
-        )
-        tmp.replace(target)
+        save_cached_vlm_text(self.settings.meta_dir, pdf_path, page, text)
 
     def image_path(self, pdf_path: Path, image: dict) -> Path:
         return self._cache_dir(pdf_path) / str(image.get("file") or "")
@@ -435,6 +559,9 @@ class PaddleOCRClient:
                 image_ocr_chars=int(data.get("image_ocr_chars") or 0),
                 elapsed_s=float(data.get("elapsed_s") or 0.0),
                 from_cache=True,
+                lines=list(data.get("lines") or []),
+                width=int(data.get("width") or 0),
+                height=int(data.get("height") or 0),
             )
         except Exception:
             return None
@@ -454,6 +581,9 @@ class PaddleOCRClient:
             "ocr_conf": result.ocr_conf,
             "image_ocr_chars": result.image_ocr_chars,
             "elapsed_s": result.elapsed_s,
+            "lines": result.lines,
+            "width": result.width,
+            "height": result.height,
         }
         target = cache_dir / f"p{result.page:04d}_d{self.dpi}.json"
         tmp = target.with_suffix(".json.tmp")
@@ -462,9 +592,7 @@ class PaddleOCRClient:
 
     def _post_page(self, payload: dict) -> dict | None:
         try:
-            with httpx.Client(
-                timeout=self.timeout, trust_env=False
-            ) as client:
+            with make_local_client(timeout=self.timeout) as client:
                 resp = client.post(
                     f"{self.base_url}/ocr/page",
                     json=payload,
@@ -525,6 +653,9 @@ class PaddleOCRClient:
             ocr_conf=data.get("ocr_conf"),
             image_ocr_chars=int(data.get("image_ocr_chars") or 0),
             elapsed_s=float(data.get("elapsed_s") or 0.0),
+            lines=list(data.get("lines") or []),
+            width=int(data.get("width") or 0),
+            height=int(data.get("height") or 0),
         )
         pipeline = str(data.get("pipeline_version") or "")
         if pipeline == CACHE_VERSION:
