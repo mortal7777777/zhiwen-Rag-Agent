@@ -90,7 +90,19 @@ def _verify_output(out_dir: Path) -> None:
         )
 
 
+def _force_utf8_stdio() -> None:
+    """Windows CI 默认 cp1252 控制台无法打印中文日志，统一改为 UTF-8 输出。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdio()
     parser = argparse.ArgumentParser(description="构建冻结核心后端 sidecar")
     parser.add_argument(
         "--no-clean", action="store_true", help="保留旧构建目录（默认先清理）"
