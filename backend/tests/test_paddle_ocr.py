@@ -629,6 +629,7 @@ def test_index_lock_rejects_during_background_rebuild(tmp_path):
 def test_incremental_preserves_parse_version(tmp_path):
     """单文件重解析/增量不得把"解析器升级待重建"标记清掉。"""
     service = _service(tmp_path)
+    service._embeddings = types.SimpleNamespace(cached_dimension=768, dimension=768)
     (service.settings.data_dir / "a.md").write_text("正文" * 50, encoding="utf-8")
     _write_manifest(service, parse_version="legacy-v0")
     service._chunks_file().write_text(

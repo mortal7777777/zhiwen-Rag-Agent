@@ -70,16 +70,21 @@ test('解析多个版本条目并截取正文', () => {
   assert.match(entries[1].body, /Second entry body/)
 })
 
-test('仓库 CHANGELOG.md 能解析出桌面端与服务器版条目', () => {
-  const raw = fs.readFileSync(repoChangelog, 'utf8')
-  const entry = latestChangelogEntry(raw)
-  assert.ok(entry, '应解析出最新条目')
-  assert.equal(entry.version, '0.3.29')
-  assert.ok(entry.body.length > 100)
-  const serverEntry = findChangelogEntry(raw, '1.0.0')
-  assert.ok(serverEntry, '服务器版 1.0.0 条目应保留')
-  assert.match(serverEntry.body, /服务器版 1\.0/)
-})
+// CHANGELOG.md 本地维护且被 .gitignore 忽略（CI/干净检出不含此文件）
+if (fs.existsSync(repoChangelog)) {
+  test('仓库 CHANGELOG.md 能解析出桌面端与服务器版条目', () => {
+    const raw = fs.readFileSync(repoChangelog, 'utf8')
+    const entry = latestChangelogEntry(raw)
+    assert.ok(entry, '应解析出最新条目')
+    assert.equal(entry.version, '0.3.29')
+    assert.ok(entry.body.length > 100)
+    const serverEntry = findChangelogEntry(raw, '1.0.0')
+    assert.ok(serverEntry, '服务器版 1.0.0 条目应保留')
+    assert.match(serverEntry.body, /服务器版 1\.0/)
+  })
+} else {
+  console.log('  skip 仓库 CHANGELOG.md（本地维护，干净检出无此文件）')
+}
 
 test('空输入/无版本段返回 null', () => {
   assert.equal(latestChangelogEntry(''), null)

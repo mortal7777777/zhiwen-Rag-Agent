@@ -11,6 +11,9 @@ from app.permission.env import build_subprocess_env
 
 
 def test_build_env_strips_secrets(monkeypatch):
+    import tempfile
+
+    monkeypatch.setenv("TMPDIR", tempfile.gettempdir())
     monkeypatch.setenv("MYSQL_URL", "mysql://root:pass@127.0.0.1/db")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-secret")
     monkeypatch.setenv("SENSENOVA_API_KEY", "sk-secret-2")

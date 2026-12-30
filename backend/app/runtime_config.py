@@ -2112,12 +2112,20 @@ def embedding_model_identity(settings) -> str:
     return f"{entry.get('provider') or 'local'}:{embedding_entry_slug(entry)}"
 
 
+_WINDOWS_ABS_MODEL_DIR = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2})")
+
+
+def _is_absolute_model_dir(raw_text: str, raw: Path) -> bool:
+    """跨平台判断绝对路径：Linux 上也把 `D:/models/x` 当绝对路径（不拼 local_models 根）。"""
+    return raw.is_absolute() or bool(_WINDOWS_ABS_MODEL_DIR.match(raw_text))
+
+
 def resolve_embedding_model_dir(settings, entry: dict) -> Path:
     """条目里的本地模型目录：相对路径按 local_models 根解析。"""
     fallback = default_embedding_model_dir(settings)
     raw_text = str(entry.get("model_dir") or "").strip()
     raw = Path(raw_text or str(fallback)).expanduser()
-    if not raw.is_absolute():
+    if not _is_absolute_model_dir(raw_text, raw):
         raw = fallback.expanduser().parent / raw
     return raw
 
@@ -2126,7 +2134,7 @@ def resolve_reranker_model_dir(settings, entry: dict) -> Path:
     fallback = default_reranker_cache_dir(settings)
     raw_text = str(entry.get("model_dir") or "").strip()
     raw = Path(raw_text or str(fallback)).expanduser()
-    if not raw.is_absolute():
+    if not _is_absolute_model_dir(raw_text, raw):
         raw = fallback.expanduser().parent / raw
     return raw
 

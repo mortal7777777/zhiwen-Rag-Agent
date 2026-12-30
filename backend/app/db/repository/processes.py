@@ -179,21 +179,20 @@ def finish_process(
         .values(**values)
     )
     applied = (result.rowcount or 0) > 0
+    if not applied and notify_status == "delivered":
+        db.execute(
+            update(SessionProcess)
+            .where(SessionProcess.id == str(process_id))
+            .where(SessionProcess.status != "running")
+            .where(SessionProcess.notify_status == "pending")
+            .values(notify_status="delivered", notified_at=now, updated_at=now)
+        )
     row = db.get(SessionProcess, str(process_id))
-    if row is not None and meta:
+    if row is not None and meta and applied:
         merged = _json_loads(row.meta) or {}
         if isinstance(merged, dict):
             merged.update(meta)
             row.meta = _json_dumps(merged)
-    if (
-        row is not None
-        and not applied
-        and notify_status == "delivered"
-        and row.notify_status == "pending"
-    ):
-        row.notify_status = "delivered"
-        row.notified_at = now
-        row.updated_at = now
     db.commit()
     if row is not None:
         db.refresh(row)

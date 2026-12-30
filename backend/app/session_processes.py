@@ -384,13 +384,9 @@ def sync_bash_bg_terminal(
         with db_session() as db:
             if db is None:
                 return
-            row = repo.get_process(db, job_id)
-            if row is None:
-                return
-            if row.status == "running":
-                notify = "delivered" if delivered else "pending"
-            else:
-                notify = "delivered" if delivered else None
+            # 不先 SELECT：交给 finish_process 的原子条件更新判断状态，避免
+            # SQLite 读事务升级写锁与 watcher 竞态（Linux CI 实测 pending 覆盖 delivered）。
+            notify = "delivered" if delivered else "pending"
             meta = {"duration_ms": int(duration_ms)} if duration_ms is not None else None
             repo.finish_process(
                 db,
