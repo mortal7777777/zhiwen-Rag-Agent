@@ -115,6 +115,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: desktop-release
@@ -126,12 +130,14 @@ jobs:
         run: |
           set -e
           ls -la release-assets
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
               --title "知问 ZhiWen ${TAG#desktop-}" \
               --generate-notes \
               --latest
           fi
-          gh release edit "$TAG" --latest || true
+          gh release edit "$TAG" --latest --repo "$GITHUB_REPOSITORY" || true
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,name,isDraft,isPrerelease,assets
