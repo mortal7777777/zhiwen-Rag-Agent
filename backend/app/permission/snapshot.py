@@ -518,7 +518,7 @@ def purge_workspace_backups(
     cutoff_ts = (now - timedelta(days=days)).timestamp()
     files = 0
     total = 0
-    for path in root.rglob("*"):
+    for path in list(root.rglob("*")):
         if not path.is_file() or path.name == "manifest.jsonl":
             continue
         try:

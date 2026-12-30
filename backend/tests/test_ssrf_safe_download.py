@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.server
 import socket
+import ssl
 import threading
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -231,6 +232,10 @@ def test_pinned_https_connection_uses_sni_domain(monkeypatch):
         pass
 
     class _Ctx:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+        post_handshake_auth = True
+
         def wrap_socket(self, sock, server_hostname=None):
             sni.append(server_hostname)
             return sock

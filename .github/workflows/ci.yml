@@ -172,6 +172,10 @@ jobs:
     # 整条链路能起来并对外服务（覆盖 docker_migrate、健康检查依赖顺序、nginx 反代）。
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      DEEPSEEK_API_KEY: dummy
+      MYSQL_ROOT_PASSWORD: smoke-root
+      ZHIWEN_API_TOKEN: smoke-token
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -192,19 +196,16 @@ jobs:
           cache-from: type=gha,scope=docker-frontend
           cache-to: type=gha,mode=max,scope=docker-frontend
       - name: 起栈（等待健康）
-        env:
-          DEEPSEEK_API_KEY: dummy
-          MYSQL_ROOT_PASSWORD: smoke-root
         run: docker compose up -d --wait --wait-timeout 300
       - name: 冒烟断言
         run: |
           set -e
           # 前端首页（nginx 静态产物）
           curl -fsS http://127.0.0.1:5173/ | grep -q '<div id="app">'
-          # nginx → backend → MySQL + OpenSearch（readyz 全链探测）
+          # nginx → backend → MySQL + OpenSearch（readyz 全链探测，探针豁免令牌）
           curl -fsS http://127.0.0.1:5173/api/readyz
-          # 应用健康与版本
-          curl -fsS http://127.0.0.1:5173/api/health \
+          # 应用健康与版本（API Token 默认开启，带令牌访问）
+          curl -fsS -H "Authorization: Bearer $ZHIWEN_API_TOKEN" http://127.0.0.1:5173/api/health \
             | python -c "import json,sys; d=json.load(sys.stdin); assert d['status']=='ok', d; print('version', d['version'])"
       - name: 失败时导出日志
         if: failure()
