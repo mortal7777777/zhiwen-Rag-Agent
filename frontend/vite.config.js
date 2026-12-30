@@ -90,9 +90,33 @@ function deepElementPlusResolver() {
   ]
 }
 
+// CHANGELOG.md 由本地维护且被 .gitignore 忽略（干净检出/CI 中没有此文件）：
+// App.vue 的 `?raw` 导入缺失时回退为空字符串，存在时照常打包。
+function optionalChangelogPlugin() {
+  const virtualId = '\0virtual:optional-changelog'
+  return {
+    name: 'optional-changelog',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!source.endsWith('CHANGELOG.md?raw')) return null
+      const rawPath = source.slice(0, -'?raw'.length)
+      const target = importer
+        ? path.resolve(path.dirname(importer.split('?')[0]), rawPath)
+        : null
+      if (target && fs.existsSync(target)) return null
+      return virtualId
+    },
+    load(id) {
+      if (id === virtualId) return 'export default ""'
+      return null
+    },
+  }
+}
+
 // 开发服务器配置：/api 请求代理到 FastAPI 后端（127.0.0.1:8000）
 export default defineConfig({
   plugins: [
+    optionalChangelogPlugin(),
     vue(),
     // element-plus 按需引入：模板 el-* 精确注入深路径；程序式组件
     // （ElMessage/ElMessageBox）与 v-loading 指令在 main.js 手动引样式。
