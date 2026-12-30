@@ -1710,6 +1710,7 @@ class LearningService:
                     node.get("scope"), db=db, conversation_id=action.conversation_id,
                     scope_override=scope_override,
                 )
+                node["review_after"] = next_review_after(_review_days_for(self.settings, "method"))
                 sources = list(payload.get("sources") or [])
                 if str(node.get("provenance") or "self") == "external":
                     # 用户 apply 外部原则 = 在其声明 scope 内接受并验证有效

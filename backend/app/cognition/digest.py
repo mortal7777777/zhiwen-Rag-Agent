@@ -43,6 +43,8 @@ from ..runtime_config import effective_or
 from ..skills import scan_skills
 from .schema import (
     LEVEL_BY_TYPE,
+    block_hash,
+    canonical_node_file,
     digest_node_id,
     normalize_node,
     norm_name,
@@ -107,6 +109,16 @@ def _truncate(text: str, limit: int) -> str:
     if raw and not re.sub(r"[\s:：;；,，。.、/|_\-—]+", "", raw):
         return ""
     return raw[:limit]
+
+
+def _compose_principle_content(principle_text: str, steps: list, cautions: str) -> str:
+    content_lines = [str(principle_text or "")]
+    clean_steps = [str(s) for s in (steps or []) if str(s).strip()]
+    if clean_steps:
+        content_lines.append("步骤概要：" + "；".join(clean_steps[:4]))
+    if cautions:
+        content_lines.append("注意：" + _truncate(cautions, 160))
+    return "\n".join(x for x in content_lines if x)[:1500]
 
 
 def _keyword_tokens(text: str) -> set[str]:
@@ -516,6 +528,7 @@ class SkillDigestService:
             "new_principles_proposed": 0,
             "attached": 0,
             "attach_converted": 0,
+            "principle_updates_proposed": 0,
             "dedup_reused": 0,
             "skipped_low_quality": 0,
             "skipped_limit": 0,
@@ -630,6 +643,9 @@ class SkillDigestService:
                 # 挂接决定
                 attach_id = str(output.get("attach_to_principle_id") or "").strip().lstrip("#")
                 snapshot_index = self.store.scan()
+                prev_digest = snapshot_index.nodes.get(did)
+                prev_digest_hash = str((prev_digest or {}).get("skill_content_hash") or "")
+                prev_principle_id = str((prev_digest or {}).get("principle_id") or "").strip()
                 target = snapshot_index.nodes.get(attach_id) if attach_id else None
                 if target is not None and (
                     target.get("type") != "method" or target.get("status") not in ("active", "stale")
@@ -651,6 +667,9 @@ class SkillDigestService:
                             "similarity": dup_sim,
                             "reason": dup_reason,
                         }
+                prev_target_sources = [
+                    str(x) for x in ((target or {}).get("links") or {}).get("sources") or []
+                ]
                 if target is not None:
                     digest_node["principle_id"] = attach_id
                 # 写 digest（新建或替换）
@@ -669,6 +688,18 @@ class SkillDigestService:
                     if attach_conversion:
                         item["attach_converted"] = attach_conversion
                         report["attach_converted"] += 1
+                    # 技能源内容变化后再消化：同步检查原原则是否需更新（生成待确认提案）
+                    if (
+                        prev_digest is not None
+                        and prev_digest_hash
+                        and prev_digest_hash != str(digest_node.get("skill_content_hash") or "")
+                        and (prev_principle_id == attach_id or did in prev_target_sources)
+                    ):
+                        update_info = self._propose_principle_update(digest_node, attach_id, db=db)
+                        if update_info is not None:
+                            item["principle_update"] = update_info
+                            if update_info.get("status") == "proposed":
+                                report["principle_updates_proposed"] += 1
                 elif output.get("new_principle"):
                     self_key = origin == "agent"
                     skill_enabled = skill_name in self._enabled_names(db)
@@ -749,6 +780,7 @@ class SkillDigestService:
             "new_principles_proposed": report["new_principles_proposed"],
             "attached": report["attached"],
             "attach_converted": report["attach_converted"],
+            "principle_updates_proposed": report["principle_updates_proposed"],
             "dedup_reused": report["dedup_reused"],
             "skipped_low_quality": report["skipped_low_quality"],
             "skipped_limit": report["skipped_limit"],
@@ -1001,6 +1033,93 @@ class SkillDigestService:
         )
         return {"written": written, "snapshot": snap}
 
+    def _principle_update_fields(self, digest_node: dict, existing: dict) -> dict:
+        """由新 digest 拼出原原则的候选更新字段（同行 content 打包口径）。"""
+        principle_text = _truncate(
+            digest_node.get("content") or digest_node.get("summary") or "", 200
+        )
+        content = _compose_principle_content(
+            principle_text,
+            digest_node.get("steps_digest") or [],
+            str(digest_node.get("cautions") or ""),
+        )
+        title = _truncate(digest_node.get("title") or existing.get("title") or "", 60)
+        applicable = str(digest_node.get("applicable_when") or "")
+        return {
+            "title": title,
+            "content": content,
+            "context": applicable or digest_node.get("summary") or title,
+            "when_to_use": _truncate(applicable or title, 80),
+            "not_applicable": str(digest_node.get("not_applicable_when") or ""),
+            "scope_note": str(digest_node.get("scope_note") or existing.get("scope_note") or ""),
+        }
+
+    def _propose_principle_update(self, digest_node: dict, target_id: str, *, db):
+        """技能源变化后，若新 digest 推导出的原则与现行原则有实质差异，生成/刷新 node_update 提案。"""
+        if db is None:
+            return None
+        target_id = str(target_id or "").strip().lstrip("#")
+        current = self.store.node_by_id(target_id)
+        if current is None:
+            return None
+        if current.get("type") != "method" or current.get("status") not in ("active", "stale"):
+            return None
+        old_clean = {k: v for k, v in current.items() if not k.startswith("_")}
+        fields = self._principle_update_fields(digest_node, old_clean)
+
+        def _norm(value) -> str:
+            return " ".join(str(value or "").split())
+
+        changed_fields = [k for k, v in fields.items() if _norm(v) != _norm(old_clean.get(k))]
+        if not changed_fields:
+            return None
+        candidate = normalize_node({**old_clean, **fields})
+        errs = self.store.validate_node(candidate)
+        if errs:
+            logger.warning("原则更新候选校验失败 %s：%s", target_id, errs)
+            return None
+        payload = dict(candidate)
+        payload["_expected_block_hash"] = block_hash(canonical_node_file(old_clean))
+        existing_action = None
+        try:
+            for row in lrepo.list_actions(db, status="proposed", action_type="node_update", limit=500):
+                if str(row.trigger or "") != "digest":
+                    continue
+                if str(row.target_id or "").strip().lstrip("#") == target_id:
+                    existing_action = row
+                    break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("查询待确认原则更新动作失败：%s", exc)
+        if existing_action is not None:
+            lrepo.update_action(
+                db,
+                int(existing_action.id),
+                payload_after=payload,
+                target_id=target_id,
+            )
+            return {
+                "action_id": int(existing_action.id),
+                "status": "reused",
+                "target_id": target_id,
+                "changed_fields": changed_fields,
+            }
+        action_id = lrepo.insert_action(
+            db,
+            record_id=None,
+            trigger="digest",
+            action_type="node_update",
+            status="proposed",
+            target_id=target_id,
+            payload_after=payload,
+            reason=f"技能「{digest_node.get('skill_name') or ''}」内容变化，原则待更新确认",
+        )
+        return {
+            "action_id": action_id,
+            "status": "proposed",
+            "target_id": target_id,
+            "changed_fields": changed_fields,
+        }
+
     def _create_principle(
         self, digest_node: dict, output: dict, *, origin: str, scope: str,
         self_key: bool, skill_enabled: bool, db,
@@ -1008,13 +1127,11 @@ class SkillDigestService:
         provenance = "self" if self_key else "external"
         confidence = float(digest_node.get("confidence") or 0.7)
         principle_text = _truncate(output.get("principle") or digest_node.get("summary") or "", 200)
-        steps = digest_node.get("steps_digest") or []
-        content_lines = [principle_text]
-        if steps:
-            content_lines.append("步骤概要：" + "；".join(steps[:4]))
-        if output.get("cautions"):
-            content_lines.append("注意：" + _truncate(output.get("cautions"), 160))
-        content = "\n".join(x for x in content_lines if x)[:1500]
+        content = _compose_principle_content(
+            principle_text,
+            digest_node.get("steps_digest") or [],
+            str(output.get("cautions") or ""),
+        )
         title = _truncate(digest_node.get("title") or digest_node.get("skill_name"), 60)
         pid = "method-" + hashlib.sha1(
             f"digest|{digest_node['id']}|{origin}".encode("utf-8")
