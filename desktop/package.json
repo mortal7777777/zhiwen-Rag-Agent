@@ -1,6 +1,6 @@
 {
   "name": "zhiwen-desktop",
-  "version": "0.3.30",
+  "version": "0.3.31",
   "private": true,
   "description": "知问 ZhiWen 桌面客户端（Electron 薄壳原型）",
   "author": "ZhiWen",
@@ -13,7 +13,7 @@
     "build:core": "node scripts/build_core.cjs",
     "smoke:core": "node scripts/smoke_backend_core.cjs",
     "pack": "electron-builder --dir",
-    "dist": "electron-builder --win nsis --publish never",
+    "dist": "electron-builder --win nsis zip --publish never",
     "release": "node scripts/release.cjs",
     "release:publish": "node scripts/release.cjs --publish"
   },
@@ -53,9 +53,16 @@
     ],
     "win": {
       "icon": "build/icon.ico",
+      "artifactName": "zhiwen-portable-${version}-win-${arch}.${ext}",
       "target": [
         {
           "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
           "arch": [
             "x64"
           ]

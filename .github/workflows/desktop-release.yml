@@ -1,5 +1,5 @@
 # 桌面端发布链路：推送 desktop-v* tag（或手动触发）时在 Windows runner 上
-# 构建前端 → 冻结后端 core → NSIS 安装包 → 发布 GitHub Release（含 latest.yml）。
+# 构建前端 → 冻结后端 core → NSIS 安装包与免安装 zip → 发布 GitHub Release（含 latest.yml）。
 #
 # 发版步骤（本机）：
 #   1. cd desktop && node scripts/release.cjs --bump patch   # 改 package.json / lock 版本并本地验证构建
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的已有 tag（如 desktop-v0.3.30；需与 desktop/package.json version 一致）"
+        description: "要发布的已有 tag（如 desktop-v0.3.31；需与 desktop/package.json version 一致）"
         required: true
 
 permissions:
@@ -84,21 +84,24 @@ jobs:
         working-directory: desktop
         run: npm run smoke:core
 
-      - name: 打包 NSIS 安装包
+      - name: 打包 NSIS 安装包与免安装 zip
         working-directory: desktop
         run: npm run dist
 
-      - name: 校验安装包与更新元数据
+      - name: 校验安装包、免安装 zip 与更新元数据
         shell: pwsh
         run: |
           $version = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
           $exe = "desktop/release/zhiwen-setup-$version.exe"
+          $zip = "desktop/release/zhiwen-portable-$version-win-x64.zip"
           if (!(Test-Path $exe)) { throw "缺少安装包 $exe" }
+          if (!(Test-Path $zip)) { throw "缺少免安装 zip $zip" }
           $latest = Get-Content desktop/release/latest.yml -Raw
           if ($latest -notmatch "(?m)^version:\s*$([regex]::Escape($version))\s*$") {
             throw "latest.yml 版本与 desktop/package.json ($version) 不一致"
           }
           Get-ChildItem "desktop/release/zhiwen-setup-$version.*" | Format-Table Name, Length
+          Get-ChildItem $zip | Format-Table Name, Length
           Get-ChildItem desktop/release/latest.yml | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
@@ -107,6 +110,7 @@ jobs:
           path: |
             desktop/release/zhiwen-setup-*.exe
             desktop/release/zhiwen-setup-*.exe.blockmap
+            desktop/release/zhiwen-portable-*.zip
             desktop/release/latest.yml
           if-no-files-found: error
 
@@ -124,7 +128,7 @@ jobs:
           name: desktop-release
           path: release-assets
 
-      - name: 创建或更新 GitHub Release 并上传安装包
+      - name: 创建或更新 GitHub Release 并上传安装包与免安装 zip
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -1,7 +1,7 @@
 'use strict'
 
 /**
- * 桌面端本机发版脚本（frontend build → 冻结 core → NSIS 安装包；可选直发 GitHub Release）。
+ * 桌面端本机发版脚本（frontend build → 冻结 core → NSIS 安装包 + 免安装 zip；可选直发 GitHub Release）。
  *
  *   node scripts/release.cjs                         # 全量本地构建
  *   node scripts/release.cjs --bump patch            # 升版本（package.json + lock）后构建
@@ -132,6 +132,7 @@ function formatMB(file) {
 function artifactFiles(version) {
   return [
     path.join(DESKTOP, 'release', `zhiwen-setup-${version}.exe`),
+    path.join(DESKTOP, 'release', `zhiwen-portable-${version}-win-x64.zip`),
     path.join(DESKTOP, 'release', 'latest.yml'),
     path.join(DESKTOP, 'release', `zhiwen-setup-${version}.exe.blockmap`),
   ]
@@ -140,14 +141,17 @@ function artifactFiles(version) {
 function verifyArtifacts(version) {
   const files = artifactFiles(version).filter((file) => fs.existsSync(file))
   const exe = path.join(DESKTOP, 'release', `zhiwen-setup-${version}.exe`)
+  const zip = path.join(DESKTOP, 'release', `zhiwen-portable-${version}-win-x64.zip`)
   const latest = path.join(DESKTOP, 'release', 'latest.yml')
   if (!fs.existsSync(exe)) throw new Error(`缺少安装包：${exe}`)
+  if (!fs.existsSync(zip)) throw new Error(`缺少免安装 zip：${zip}`)
   if (!fs.existsSync(latest)) throw new Error(`缺少更新元数据：${latest}`)
   const meta = fs.readFileSync(latest, 'utf8')
   if (!new RegExp(`^version:\\s*${version.replace(/\./g, '\\.')}\\s*$`, 'm').test(meta)) {
     throw new Error(`latest.yml 版本与 package.json (${version}) 不一致：\n${meta.trim()}`)
   }
   console.log(`[release] 安装包：${exe}（${formatMB(exe)}）`)
+  console.log(`[release] 免安装 zip：${zip}（${formatMB(zip)}）`)
   console.log(`[release] 更新元数据：${latest}`)
   return files
 }
@@ -215,7 +219,7 @@ function main() {
       runNode(path.join(__dirname, 'build_core.cjs'), [], DESKTOP)
     }
     if (!opts.skipDist) {
-      console.log('[release] 3/3 electron-builder 打包 NSIS 安装包…')
+      console.log('[release] 3/3 electron-builder 打包 NSIS 安装包与免安装 zip…')
       runNpm(['run', 'dist'], DESKTOP)
     }
   }
@@ -228,6 +232,7 @@ function main() {
   console.log('')
   console.log(`[release] 本地构建完成：v${version}`)
   console.log('  - 直接安装：运行上面的安装包；已安装旧版会按版本检测覆盖升级。')
+  console.log('  - 免安装：解压上面的 portable zip 后直接运行 ZhiWen.exe。')
   console.log('  - 发布给自动更新（任选其一）：')
   console.log(`      node scripts/release.cjs --publish`)
   console.log(`      git add desktop/package.json desktop/package-lock.json`)
