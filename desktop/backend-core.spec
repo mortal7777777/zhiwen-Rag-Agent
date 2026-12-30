@@ -170,6 +170,22 @@ excludes = [
     "torchtext",
     "torchdata",
     "xformers",
+    # 核心不承载知识库文档解析（KB 扩展外置）：排除仅被可选 PDF 解析器引用的依赖，
+    # 避免本地开发环境中额外安装的 pdfminer / pypdfium2 / pycryptodome / grpcio 被扫入包体。
+    "grpc",
+    "grpc_tools",
+    "grpc_health",
+    "grpc_reflection",
+    "pdfminer",
+    "pdfplumber",
+    "pypdfium2",
+    "pypdfium2_raw",
+    "Crypto",
+    "Cryptodome",
+    # jieba 仅用 cut_for_search（dict.txt + finalseg），无需词性/关键词/LAC 模型数据
+    "jieba.analyse",
+    "jieba.posseg",
+    "jieba.lac_small",
 ]
 
 # langchain / langgraph / mcp 等可能按字符串动态导入的模块：由 PyInstaller
@@ -193,6 +209,19 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+# jieba hook 默认打包整包数据（含 posseg/analyse/lac_small ~24MB），核心只用
+# cut_for_search；在进入 COLLECT 前剔除非必要数据目录。
+_JIEBA_UNUSED_DATA = ("jieba/analyse/", "jieba/posseg/", "jieba/lac_small/")
+a.datas = [
+    entry
+    for entry in a.datas
+    if not any(
+        entry[0].replace("\\", "/").startswith(prefix)
+        for prefix in _JIEBA_UNUSED_DATA
+    )
+]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

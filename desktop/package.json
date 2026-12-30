@@ -28,6 +28,10 @@
       "output": "release",
       "buildResources": "build"
     },
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "files": [
       "main.cjs",
       "preload.cjs",
