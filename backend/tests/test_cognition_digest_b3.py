@@ -364,6 +364,40 @@ def test_duplicate_new_principle_reuses_proposed_action(env, monkeypatch):
     assert env.store.node_by_id(did2)["principle_id"] == pid
 
 
+# ---------------- 去重（同一 digest 重消化） ----------------
+
+
+def test_same_digest_rerun_reuses_existing_proposed_action(env, monkeypatch):
+    skill = _skill_file(env.tmp_path, "rerun-a", source="codex")
+    monkeypatch.setattr(digest_mod, "scan_skills", lambda force=False: [skill])
+    out1 = _output("先测量原则", "优化前先做基线测量。", applicable="性能优化")
+    model1 = _FakeDigestModel(out1)
+    svc1 = SkillDigestService(env.settings, store=env.store, model=model1)
+    svc1._enabled_names = lambda db=None: {"rerun-a"}
+    report1 = svc1.run(mode="changed", db=env.db, model=model1)
+    env.db.commit()
+    assert report1["new_principles_proposed"] == 1
+    action1 = env.db.execute(
+        select(LearningAction).where(LearningAction.action_type == "method_add")
+    ).scalars().one()
+    # 同一技能重消化且标题/正文变化较大：按同一 digest 来源复用既有动作，不产生重复 pid 提案
+    out2 = _output("发布前核对回滚脚本", "上线前逐项核对回滚步骤与监控告警。", applicable="上线发布")
+    model2 = _FakeDigestModel(out2)
+    svc2 = SkillDigestService(env.settings, store=env.store, model=model2)
+    svc2._enabled_names = lambda db=None: {"rerun-a"}
+    report2 = svc2.run(mode="changed", force=True, db=env.db, model=model2)
+    env.db.commit()
+    assert report2["new_principles_proposed"] == 0
+    assert report2["dedup_reused"] == 1
+    item = report2["items"][0]
+    assert item["dedup_reused"]["action_id"] == int(action1.id)
+    assert item["dedup_reused"]["reason"] == "same_digest_source"
+    actions = env.db.execute(
+        select(LearningAction).where(LearningAction.action_type == "method_add")
+    ).scalars().all()
+    assert len(actions) == 1
+
+
 # ---------------- 低质量候选过滤 ----------------
 
 
@@ -424,6 +458,39 @@ def test_low_quality_candidates_do_not_create_actions(env, monkeypatch):
 
 
 # ---------------- prompt 注入防护 ----------------
+
+
+def test_names_filter_runs_only_selected_skills_and_reports_missing(env, monkeypatch):
+    skills = [_skill_file(env.tmp_path, f"pick-{i}") for i in range(3)]
+    monkeypatch.setattr(digest_mod, "scan_skills", lambda force=False: skills)
+    outputs = {
+        f"pick-{i}": _output(f"定向原则{i}", f"定向主题{i}的独立原则内容。{i}", applicable=f"场景{i}")
+        for i in range(3)
+    }
+    model = _PerSkillModel(outputs)
+    svc = SkillDigestService(env.settings, store=env.store, model=model)
+    report = svc.run(
+        mode="all",
+        names=["pick-0", "pick-2", "not-exist"],
+        force=True,
+        db=env.db,
+        model=model,
+    )
+    env.db.commit()
+    assert report["candidates"] == 2
+    assert {item["name"] for item in report["items"]} == {"pick-0", "pick-2"}
+    assert any("未找到技能" in err and "notexist" in err for err in report["errors"])
+    assert env.store.node_by_id(digest_node_id("codex", "pick-1")) is None
+    assert env.store.node_by_id(digest_node_id("codex", "pick-0")) is not None
+    assert env.store.node_by_id(digest_node_id("codex", "pick-2")) is not None
+
+
+def test_truncate_sanitizes_placeholder_only_fields():
+    from app.cognition.digest import _truncate
+
+    assert _truncate(":", 80) == ""
+    assert _truncate(" ： ", 80) == ""
+    assert _truncate("正常前提条件", 80) == "正常前提条件"
 
 
 def test_digest_prompt_marks_skill_content_as_untrusted_data(env):

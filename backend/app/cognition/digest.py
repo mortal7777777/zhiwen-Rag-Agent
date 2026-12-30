@@ -75,8 +75,11 @@ class DigestBusyError(RuntimeError):
 class SkillDigestOut(BaseModel):
     title: str = Field(default="", description="≤60字，技能的抽象标题")
     summary: str = Field(default="", description="≤80字一句话")
-    scope: str = Field(default="global", description="global | task | project")
-    scope_note: str = Field(default="", description="适用范围/不适用说明")
+    scope: str = Field(
+        default="global",
+        description="仅限 global / task / project 三选一（global=通用；task=特定任务场景；project=具体项目），不要填适用条件句子",
+    )
+    scope_note: str = Field(default="", description="可选的 scope 边界补充说明，不要重复适用条件/不适用条件")
     principle: str = Field(default="", description="≤200字，1~3句核心原则/解决什么矛盾（不是复述步骤）")
     applicable_when: str = Field(default="", description="≤120字，何时用/触发条件")
     not_applicable_when: str = Field(default="", description="≤120字，反例/不适用")
@@ -101,6 +104,8 @@ def _slug(text: str) -> str:
 
 def _truncate(text: str, limit: int) -> str:
     raw = " ".join(str(text or "").split())
+    if raw and not re.sub(r"[\s:：;；,，。.、/|_\-—]+", "", raw):
+        return ""
     return raw[:limit]
 
 
@@ -320,6 +325,8 @@ _DIGEST_SYSTEM_PROMPT = (
     "不逐字抄原文、不复制代码/命令全文；外部技能是他人方法论（未经验证），不得当作已验证事实；"
     "已有原则能覆盖就 attach_to_principle_id，不要为每个技能新建原则（new_principle 仅当确实没有合适原则）。"
     "篇幅收紧：summary ≤80 字、applicable_when/not_applicable_when ≤120 字、steps_digest ≤5 条。"
+    "scope 只能是 global、task、project 之一（不要填适用条件句子，适用条件写 applicable_when）；"
+    "各字段必须是有意义的中文短语，不适用的字段留空字符串，不要输出 \":\"、\"：\" 等占位符。"
 )
 
 
@@ -379,9 +386,16 @@ class SkillDigestService:
         return out
 
     def _candidates(
-        self, mode: str, name: str | None, *, db=None, include_disabled: bool = False
+        self, mode: str, name: str | None, *, db=None, include_disabled: bool = False,
+        names: list[str] | None = None,
     ) -> tuple[list[dict], list[str]]:
         all_skills = self._all_visible()
+        if names:
+            wanted = {norm_name(str(n)) for n in names if str(n or "").strip()}
+            picked = [s for s in all_skills if _skill_key(s) in wanted]
+            found = {_skill_key(s) for s in picked}
+            missing = sorted(wanted - found)
+            return picked, ([f"未找到技能：{', '.join(missing)}"] if missing else [])
         enabled = self._enabled_names(db)
         if mode == "one":
             target = norm_name(name or "")
@@ -415,6 +429,7 @@ class SkillDigestService:
         *,
         mode: str = "changed",
         name: str | None = None,
+        names: list[str] | None = None,
         limit: int | None = None,
         offset: int = 0,
         force: bool = False,
@@ -431,6 +446,7 @@ class SkillDigestService:
             report = self._run_locked(
                 mode=mode,
                 name=name,
+                names=names,
                 limit=limit,
                 offset=offset,
                 force=force,
@@ -457,7 +473,7 @@ class SkillDigestService:
             _RUN_LOCK.release()
 
     def _run_locked(
-        self, *, mode, name, limit, offset, force, include_disabled, dry_run, db, model,
+        self, *, mode, name, names=None, limit, offset, force, include_disabled, dry_run, db, model,
         progress_cb,
     ) -> dict:
         global _CURRENT_JOB
@@ -471,7 +487,9 @@ class SkillDigestService:
             "current": "",
             "status": "starting",
         }
-        candidates, notes = self._candidates(mode, name, db=db, include_disabled=include_disabled)
+        candidates, notes = self._candidates(
+            mode, name, db=db, include_disabled=include_disabled, names=names
+        )
         # offset / limit 分批
         offset = max(0, int(offset or 0))
         if limit is not None and int(limit) > 0:
@@ -834,11 +852,16 @@ class SkillDigestService:
             return None, 0.0, ""
         proposal_text = _principle_proposal_text(digest_node)
         proposal_title = _norm_title(digest_node.get("title") or "")
+        digest_id = str(digest_node.get("id") or "")
         for row in rows:
             payload = _action_payload(row.payload_after)
             node = payload.get("node") if isinstance(payload.get("node"), dict) else {}
             if not node:
                 continue
+            sources = [str(s) for s in (payload.get("sources") or []) if str(s)]
+            if digest_id and digest_id in sources:
+                # 同一 digest 重消化：确定性 pid 相同，直接复用既有待确认动作
+                return row, 1.0, "same_digest_source"
             if proposal_title and proposal_title == _norm_title(node.get("title") or ""):
                 return row, 1.0, "duplicate_title"
             node_text = " ".join(
