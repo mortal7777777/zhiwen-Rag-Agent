@@ -1,0 +1,137 @@
+# 桌面端发布链路：推送 desktop-v* tag（或手动触发）时在 Windows runner 上
+# 构建前端 → 冻结后端 core → NSIS 安装包 → 发布 GitHub Release（含 latest.yml）。
+#
+# 发版步骤（本机）：
+#   1. cd desktop && node scripts/release.cjs --bump patch   # 改 package.json / lock 版本并本地验证构建
+#   2. git add desktop/package.json desktop/package-lock.json && git commit -m "chore(desktop): release vX.Y.Z"
+#   3. git tag desktop-vX.Y.Z && git push origin HEAD desktop-vX.Y.Z
+#
+# 已安装桌面端会经 electron-updater 检查 GitHub Releases 的 latest.yml 自动更新。
+# 注意：tag 必须与 desktop/package.json 的 version 一致（workflow 会校验）。
+name: desktop-release
+
+on:
+  push:
+    tags: ["desktop-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的已有 tag（如 desktop-v0.3.30；需与 desktop/package.json version 一致）"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: desktop/requirements-build-core.txt
+
+      - name: 校验 tag 与 package.json 版本一致
+        shell: pwsh
+        run: |
+          $version = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          if ("desktop-v$version" -ne $env:TAG) {
+            throw "tag=$env:TAG 与 desktop/package.json version=$version 不一致；请先提交版本号并打 tag desktop-v$version"
+          }
+
+      - name: 构建前端
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: 安装冻结核心构建依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r desktop/requirements-build-core.txt
+
+      - name: 构建冻结核心 sidecar
+        run: python desktop/scripts/build_backend_core.py
+
+      - name: 安装桌面依赖并跑纯逻辑自检
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run check
+
+      - name: 冻结核心冒烟
+        working-directory: desktop
+        run: npm run smoke:core
+
+      - name: 打包 NSIS 安装包
+        working-directory: desktop
+        run: npm run dist
+
+      - name: 校验安装包与更新元数据
+        shell: pwsh
+        run: |
+          $version = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          $exe = "desktop/release/zhiwen-setup-$version.exe"
+          if (!(Test-Path $exe)) { throw "缺少安装包 $exe" }
+          $latest = Get-Content desktop/release/latest.yml -Raw
+          if ($latest -notmatch "(?m)^version:\s*$([regex]::Escape($version))\s*$") {
+            throw "latest.yml 版本与 desktop/package.json ($version) 不一致"
+          }
+          Get-ChildItem "desktop/release/zhiwen-setup-$version.*" | Format-Table Name, Length
+          Get-ChildItem desktop/release/latest.yml | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release
+          path: |
+            desktop/release/zhiwen-setup-*.exe
+            desktop/release/zhiwen-setup-*.exe.blockmap
+            desktop/release/latest.yml
+          if-no-files-found: error
+
+  github-release:
+    needs: windows-installer
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-release
+          path: release-assets
+
+      - name: 创建或更新 GitHub Release 并上传安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          ls -la release-assets
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "知问 ZhiWen ${TAG#desktop-}" \
+              --generate-notes \
+              --latest
+          fi
+          gh release edit "$TAG" --latest || true

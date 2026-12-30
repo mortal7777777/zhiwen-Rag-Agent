@@ -1,17 +1,21 @@
 {
   "name": "zhiwen-desktop",
-  "version": "0.3.3",
+  "version": "0.3.30",
   "private": true,
   "description": "知问 ZhiWen 桌面客户端（Electron 薄壳原型）",
   "author": "ZhiWen",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "check": "node scripts/check_updates.cjs",
+    "check": "node scripts/check_updates.cjs && node scripts/check_core_source.cjs && node scripts/check_bootflow.cjs && node scripts/check_quit.cjs && node scripts/check_attention.cjs && node scripts/check_file_links.cjs && node scripts/check_local_stack.cjs && node scripts/check_startup.cjs && node scripts/check_terminal.cjs",
     "check:feed": "electron scripts/check_update_feed.cjs",
+    "build:frontend": "npm --prefix ../frontend run build",
+    "build:core": "node scripts/build_core.cjs",
+    "smoke:core": "node scripts/smoke_backend_core.cjs",
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win nsis --publish never",
-    "release": "electron-builder --win nsis --publish always"
+    "release": "node scripts/release.cjs",
+    "release:publish": "node scripts/release.cjs --publish"
   },
   "devDependencies": {
     "electron": "^45.4.1",
@@ -37,6 +41,10 @@
       {
         "from": "../frontend/dist",
         "to": "frontend-dist"
+      },
+      {
+        "from": "backend-core",
+        "to": "backend-core"
       }
     ],
     "win": {
@@ -55,7 +63,8 @@
       "perMachine": false,
       "createDesktopShortcut": true,
       "shortcutName": "知问",
-      "artifactName": "zhiwen-setup-${version}.exe"
+      "artifactName": "zhiwen-setup-${version}.exe",
+      "include": "installer.nsh"
     },
     "publish": {
       "provider": "github",
