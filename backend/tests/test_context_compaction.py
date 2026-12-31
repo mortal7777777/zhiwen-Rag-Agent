@@ -114,12 +114,14 @@ def test_compaction_resumes_past_high_water(svc_state):
 
 
 def test_token_high_water_triggers_compaction(svc_state):
-    """条数未超但 token 超自动压缩阈值（预算 90%）：同样压缩到上限条数。"""
+    """条数未超但 token 超自动压缩阈值（预算 90%）：按 token 目标保留最近一段。"""
     svc, state = svc_state
     state["rows"] = make_rows(70, content="字" * 1200)  # 每条约 800 token
     summary, window = svc.compact_conversation(None, 1)
     assert summary == "摘要"
-    assert len(window) == 60
+    # 预算 32K、阈值 90% 时保留目标 23040（≈28 条），而不是按 max_messages 留 60 条
+    assert len(window) == 28
+    assert state["up_to"] == 42  # rows[41] 的 id
     assert len(state["saved"]) == 1
 
 
@@ -515,3 +517,113 @@ def test_rows_to_history_keeps_complete_tool_round_unchanged():
     ai = [m for m in rebuilt if type(m).__name__ == "AIMessage" and getattr(m, "tool_calls", None)]
     assert len(ai) == 1 and ai[0].tool_calls[0]["id"] == "c1"
     assert [m.tool_call_id for m in rebuilt if type(m).__name__ == "ToolMessage"] == ["c1"]
+
+
+def _midturn_body(groups: int, tool_chars: int = 1600) -> list:
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    body = []
+    for i in range(groups):
+        body.append(HumanMessage(content=f"步骤{i}"))
+        body.append(
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "read_file", "args": {"path": f"f{i}.py"}, "id": f"c{i}"}
+                ],
+            )
+        )
+        body.append(
+            ToolMessage(content="字" * tool_chars, tool_call_id=f"c{i}", name="read_file")
+        )
+    return body
+
+
+def test_compact_midturn_no_trigger_returns_body(svc_state):
+    svc, _state = svc_state
+    called = []
+    svc._summarize = lambda *a, **k: called.append(1) or "摘要"
+    body = _midturn_body(2, tool_chars=20)
+    visible, st = svc.compact_midturn(body, None, db=None, conversation_id=1)
+    assert visible == body and st is None and not called
+
+
+def test_compact_midturn_drops_oldest_and_keeps_tool_groups(svc_state):
+    from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+
+    from app.agent.context.compact import _msg_tokens
+
+    svc, _state = svc_state
+    calls = []
+
+    def fake_summarize(batch, existing, limit=None):
+        calls.append((len(batch), existing))
+        return "轮内摘要"
+
+    svc._summarize = fake_summarize
+    body = _midturn_body(30)
+    visible, st = svc.compact_midturn(
+        body, None, db=None, conversation_id=1, existing_summary="旧摘要"
+    )
+    assert st and not st.get("failed")
+    assert st["summary"] == "轮内摘要" and st["up_to"] > 0
+    assert calls and calls[0][1] == "旧摘要"
+    assert isinstance(visible[0], SystemMessage)
+    assert "轮内摘要" in visible[0].content
+    # 保留的最近一段不拆散工具轮：不能以孤立 ToolMessage 开头
+    assert not isinstance(visible[1], ToolMessage)
+    tail = visible[1:]
+    for i, msg in enumerate(tail):
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            assert isinstance(tail[i + 1], ToolMessage)
+    budget = svc.history_budget_for(None, 1)
+    assert sum(_msg_tokens(m) for m in visible) <= svc.token_compact_target(budget) + 1200
+
+
+def test_compact_midturn_merges_existing_summary_on_next_trigger(svc_state):
+    svc, _state = svc_state
+    calls = []
+
+    def fake_summarize(batch, existing, limit=None):
+        calls.append(existing)
+        return f"摘要{len(calls)}"
+
+    svc._summarize = fake_summarize
+    body = _midturn_body(30)
+    _visible, st = svc.compact_midturn(body, None, db=None, conversation_id=1)
+    assert st and st["summary"] == "摘要1"
+    # 追加更多工具轮直到再次超水位：摘要应基于上一份轮内摘要继续合并
+    body2 = body + _midturn_body(20)
+    # 后 20 组的 id 与前 30 组重复不影响分组；补齐唯一 id 仅用于配对检查
+    visible2, st2 = svc.compact_midturn(
+        body2, st, db=None, conversation_id=1, existing_summary=None
+    )
+    assert st2 and st2["up_to"] > st["up_to"]
+    assert calls[-1] == "摘要1"
+    assert st2["summary"] == f"摘要{len(calls)}"
+    assert visible2[0].content.endswith(st2["summary"])
+
+
+def test_compact_midturn_failure_does_not_advance_or_retry(svc_state):
+    svc, _state = svc_state
+    calls = []
+    svc._summarize = lambda batch, existing, limit=None: calls.append(1) or None
+    body = _midturn_body(30)
+    visible, st = svc.compact_midturn(body, None, db=None, conversation_id=1)
+    assert visible == body
+    assert st and st.get("failed") is True and st["up_to"] == 0
+    visible2, st2 = svc.compact_midturn(body, st, db=None, conversation_id=1)
+    assert visible2 == body and st2 == st and len(calls) == 1
+
+
+def test_midturn_summary_boundary_mapping():
+    from app.agent.nodes.finalize import _midturn_summary_boundary
+
+    assert _midturn_summary_boundary([10, 20, 30], 3, 0, {}) is None
+    # 折叠边界落在历史前缀内
+    assert _midturn_summary_boundary([10, 20, 30], 3, 2, {}) == 20
+    # 历史前缀与行 id 数量不一致时不猜，交由兜底压缩
+    assert _midturn_summary_boundary([10, 20], 3, 2, {}) is None
+    # 折叠边界落到本轮新增消息（chain 下标 = up_to - prefix_len - 1）
+    assert _midturn_summary_boundary([10, 20, 30], 3, 5, {0: 101, 1: 102}) == 102
+    assert _midturn_summary_boundary([10, 20, 30], 3, 6, {0: 101, 1: 102}) is None

@@ -102,6 +102,9 @@ class Deps:
     # "messages": n}；finalize 写进 run_usage.resume_prefix 便于排查
     # "重启后重建前缀导致断缓存"。
     prefix_diagnostics: dict = field(default_factory=dict)
+    # 轮内自动压缩状态（请求级，不进检查点）：{"up_to": body 前缀条数,
+    # "summary": 摘要文本, "failed": bool}；finalize 据此把摘要与边界落库。
+    turn_compact: dict | None = None
 
 
 def runtime_of(deps: "Deps") -> SimpleNamespace:

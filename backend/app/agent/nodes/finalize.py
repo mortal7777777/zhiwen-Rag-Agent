@@ -106,6 +106,27 @@ def _fill_cited_from_history(
     return [*(sources or []), *(found[i] for i in sorted(found))]
 
 
+def _midturn_summary_boundary(
+    history_row_ids: list[int],
+    prefix_len: int,
+    up_to: int,
+    turn_row_ids: dict[int, int],
+) -> int | None:
+    """轮内压缩折叠边界（body 前 up_to 条）→ 对应的落库消息 id。
+
+    body = [历史前缀消息] + [本轮 chain[persist_start:] 消息]；历史段按
+    history_row_ids 一一对应（长度不一致时不猜，返回 None 走兜底压缩），
+    本轮段按 turn_row_ids（chain 相对下标 → 行 id）定位。
+    """
+    if up_to <= 0:
+        return None
+    if up_to <= prefix_len:
+        if len(history_row_ids) == prefix_len:
+            return history_row_ids[up_to - 1]
+        return None
+    return turn_row_ids.get(up_to - prefix_len - 1)
+
+
 def _dispatch_summary(state: AgentState, rt: dict | None) -> dict:
     """本轮派发汇总：轮数、子任务数、模式分布、错误与降级数。
 
@@ -427,6 +448,18 @@ def _finalize_node(state: AgentState, runtime) -> dict:
     # 持久化 user 消息 + assistant 消息
     assistant_msg = None
     messages_saved_ok = already_saved_messages
+    # 本轮新增消息在 chain[persist_start:] 中的下标 → 落库行 id（轮内自动压缩
+    # 摘要推进边界时要定位被折叠的最后一条消息）
+    turn_row_ids: dict[int, int] = {}
+
+    def _remember_turn_row(index: int, row) -> None:
+        row_id = getattr(row, "id", None)
+        if row_id is not None:
+            try:
+                turn_row_ids[index] = int(row_id)
+            except (TypeError, ValueError):
+                pass
+
     if db is not None and conv_id is not None and not already_saved_messages:
         try:
             # 工具轮消息持久化（缓存前缀保真 + 跨轮工具记忆）：
@@ -450,7 +483,7 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     if isinstance(chain[idx], HumanMessage):
                         persist_start = idx + 1
                         break
-            def _save_user_row() -> None:
+            def _save_user_row():
                 # 带图问题：图片引用记在 user 行 tool_trace 的内部元数据里，
                 # 历史重建时按引用还原多模态 HumanMessage（前缀缓存保真）
                 images = state.get("images") or []
@@ -459,7 +492,7 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     refs = persist_user_images(settings, images)
                     if refs:
                         user_trace = [{USER_IMAGE_META_KEY: refs}]
-                repo.add_message(
+                return repo.add_message(
                     db,
                     conv_id,
                     "user",
@@ -468,7 +501,7 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                 )
 
             q_inserted = False
-            for m in chain[persist_start:]:
+            for j, m in enumerate(chain[persist_start:]):
                 if isinstance(m, HumanMessage):
                     kb_paths = (getattr(m, "additional_kwargs", None) or {}).get(
                         KB_VISION_PATHS_KEY
@@ -476,21 +509,24 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     if isinstance(kb_paths, list) and kb_paths:
                         # 知识库检索图注入消息：只存文本 + 图片路径标记（不存
                         # base64），重建时由 agent 节点按路径加载后展开
-                        repo.add_message(
+                        row = repo.add_message(
                             db,
                             conv_id,
                             "system",
                             kb_vision_marker_json(str(m.content or ""), kb_paths),
                         )
+                        _remember_turn_row(j, row)
                         continue
                     if not q_inserted:
-                        _save_user_row()
+                        row = _save_user_row()
+                        _remember_turn_row(j, row)
                         q_inserted = True
                     continue
                 if isinstance(m, SystemMessage):
-                    repo.add_message(db, conv_id, "system", m.content)
+                    row = repo.add_message(db, conv_id, "system", m.content)
+                    _remember_turn_row(j, row)
                 elif isinstance(m, ToolMessage):
-                    repo.add_message(
+                    row = repo.add_message(
                         db,
                         conv_id,
                         "tool",
@@ -502,6 +538,7 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                             }
                         ],
                     )
+                    _remember_turn_row(j, row)
                 elif isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
                     marker = {"__tool_calls__": list(m.tool_calls)}
                     # DeepSeek 思考模式的 reasoning_content 需随消息原样传回，
@@ -520,12 +557,13 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     ).get("anthropic_thinking")
                     if thinking_blocks:
                         marker["__thinking__"] = list(thinking_blocks)
-                    repo.add_message(
+                    row = repo.add_message(
                         db,
                         conv_id,
                         "assistant",
                         json.dumps(marker, ensure_ascii=False),
                     )
+                    _remember_turn_row(j, row)
                 # 无 tool_calls 的 AIMessage（最终回答）单独落库，这里跳过
             if not q_inserted:
                 _save_user_row()
@@ -552,6 +590,57 @@ def _finalize_node(state: AgentState, runtime) -> dict:
             # （2026-09-24 实测：tool_trace 溢出后 agent_runs 与轨迹压缩一起丢）
             db.rollback()
             logger.warning("保存对话消息失败：%s", exc)
+
+    # 轮内自动压缩摘要落库：把本轮工具循环中途生成的摘要与折叠边界写入会话，
+    # 上下文面板立即反映压缩结果，下一轮 prepare 直接用新摘要不再重复压缩。
+    if (
+        db is not None
+        and conv_id is not None
+        and messages_saved_ok
+        and not already_saved_messages
+        and isinstance(getattr(deps, "turn_compact", None), dict)
+    ):
+        try:
+            tc = deps.turn_compact or {}
+            summary = str(tc.get("summary") or "").strip()
+            up_to = int(tc.get("up_to") or 0)
+            boundary_id = None
+            if summary and up_to > 0 and not tc.get("failed"):
+                prefix_len = len(getattr(deps, "prefix_messages", None) or [])
+                hist_ids: list[int] = []
+                for item in state.get("history_row_ids") or []:
+                    try:
+                        hist_ids.append(int(item))
+                    except (TypeError, ValueError):
+                        continue
+                boundary_id = _midturn_summary_boundary(
+                    hist_ids, prefix_len, up_to, turn_row_ids
+                )
+            if boundary_id:
+                repo.save_summary(db, conv_id, summary, int(boundary_id))
+                rt["midturn_summary_saved"] = int(boundary_id)
+                logger.info(
+                    "轮内自动压缩摘要落库：conv=%s 边界消息=%s 摘要=%d 字",
+                    conv_id,
+                    boundary_id,
+                    len(summary),
+                )
+            elif summary or tc.get("failed"):
+                # 映射不到边界（续跑重建前缀/消息未落库等）：按 DB 窗口兜底压缩
+                saved, _window = service.context.compact_conversation(db, conv_id)
+                if saved:
+                    rt["midturn_summary_saved"] = True
+                    logger.info(
+                        "轮内自动压缩摘要兜底落库：conv=%s 摘要=%d 字",
+                        conv_id,
+                        len(saved),
+                    )
+        except Exception as exc:
+            logger.warning("轮内自动压缩摘要落库失败：%s", exc)
+            try:
+                db.rollback()
+            except Exception:
+                pass
 
     # 会话进程通知已随 D 块进入本轮模型输入且消息已落库 → 标记 delivered
     process_notice_ids = rt.get("process_notice_ids") or []
@@ -634,6 +723,11 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     ),
                     # 轮内纠偏补丁触发次数（P1-3）：按数据淘汰补丁，而不是只增不减
                     "patches": dict(rt.get("patches") or {}),
+                    # 轮内自动压缩次数与摘要字数（工具循环中途上下文超水位触发）
+                    "midturn_compactions": int(rt.get("midturn_compactions") or 0),
+                    "midturn_summary_chars": int(
+                        rt.get("midturn_summary_chars") or 0
+                    ),
                     # 写后回读/答复核对的观测值：mutation 数 + 缺口事实数
                     "mutation_count": len(rt.get("mutation_ledger") or []),
                     "answer_lint_missing": rt.get("answer_lint_missing"),

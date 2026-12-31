@@ -947,7 +947,14 @@ def _prepare_node(state: AgentState, runtime) -> dict:
                 if isinstance(prev_usage, dict)
                 else None
             )
-            if prev_chain:
+            # 上一轮做过轮内自动压缩时，实际发送链是压缩后的视图（与落库完整
+            # 历史本就不同），不算前缀分歧，跳过告警避免误报。
+            prev_midturn = (
+                int(prev_usage.get("midturn_compactions") or 0)
+                if isinstance(prev_usage, dict)
+                else 0
+            )
+            if prev_chain and not prev_midturn:
                 for i in range(min(len(prev_chain), len(chain_hashes))):
                     if prev_chain[i] != chain_hashes[i]:
                         divergence = i

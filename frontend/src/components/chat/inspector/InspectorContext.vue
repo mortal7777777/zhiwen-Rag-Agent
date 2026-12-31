@@ -79,7 +79,8 @@
           </el-select>
         </div>
         <div class="ictx-hint">
-          历史 token 预算达到该比例时，下一轮自动压缩并保留阈值约 80% 的近期消息<span
+          历史 token 预算达到该比例时自动压缩（工具循环中途与每轮开始前都会检查）
+          并保留阈值约 80% 的近期消息<span
             v-if="stats.history_high_water_tokens"
           >（当前水位 {{ fmt(stats.history_high_water_tokens) }} tokens）</span>。
         </div>

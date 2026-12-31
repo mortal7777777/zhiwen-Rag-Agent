@@ -12,7 +12,7 @@ import re
 import threading
 from datetime import datetime, timedelta
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -196,6 +196,94 @@ def _token_cutoff(window: list[dict], budget: int) -> int:
     return max(0, groups[kept_start_idx][0])
 
 
+# 轮内自动压缩插入模型视图的摘要行（与 DB 摘要 D 块同一前缀，便于识别/去重）
+_MIDTURN_SUMMARY_PREFIX = "以下是对本会话早期内容的摘要（供参考）：\n"
+
+
+def _msg_text(msg) -> str:
+    """消息正文（兼容 Anthropic content 块列表）。"""
+    content = getattr(msg, "content", None)
+    if isinstance(content, str):
+        return content
+    return message_text(content) or ""
+
+
+def _msg_tokens(msg) -> int:
+    """按 estimate_tokens 同口径估算一条消息的 token（含工具调用/思考回传）。
+
+    工具轮 AIMessage 的正文不可见（过渡思考已丢弃），但 tool_calls、
+    reasoning_content / anthropic_thinking 都会随请求回传并计入输入；
+    漏算会让轮内水位明显偏低。
+    """
+    if isinstance(msg, AIMessage):
+        parts = [_msg_text(msg)]
+        tool_calls = getattr(msg, "tool_calls", None) or []
+        if tool_calls:
+            parts.append(
+                json.dumps({"__tool_calls__": tool_calls}, ensure_ascii=False, default=str)
+            )
+        extra = getattr(msg, "additional_kwargs", None) or {}
+        reasoning = extra.get("reasoning_content")
+        if reasoning:
+            parts.append(str(reasoning))
+        thinking = extra.get("anthropic_thinking")
+        if thinking:
+            parts.append(json.dumps(thinking, ensure_ascii=False, default=str))
+        return estimate_tokens("\n".join(p for p in parts if p))
+    return estimate_tokens(_msg_text(msg))
+
+
+def _msg_to_row(msg) -> dict:
+    if isinstance(msg, AIMessage):
+        tool_calls = getattr(msg, "tool_calls", None) or []
+        if tool_calls:
+            content = json.dumps(
+                {"__tool_calls__": tool_calls}, ensure_ascii=False, default=str
+            )
+        else:
+            content = _msg_text(msg)
+        return {"role": "assistant", "content": content}
+    if isinstance(msg, ToolMessage):
+        return {
+            "role": "tool",
+            "content": _msg_text(msg),
+            "tool_trace": [
+                {
+                    "tool_call_id": getattr(msg, "tool_call_id", "") or "",
+                    "name": getattr(msg, "name", "") or "",
+                }
+            ],
+        }
+    if isinstance(msg, HumanMessage):
+        return {"role": "user", "content": _msg_text(msg)}
+    if isinstance(msg, SystemMessage):
+        return {"role": "system", "content": _msg_text(msg)}
+    return {"role": "other", "content": _msg_text(msg)}
+
+
+def _msgs_to_rows(messages: list) -> list[dict]:
+    return [_msg_to_row(m) for m in messages]
+
+
+def _msg_group_bounds(messages: list) -> list[tuple[int, int]]:
+    """把内存消息切成原子组：AIMessage(tool_calls) 与其后的 ToolMessage 不可拆。"""
+    bounds: list[tuple[int, int]] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            j = i + 1
+            while j < n and isinstance(messages[j], ToolMessage):
+                j += 1
+            bounds.append((i, j))
+            i = j
+        else:
+            bounds.append((i, i + 1))
+            i += 1
+    return bounds
+
+
 def _render_batch(batch: list[dict], max_chars: int = 20000, per_message: int = 1000) -> str:
     """把消息批渲染进摘要提示词，超预算时保留**最早 20% + 最新 80%**。
 
@@ -287,10 +375,12 @@ class CompactMixin:
             # 摘要边界晚于全部可见消息（消息被清理/编辑过）：退回全量
             window = rows
         window_tokens = sum(estimate_tokens(r["content"]) for r in window)
-        # 高水位：条数 1.5×上限 或 token 超自动压缩阈值才触发（压缩一次值得断一次缓存）
         high_messages = max_messages + max_messages // 2
         high_tokens = self.token_high_water(budget)
-        if len(window) <= high_messages and window_tokens <= high_tokens:
+        cutoff, triggered = self._compaction_cutoff(
+            window, window_tokens, max_messages, budget
+        )
+        if not triggered:
             return old_summary, window
 
         # token 超水位但条数未触发：先折叠旧工具输出（零 LLM、结果确定），
@@ -300,15 +390,12 @@ class CompactMixin:
                 window_tokens = sum(
                     estimate_tokens(str(r.get("content") or "")) for r in window
                 )
-                if window_tokens <= high_tokens:
+                cutoff, triggered = self._compaction_cutoff(
+                    window, window_tokens, max_messages, budget
+                )
+                if not triggered or cutoff == 0:
                     return old_summary, window
 
-        cutoff = max(0, len(window) - max(4, max_messages))
-        if cutoff == 0 and window_tokens > high_tokens:
-            # 条数没到上限但 token 已超水位：按 token 保留最近一段并生成摘要
-            # （旧实现直接返回，导致长会话每轮静默 trim、早期内容无摘要丢失）
-            cutoff = _token_cutoff(window, self.token_compact_target(budget))
-        cutoff = _align_cutoff_to_groups(window, cutoff)
         if cutoff == 0:
             # 单条超长/无可安全切分：不压缩，交给 trim 裁剪
             return old_summary, window
@@ -322,6 +409,124 @@ class CompactMixin:
             return old_summary, window
         repo.save_summary(db, conversation_id, summary, cutoff_id)
         return summary, window[cutoff:]
+
+
+    def _compaction_cutoff(
+        self,
+        window: list[dict],
+        window_tokens: int,
+        max_messages: int,
+        budget: int,
+    ) -> tuple[int, bool]:
+        """按条数/token 两种高水位计算对齐后的压缩切点与是否触发。
+
+        条数未到高水位时不能套用 len-max_messages 的条数切点：长工具轮会话
+        每行很重，400 条仍可能远超 token 预算；反过来 token 超水位就必须
+        按 token 目标切到目标以内，否则压完下一轮仍超限、每轮重复压缩。
+        """
+        high_messages = max_messages + max_messages // 2
+        count_trigger = len(window) > high_messages
+        token_trigger = window_tokens > self.token_high_water(budget)
+        cutoff = 0
+        if count_trigger:
+            cutoff = max(0, len(window) - max(4, max_messages))
+        if token_trigger:
+            cutoff = max(cutoff, _token_cutoff(window, self.token_compact_target(budget)))
+        return _align_cutoff_to_groups(window, cutoff), (count_trigger or token_trigger)
+
+
+    def compact_midturn(
+        self,
+        body: list,
+        state: dict | None,
+        *,
+        db: Session | None = None,
+        conversation_id: int | None = None,
+        existing_summary: str | None = None,
+    ) -> tuple[list, dict | None]:
+        """工具循环中途的自动压缩（只改写本轮模型可见视图，不改 state/DB 消息）。
+
+        body = 静态核心之后、随本轮纯追加的消息（历史前缀 + D 块 + 问题 + 工具轮）。
+        state 记录已经折叠进摘要的 body 前缀长度与摘要文本，随 Deps 存活一轮；
+        visible 返回 [摘要 SystemMessage] + 未折叠 tail。高水位与 DB 压缩同口径；
+        触发后按 token 压缩目标保留最近原子组（工具轮不可拆），摘要经
+        `_summarize` 合并 existing_summary（DB 已有摘要），失败不推进边界。
+        """
+        body = list(body or [])
+        st = dict(state) if isinstance(state, dict) else None
+        start = int((st or {}).get("up_to") or 0)
+        if start < 0 or start > len(body):
+            start = 0
+            st = None
+        summary = str((st or {}).get("summary") or "").strip() or None
+        tail = body[start:]
+
+        def _is_old_summary(msg) -> bool:
+            return isinstance(msg, SystemMessage) and str(msg.content or "").startswith(
+                "以下是对本会话早期内容的摘要"
+            )
+
+        # 已有轮内摘要时，旧摘要 D 块（若仍在 tail）不重复展示
+        visible_tail = [m for m in tail if not (summary and _is_old_summary(m))]
+        visible = (
+            [SystemMessage(content=_MIDTURN_SUMMARY_PREFIX + summary)] + visible_tail
+            if summary
+            else visible_tail
+        )
+        max_messages = int(effective(self.settings, "history_max_messages") or 400)
+        budget = self.history_budget_for(db, conversation_id)
+        high_tokens = self.token_high_water(budget)
+        high_messages = max_messages + max_messages // 2
+        visible_tokens = sum(_msg_tokens(m) for m in visible)
+        if visible_tokens <= high_tokens and len(visible) <= high_messages:
+            return visible, st
+        if st and st.get("failed"):
+            return visible, st
+        groups = _msg_group_bounds(tail)
+        if not groups:
+            return visible, st
+        target = self.token_compact_target(budget)
+        summary_overhead = estimate_tokens(_MIDTURN_SUMMARY_PREFIX + (summary or ""))
+        kept_start = len(groups)
+        kept_msgs = 0
+        total = 0
+        for gi in range(len(groups) - 1, -1, -1):
+            s, e = groups[gi]
+            toks = sum(_msg_tokens(tail[j]) for j in range(s, e))
+            if kept_start < len(groups) and (
+                summary_overhead + total + toks > target
+                or kept_msgs + (e - s) > max_messages
+            ):
+                break
+            total += toks
+            kept_msgs += e - s
+            kept_start = gi
+        if kept_start == 0 or kept_start >= len(groups):
+            return visible, st
+        drop_in_tail = groups[kept_start][0]
+        if drop_in_tail <= 0:
+            return visible, st
+        drop_end = start + drop_in_tail
+        rows = _msgs_to_rows(body[start:drop_end])
+        if not rows:
+            return visible, st
+        merged = self._summarize(
+            rows,
+            summary or existing_summary,
+            limit=self._summary_limit(db, conversation_id),
+        )
+        if not merged:
+            return visible, {
+                "up_to": start,
+                "summary": summary or "",
+                "failed": True,
+            }
+        new_state = {"up_to": drop_end, "summary": merged}
+        new_tail = [m for m in body[drop_end:] if not _is_old_summary(m)]
+        return (
+            [SystemMessage(content=_MIDTURN_SUMMARY_PREFIX + merged)] + new_tail,
+            new_state,
+        )
 
 
     def _degrade_tool_rows(self, db: Session | None, window: list[dict]) -> int:
@@ -387,15 +592,12 @@ class CompactMixin:
         high_messages = max_messages + max_messages // 2
         high_tokens = self.token_high_water(budget)
         auto_compact_pct = self.auto_compact_at_pct()
-        count_trigger = len(window) > high_messages
-        token_trigger = window_tokens > high_tokens
-        trigger = count_trigger or token_trigger
-        # 预计下一轮的发送窗口：先按压缩切点（条数/ token 两种），再走 trim。
+        # 预计下一轮的发送窗口：先按压缩切点（条数/ token 两种，与
+        # compact_conversation 同口径），再走 trim。
         # 面板显示"实际会发多少"，而不是压缩前的整窗估算。
-        cutoff = max(0, len(window) - max(4, max_messages))
-        if cutoff == 0 and token_trigger:
-            cutoff = _token_cutoff(window, self.token_compact_target(budget))
-        cutoff = _align_cutoff_to_groups(window, cutoff)
+        cutoff, trigger = self._compaction_cutoff(
+            window, window_tokens, max_messages, budget
+        )
         projected = window[cutoff:] if cutoff else window
         sent_rows = trim_history_for_budget(projected, budget)
         sent_tokens = sum(estimate_tokens(r["content"]) for r in sent_rows)

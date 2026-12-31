@@ -358,9 +358,55 @@ def _agent_node(state: AgentState, runtime) -> dict:
         state["last_call_warned"] = True
         messages.append(SystemMessage(content=LAST_CALL_WARNING))
 
+    # ---- 轮内自动压缩（工具循环中途上下文超水位时触发）----
+    # 只改写本次模型调用的可见视图（摘要行 + 最近原子组），state["messages"]
+    # 保持完整供 finalize 落库；摘要与折叠边界在 finalize 写入会话摘要表。
+    compacted_messages = messages
+    try:
+        compact_db = getattr(deps, "db", None)
+        compact_conv = state.get("conversation_id")
+        ctx = (
+            getattr(service, "context", None)
+            if compact_db is not None and compact_conv is not None
+            else None
+        )
+        if ctx is not None:
+            prev_state = getattr(deps, "turn_compact", None)
+            if not isinstance(prev_state, dict):
+                prev_state = None
+            prev_up_to = int(prev_state.get("up_to") or 0) if prev_state else 0
+            visible_body, compact_state = ctx.compact_midturn(
+                messages[history_insert_at:],
+                prev_state,
+                db=compact_db,
+                conversation_id=compact_conv,
+                existing_summary=state.get("summary_text"),
+            )
+            deps.turn_compact = compact_state
+            if isinstance(compact_state, dict) and compact_state.get("summary"):
+                compacted_messages = messages[:history_insert_at] + visible_body
+                new_up_to = int(compact_state.get("up_to") or 0)
+                if new_up_to > prev_up_to:
+                    rt["midturn_compactions"] = (
+                        int(rt.get("midturn_compactions") or 0) + 1
+                    )
+                    rt["midturn_summary_chars"] = len(
+                        str(compact_state.get("summary") or "")
+                    )
+                    logger.info(
+                        "轮内自动压缩：折叠 %d 条消息，摘要 %d 字",
+                        new_up_to,
+                        rt["midturn_summary_chars"],
+                    )
+    except Exception as exc:  # noqa: BLE001 - 压缩失败不阻断本轮主循环
+        logger.warning("轮内自动压缩失败：%s", exc)
+        compacted_messages = messages
+
     # 知识库检索图占位消息按原位置展开（纯追加链：不再于每次迭代尾部临时追加）。
     # 必须在最后一次 append 之后计算，否则提示消息不会进入本次请求。
-    model_messages = _expand_kb_vision_messages(messages, service.rag, settings)
+    model_messages = _expand_kb_vision_messages(
+        compacted_messages, service.rag, settings
+    )
     # 记录本次实际发送链的完整指纹（含历史前缀、D 块、视觉展开内容与 thinking）：
     # finalize 落库到 token_usage，下一轮 prepare 据此逐条核验跨轮纯追加前缀
     rt["last_sent_chain_len"] = len(model_messages)

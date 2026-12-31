@@ -135,10 +135,11 @@ def test_zero_iteration_budget_means_unlimited(monkeypatch):
         >= 100_000
     )
 
-    # 普通档不限、任务档显式设值：任务态尊重显式任务预算
+    # 0=不限制在取大语义里是无穷大：任一档为 0，任务态同样不限制
+    # （避免「普通档设 0=不限制」却仍被残留的项目任务预算 80 掐断）
     monkeypatch.setattr(runtime_config, "_overrides", {"agent_max_iterations": 0})
     assert _iteration_limit({"task_mode": False}, settings) == 0
-    assert _iteration_limit({"task_mode": True}, settings) == 50
+    assert _iteration_limit({"task_mode": True}, settings) == 0
 
     # 任务档不限（0）：普通/任务都不限
     monkeypatch.setattr(runtime_config, "_overrides", {"agent_task_max_iterations": 0})

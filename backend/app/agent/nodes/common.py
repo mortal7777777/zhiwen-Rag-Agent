@@ -113,18 +113,16 @@ def _iteration_budget(settings, key: str, fallback: int) -> int:
 def _iteration_limit(state: AgentState, settings) -> int:
     """当前轮次的工具调用上限；0=不限制。
 
-    任务态：task=0 即不限制；task>0 且普通档不限时按显式 task 预算；两档
-    都为正时取较大值（历史口径：任务预算不低于普通档）。
+    两档预算任一为 0（不限制）时，非任务态与任务态都不设上限（0 在取大语义里
+    是无穷大）；两档都是正整数时任务态取较大值（历史口径：任务预算不低于普通档）。
     """
-    if state.get("task_mode"):
-        normal = _iteration_budget(settings, "agent_max_iterations", 20)
-        task = _iteration_budget(settings, "agent_task_max_iterations", 24)
-        if task == 0:
-            return 0
-        if normal == 0:
-            return task
-        return max(normal, task)
-    return _iteration_budget(settings, "agent_max_iterations", 20)
+    normal = _iteration_budget(settings, "agent_max_iterations", 20)
+    if not state.get("task_mode"):
+        return normal
+    task = _iteration_budget(settings, "agent_task_max_iterations", 24)
+    if normal == 0 or task == 0:
+        return 0
+    return max(normal, task)
 
 
 def _failure_limit(state: AgentState, settings) -> int:
