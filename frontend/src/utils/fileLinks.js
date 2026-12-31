@@ -27,6 +27,9 @@ const WINDOWS_PATH_RE =
 const RELATIVE_PATH_RE =
   /[^<>:"|?*\r\n\\/\s]+[\\/](?:[^<>:"|?*\r\n\\/\s]+[\\/])*[^<>:"|?*\r\n\\/\s]+\.[A-Za-z0-9]{1,8}/g
 const URL_SPLIT_RE = /(\b(?:https?|ftp):\/\/[^\s<>"']+)/gi
+// 行内代码里的 `path/to/file.py:12` / `:12-20` / `#L12-L20`（审查模式常带行号），
+// 后面允许跟一段说明（如 `api/settings.py:419 /settings/import`）。
+const LINE_SUFFIX_RE = /^(.*?)(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)(?=$|[\s,，;；、)）])/
 
 function hasFileExtension(value) {
   // 扩展名至少包含一个字母：避免把 0.3.4 这类版本号当成 .4 文件。
@@ -62,6 +65,13 @@ export function fileNameFromPath(value) {
   return text.split(/[\\/]/).filter(Boolean).pop() || text
 }
 
+function stripLineSuffix(value) {
+  const match = LINE_SUFFIX_RE.exec(value)
+  if (!match) return value
+  const base = match[1].trim()
+  return hasFileExtension(base) ? base : value
+}
+
 export function normalizeFileHref(href) {
   let value = String(href || '').trim()
   if (!value) return ''
@@ -84,13 +94,14 @@ export function normalizeFileHref(href) {
       // 保留原值，让主进程给出路径错误
     }
   }
-  return value
+  return stripLineSuffix(value)
 }
 
 /** 是否为本地文件 href（Markdown 链接 / 行内代码）。 */
 export function isLocalFileHref(href) {
   const value = normalizeFileHref(href)
   if (!value) return false
+  if (/[*?]/.test(value)) return false // 通配符（如 check_*.mjs）不是可打开的本地文件
   const isWindowsDrive = /^[A-Za-z]:[\\/]/.test(value)
   if (!isWindowsDrive && /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) return false // http/mailto/javascript/data...
   if (value.startsWith('#') || value.startsWith('//')) return false

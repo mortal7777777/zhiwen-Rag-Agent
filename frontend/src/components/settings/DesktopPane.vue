@@ -235,6 +235,10 @@
           连接设置可切换本机/远程后端与访问令牌；卸载请使用系统「应用与功能」里的知问条目。
         </div>
       </div>
+
+      <div class="settings-save-row">
+        <SettingsDefaultsButton :busy="resettingDefaults" @click="resetDefaults" />
+      </div>
     </template>
   </div>
 </template>
@@ -247,6 +251,8 @@
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
 import {
   SHORTCUT_GROUPS,
   detectShortcutPlatform,
@@ -510,6 +516,37 @@ async function saveHotkey() {
 async function saveProjectRoot() {
   const res = await apply({ projectRoot: projectRootDraft.value })
   if (res.ok) ElMessage.success('项目根目录已保存')
+}
+
+const resettingDefaults = ref(false)
+async function resetDefaults() {
+  if (!available || resettingDefaults.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将恢复应用设置为默认值：关闭开机自启、关闭窗口收进托盘、开启自动检查更新与通知、全局快捷键恢复默认、清空项目根目录覆盖。连接方式与访问令牌不受影响。确定继续吗？',
+      '使用默认值',
+      { type: 'warning', confirmButtonText: '恢复默认', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  resettingDefaults.value = true
+  try {
+    const res = await shell.resetDesktopConfig?.()
+    if (!res || !res.ok) {
+      ElMessage.error(res?.error || '恢复默认失败')
+      return
+    }
+    Object.assign(form, res.config || {})
+    hotkeyDraft.value = form.globalHotkey || ''
+    projectRootDraft.value = form.projectRoot || ''
+    resetHotkeyCapture()
+    ElMessage.success('已恢复默认应用设置')
+  } catch {
+    ElMessage.error('恢复默认失败')
+  } finally {
+    resettingDefaults.value = false
+  }
 }
 
 async function checkUpdates() {

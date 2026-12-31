@@ -1,6 +1,6 @@
 {
   "name": "zhiwen-desktop",
-  "version": "0.3.31",
+  "version": "0.3.32",
   "private": true,
   "description": "知问 ZhiWen 桌面客户端（Electron 薄壳原型）",
   "author": "ZhiWen",

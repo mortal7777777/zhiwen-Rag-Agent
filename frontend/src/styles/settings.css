@@ -448,6 +448,37 @@
 
 .settings-save-row {
   padding-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-defaults-link {
+  margin-left: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font-size: var(--font-xs);
+  line-height: 1.4;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.settings-defaults-link:hover:not(:disabled) {
+  color: var(--primary-text);
+}
+
+.settings-defaults-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: 2px;
+}
+
+.settings-defaults-link:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .tools-test-row {

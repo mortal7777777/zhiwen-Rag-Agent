@@ -2114,6 +2114,18 @@ function registerIpc() {
     if (!fromMain(event)) throw new Error('forbidden')
     return applyDesktopConfigPatch(patch)
   })
+  ipcMain.handle('shell:reset-desktop-config', (event) => {
+    if (!fromMain(event)) throw new Error('forbidden')
+    const d = config.DEFAULTS
+    return applyDesktopConfigPatch({
+      launchAtLogin: d.launchAtLogin,
+      notifications: d.notifications,
+      minimizeToTray: d.minimizeToTray,
+      autoCheckUpdates: d.autoCheckUpdates,
+      globalHotkey: d.globalHotkey,
+      projectRoot: d.projectRoot,
+    })
+  })
   ipcMain.handle('shell:check-updates', async (event) => {
     if (!fromMain(event)) throw new Error('forbidden')
     return checkForUpdates(true)

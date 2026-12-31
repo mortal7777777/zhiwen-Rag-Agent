@@ -209,6 +209,37 @@ export function useAppearance() {
     }
   }
 
+  /** 设置页「使用默认值」：恢复默认外观并立即应用、写回 localStorage。 */
+  function resetAppearance() {
+    theme.value = 'system'
+    contentWidth.value = '100%'
+    styleMode.value = 'default'
+    layoutMode.value = 'standard'
+    fontMode.value = 'auto'
+    mergedSidebar.value = false
+    homeStyle.value = 'classic'
+    groupSessionsByWorkspace.value = true
+    applyTheme()
+    applyWidth()
+    applyStyle()
+    applyLayout()
+    applyFont()
+    applySidebar()
+    applyHomeStyle()
+    try {
+      localStorage.setItem(THEME_KEY, theme.value)
+      localStorage.setItem(WIDTH_KEY, contentWidth.value)
+      localStorage.setItem(STYLE_KEY, styleMode.value)
+      localStorage.setItem(LAYOUT_KEY, layoutMode.value)
+      localStorage.setItem(FONT_KEY, fontMode.value)
+      localStorage.setItem(SIDEBAR_KEY, mergedSidebar.value ? '1' : '0')
+      localStorage.setItem(HOME_KEY, homeStyle.value)
+      localStorage.setItem(GROUP_WS_KEY, groupSessionsByWorkspace.value ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }
+
   /** onMounted 时应用初始外观。 */
   function mount() {
     applyTheme()
@@ -238,5 +269,6 @@ export function useAppearance() {
     applySidebar,
     init,
     mount,
+    resetAppearance,
   }
 }

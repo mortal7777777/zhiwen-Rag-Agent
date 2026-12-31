@@ -73,6 +73,7 @@ contextBridge.exposeInMainWorld('zhiwenShell', {
   getAppVersion: () => ipcRenderer.invoke('shell:get-app-version'),
   getDesktopConfig: () => ipcRenderer.invoke('shell:get-desktop-config'),
   saveDesktopConfig: (patch) => ipcRenderer.invoke('shell:save-desktop-config', patch || {}),
+  resetDesktopConfig: () => ipcRenderer.invoke('shell:reset-desktop-config'),
   checkForUpdates: () => ipcRenderer.invoke('shell:check-updates'),
   getUpdateState: () => ipcRenderer.invoke('shell:get-update-state'),
   openUpdatePage: () => ipcRenderer.invoke('shell:open-update-page'),

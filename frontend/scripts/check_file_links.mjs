@@ -39,6 +39,20 @@ assert.equal(isLocalFileHref('release/foo'), false)
 assert.equal(isLocalFileHref('\\\\server\\share\\a.txt'), false)
 assert.equal(normalizeFileHref('desktop/my%20file.exe'), 'desktop/my file.exe')
 
+// 审查模式常见的 `路径:行号` 引用：链接目标是去掉行号后的文件路径
+assert.equal(isLocalFileHref('foo.py:12'), true)
+assert.equal(isLocalFileHref('foo.py:12-20'), true)
+assert.equal(isLocalFileHref('backend/app/api_auth.py:243-262'), true)
+assert.equal(isLocalFileHref('backend/app/api_auth.py#L243-L262'), true)
+assert.equal(normalizeFileHref('backend/app/api_auth.py:243-262'), 'backend/app/api_auth.py')
+assert.equal(normalizeFileHref('api/settings.py:419 /settings/import'), 'api/settings.py')
+assert.equal(normalizeFileHref('desktop/main.cjs:594-596、701-703'), 'desktop/main.cjs')
+assert.equal(normalizeFileHref('C:\\Users\\demo\\a.pdf:12'), 'C:\\Users\\demo\\a.pdf')
+assert.equal(isLocalFileHref(':977 /permission-rules/import-allowlist'), false)
+// 通配符是模式不是文件，不生成文件链接
+assert.equal(isLocalFileHref('preload*.cjs'), false)
+assert.equal(isLocalFileHref('check_*.mjs'), false)
+
 const one = splitPlainFilePaths('见 desktop/release/zhiwen-setup-0.3.4.exe，已完成')
 assert.deepEqual(one, [
   { text: '见 ' },

@@ -137,17 +137,20 @@
         <span class="settings-label">预算与稳定性</span>
       </div>
       <div class="provider-hint">
-        工具调用预算用尽会强制收尾（回复“继续”可接着做）；失败不占预算，
+        工具调用预算默认 0 表示不限制（仍受连续失败上限、卡死看门狗与手动停止约束）；
+        填正整数可显式收紧，用尽会强制收尾（回复“继续”可接着做）。失败不占预算，
         只有连续失败超上限才收尾。看门狗用于兜底流式卡死。
       </div>
       <div class="generic-form">
         <div class="generic-row">
           <span class="generic-label">普通轮次工具预算</span>
-          <el-input-number v-model="toolsForm.agent_max_iterations" :min="1" :max="200" size="small" />
+          <el-input-number v-model="toolsForm.agent_max_iterations" :min="0" :max="200" size="small" />
+          <span class="generic-hint">0=不限制（默认）</span>
         </div>
         <div class="generic-row">
           <span class="generic-label">项目任务工具预算</span>
-          <el-input-number v-model="toolsForm.agent_task_max_iterations" :min="1" :max="500" size="small" />
+          <el-input-number v-model="toolsForm.agent_task_max_iterations" :min="0" :max="500" size="small" />
+          <span class="generic-hint">0=不限制（默认）</span>
         </div>
         <div class="generic-row">
           <span class="generic-label">检索次数上限（普通）</span>
@@ -307,6 +310,7 @@
       <el-button type="primary" :loading="toolsSaving" @click="saveToolsSettings">
         保存工具与审批设置
       </el-button>
+      <SettingsDefaultsButton :busy="resettingDefaults" @click="resetDefaults" />
     </div>
 
     <!-- MCP 增改对话框：append-to-body 已传送至 body，不受面板 v-show 影响 -->
@@ -404,9 +408,26 @@ import ApprovalPane from './ApprovalPane.vue'
 import McpTrustManager from './McpTrustManager.vue'
 import PermissionRulesPanel from './PermissionRulesPanel.vue'
 import SettingsSubnav from './SettingsSubnav.vue'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
 import WebSearchPane from './WebSearchPane.vue'
+import { TOOLS_PAGE_KEYS } from '../../utils/settingsPageKeys.js'
 
-const { toolsForm, toolsSaving, saveToolsSettings, testTool } = inject('settingsForm')
+const { toolsForm, toolsSaving, saveToolsSettings, resetToDefaults, testTool } = inject('settingsForm')
+const resettingDefaults = ref(false)
+
+async function resetDefaults() {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    await resetToDefaults(TOOLS_PAGE_KEYS, {
+      message:
+        '将清除「工具与审批」本页保存过的覆盖项（执行与验证、审批与安全、预算与稳定性），恢复默认值（环境变量/.env 配置不受影响）。MCP 服务器、权限规则与命令白名单规则不受影响。确定继续吗？',
+      successText: '已恢复工具与审批默认值',
+    })
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 const {
   mcpServers,
   mcpDialogVisible,

@@ -78,6 +78,7 @@
             >
               保存参数
             </el-button>
+            <SettingsDefaultsButton :busy="resettingDefaults" @click="resetSkillsDefaults" />
           </el-form-item>
         </el-form>
     </div>
@@ -281,8 +282,28 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { Hide, MagicStick, Search, Setting } from '@element-plus/icons-vue'
 import { getSkillCommands, runSkillCommand } from '../../api'
 import SettingsSubnav from './SettingsSubnav.vue'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
+import { SKILLS_PAGE_KEYS } from '../../utils/settingsPageKeys.js'
 
-const { toolsForm, toolsSaving, saveToolsSettings } = inject('settingsForm')
+const { toolsForm, toolsSaving, saveToolsSettings, resetToDefaults } = inject('settingsForm')
+const resettingDefaults = ref(false)
+async function resetSkillsDefaults() {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    const ok = await resetToDefaults(SKILLS_PAGE_KEYS, {
+      message:
+        '将清除「技能」页保存过的覆盖项（技能工具总开关、索引与加载参数、命令沙箱开关），恢复默认值（环境变量/.env 配置不受影响）。技能启用/隐藏选择请用技能库里的「恢复默认精选手集」。确定继续吗？',
+      successText: '已恢复技能参数默认值',
+    })
+    if (ok) {
+      skillsEnabled.value = true
+      await refreshSkills()
+    }
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 
 const {
   skills,

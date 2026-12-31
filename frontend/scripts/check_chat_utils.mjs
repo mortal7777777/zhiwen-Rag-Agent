@@ -90,9 +90,16 @@ console.log('运行状态文案检查')
   )
   check(
     '每个可轮换相位至少两条文案',
-    ['prepare', 'thinking', 'vision', 'answering', 'finalizing', 'waiting', 'subagent', 'resume', 'retry'].every(
+    ['prepare', 'thinking', 'vision', 'answering', 'finalizing', 'waiting', 'background', 'subagent', 'resume', 'retry'].every(
       (phase) => Array.isArray(ACTIVITY_COPY[phase]) && ACTIVITY_COPY[phase].length >= 2,
     ),
+  )
+  check(
+    '后台运行相位显示明细且不出现「等你拍板」',
+    pickActivityLabel('background', '后台运行中…', 0) === '后台运行中…' &&
+      pickActivityLabel('background', '后台运行中…', 8) === '后台运行中…' &&
+      !pickActivityLabel('background', '', 0).includes('拍板') &&
+      !pickActivityLabel('background', '', 8).includes('拍板'),
   )
   check(
     '未知相位回退到明细文本',

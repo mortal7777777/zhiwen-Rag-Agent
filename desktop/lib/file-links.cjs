@@ -148,6 +148,103 @@ function realDirectory(raw, label) {
   return real
 }
 
+// 正文常写缩写路径（`api_auth.py`、`agent/nodes/tools.py`、`backend/app/x.py:12-20`）：
+// 直接拼工作区根不存在时，按路径段后缀在工作区内唯一匹配。跳过依赖/构建/运行数据目录，
+// 避免同名噪声与慢扫描。
+const SEARCH_SKIP_DIRS = new Set([
+  '.git', '.svn', '.hg', '.venv', 'venv', 'node_modules', '__pycache__',
+  '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.cache',
+  'site-packages', '.mcp-servers', 'dist', 'build', 'release', 'backend-core',
+  'target', '.next', '.nuxt', 'coverage', '.agent_trash',
+  'benchmarks', 'scratch', 'ocr_cache',
+])
+const SEARCH_MAX_ENTRIES = 20000
+const SEARCH_MAX_DEPTH = 14
+const LINE_SUFFIX_RE = /(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?)$/
+
+function stripLineSuffix(value) {
+  const stripped = String(value || '').replace(LINE_SUFFIX_RE, '')
+  return stripped || value
+}
+
+function suffixMatches(base, value) {
+  const needle = String(value || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '')
+    .toLowerCase()
+  if (!needle || needle.startsWith('/')) return []
+  const segments = needle.split('/')
+  if (segments.some((part) => !part || part === '.' || part === '..')) return []
+  const matches = []
+  const stack = [{ dir: base, rel: '', depth: 0 }]
+  let visited = 0
+  while (stack.length) {
+    const { dir, rel, depth } = stack.pop()
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      visited += 1
+      if (visited > SEARCH_MAX_ENTRIES) return matches
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        if (depth >= SEARCH_MAX_DEPTH) continue
+        if (SEARCH_SKIP_DIRS.has(entry.name.toLowerCase())) continue
+        stack.push({ dir: path.join(dir, entry.name), rel: relPath, depth: depth + 1 })
+        continue
+      }
+      if (!entry.isFile()) continue
+      const lower = relPath.toLowerCase()
+      if (lower === needle || lower.endsWith(`/${needle}`)) matches.push(relPath)
+    }
+  }
+  return matches
+}
+
+function findSuffixMatch(base, value) {
+  const matches = suffixMatches(base, value)
+  if (!matches.length) return ''
+  const depthOf = (item) => item.split('/').length
+  matches.sort((a, b) => depthOf(a) - depthOf(b) || a.length - b.length || a.localeCompare(b))
+  const shallowest = depthOf(matches[0])
+  const tied = matches.filter((item) => depthOf(item) === shallowest)
+  if (tied.length > 1) {
+    const sample = tied.slice(0, 3).join('、')
+    fail(`匹配到多个同名文件（${sample}${tied.length > 3 ? ' 等' : ''}），请写相对工作区根的完整路径`)
+  }
+  return matches[0]
+}
+
+function tryRealpath(filePath) {
+  try {
+    return fs.realpathSync(filePath)
+  } catch {
+    return ''
+  }
+}
+
+// 依次尝试：按原值解析 → 去掉 `:行号` 后解析 → 工作区内后缀唯一匹配。
+function resolveRealTarget(base, value) {
+  const direct = path.isAbsolute(value) ? path.resolve(value) : path.resolve(base, value)
+  let real = tryRealpath(direct)
+  if (real) return real
+  const stripped = stripLineSuffix(value)
+  if (stripped !== value) {
+    const candidate = path.isAbsolute(stripped) ? path.resolve(stripped) : path.resolve(base, stripped)
+    real = tryRealpath(candidate)
+    if (real) return real
+  }
+  if (path.isAbsolute(stripped)) return ''
+  const relative = findSuffixMatch(base, stripped)
+  if (!relative) return ''
+  return tryRealpath(path.join(base, relative))
+}
+
 /**
  * 把链接里的路径解析为 projectRoot 内的真实路径。
  * @param {string} raw 链接或正文中的路径
@@ -156,7 +253,7 @@ function realDirectory(raw, label) {
  */
 function resolveLocalTarget(raw, options = {}) {
   const root = realDirectory(options.projectRoot, '项目根目录')
-  let value = normalizeRawPath(raw)
+  const value = normalizeRawPath(raw)
 
   let base = root
   const rawBase = String(options.baseDir || '').trim()
@@ -165,13 +262,8 @@ function resolveLocalTarget(raw, options = {}) {
     if (!isInside(root, base)) fail('会话工作区不在项目根目录内')
   }
 
-  const candidate = path.isAbsolute(value) ? path.resolve(value) : path.resolve(base, value)
-  let real
-  try {
-    real = fs.realpathSync(candidate)
-  } catch {
-    fail('文件不存在或不可访问')
-  }
+  const real = resolveRealTarget(base, value)
+  if (!real) fail('文件不存在或不可访问')
   if (!isInside(root, real)) fail('文件不在项目根目录内')
   const stat = fs.statSync(real)
   return {
@@ -193,13 +285,8 @@ function resolveWorkspaceTarget(raw, options = {}) {
   const workspaceRaw = normalizeRawPath(workspaceText)
   const ws = realDirectory(workspaceRaw, '工作区')
   const value = normalizeRawPath(raw)
-  const candidate = path.isAbsolute(value) ? path.resolve(value) : path.resolve(ws, value)
-  let real
-  try {
-    real = fs.realpathSync(candidate)
-  } catch {
-    fail('文件不存在或不可访问')
-  }
+  const real = resolveRealTarget(ws, value)
+  if (!real) fail('文件不存在或不可访问')
   if (!isInside(ws, real)) fail('文件不在工作区内')
   const stat = fs.statSync(real)
   return {

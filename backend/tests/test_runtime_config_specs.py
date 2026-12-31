@@ -341,6 +341,68 @@ def test_context_budget_override_spec_default_and_range(clean_overrides):
     assert merged["context_budget_override"] == 0
 
 
+def test_zero_iteration_budget_allowed(clean_overrides):
+    """工具调用上限 0=不限制（2026-12-31）：允许保存 0，负数夹到 0。"""
+    merged = _save({"agent_max_iterations": 0, "agent_task_max_iterations": 0})
+    assert merged["agent_max_iterations"] == 0
+    assert merged["agent_task_max_iterations"] == 0
+    merged = _save({"agent_max_iterations": -5, "agent_task_max_iterations": 9999})
+    assert merged["agent_max_iterations"] == 0
+    assert merged["agent_task_max_iterations"] == 500
+
+
+def test_iteration_budget_specs_default_unlimited(clean_overrides):
+    """两档工具预算默认都是 0=不限制；保存与默认相同的值不再固化进覆盖。"""
+    for key in ("agent_max_iterations", "agent_task_max_iterations"):
+        assert rc._SPECS[key].default == 0
+        merged = rc.save_overrides(
+            db=None,
+            updates={key: 0},
+            settings=SimpleNamespace(**{key: 0}),
+        )
+        assert key not in merged
+
+
+def test_legacy_budget_default_override_migrated():
+    """旧版保存固化的 20/50 默认覆盖要清理；自定义值保留。"""
+    data = {
+        "agent_max_iterations": 20,
+        "agent_task_max_iterations": 50,
+        "agent_max_failures": 3,
+    }
+    removed = rc._migrate_legacy_budget_defaults(data)
+    assert set(removed) == {"agent_max_iterations", "agent_task_max_iterations"}
+    assert data == {"agent_max_failures": 3}
+    custom = {"agent_max_iterations": 30, "agent_task_max_iterations": 80}
+    assert rc._migrate_legacy_budget_defaults(custom) == []
+    assert custom["agent_task_max_iterations"] == 80
+
+
+def test_prune_default_overrides_keeps_custom_and_env(clean_overrides):
+    """等于未覆盖 settings 值（含 env）的标量覆盖被清理；自定义/结构键跳过。"""
+    settings = SimpleNamespace(
+        agent_max_failures=3,
+        agent_max_iterations=0,
+        command_timeout=90,
+        providers=None,
+        tool_permission_mode="auto",
+    )
+    data = {
+        "agent_max_failures": 3,
+        "agent_max_iterations": 20,
+        "command_timeout": 60,
+        "providers": [{"id": "x"}],
+        "tool_permission_mode": "auto",
+    }
+    removed = rc._prune_default_overrides(data, settings=settings)
+    assert removed == ["agent_max_failures"]
+    assert "agent_max_failures" not in data
+    assert data["agent_max_iterations"] == 20
+    assert data["command_timeout"] == 60
+    assert data["providers"] == [{"id": "x"}]
+    assert data["tool_permission_mode"] == "auto"
+
+
 def test_save_overrides_clamps_numbers(clean_overrides):
     merged = _save(
         {

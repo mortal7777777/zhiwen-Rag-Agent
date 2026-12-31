@@ -470,6 +470,7 @@
       <el-button type="primary" :loading="toolsSaving" @click="saveToolsSettings">
         保存认知与学习设置
       </el-button>
+      <SettingsDefaultsButton :busy="resettingDefaults" @click="resetMemoryDefaults" />
     </div>
   </div>
 </template>
@@ -511,8 +512,24 @@ import {
   updateCognitionNode,
 } from '../../api'
 import SettingsSubnav from './SettingsSubnav.vue'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
+import { MEMORY_PAGE_KEYS } from '../../utils/settingsPageKeys.js'
 
-const { toolsForm, toolsSaving, saveToolsSettings } = inject('settingsForm')
+const { toolsForm, toolsSaving, saveToolsSettings, resetToDefaults } = inject('settingsForm')
+const resettingDefaults = ref(false)
+async function resetMemoryDefaults() {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    await resetToDefaults(MEMORY_PAGE_KEYS, {
+      message:
+        '将清除「认知与学习」与上下文窗口保存过的覆盖项（学习/复盘开关、认知索引预算、历史窗口与摘要上限等），恢复默认值（环境变量/.env 配置不受影响）。已产生的学习记录与认知库内容不受影响。确定继续吗？',
+      successText: '已恢复认知与学习默认值',
+    })
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 
 const activeTab = ref('learn')
 

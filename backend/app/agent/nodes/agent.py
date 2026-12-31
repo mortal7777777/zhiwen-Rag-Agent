@@ -344,8 +344,10 @@ def _agent_node(state: AgentState, runtime) -> dict:
         rt["status"] = "stopped"
         return {}
 
-    # 还剩最后一次工具调用时提前提示：优先补充检索，随后必须作答
-    remaining_calls = _iteration_limit(state, settings) - state["tool_calls_used"]
+    # 还剩最后一次工具调用时提前提示：优先补充检索，随后必须作答。
+    # 0=不限制：不提示（remaining_calls 置负，不满足 ==1）。
+    limit = _iteration_limit(state, settings)
+    remaining_calls = limit - state["tool_calls_used"] if limit > 0 else -1
     if _should_warn_last_call(
         has_tools=bool(tools),
         plan_steps=state.get("plan_steps"),

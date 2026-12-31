@@ -852,7 +852,8 @@ export function useSuspension({
   /** 后台在独立流里继续跑：等它结束或再次挂起，然后刷新界面 */
   async function waitAutoRunThenReload(conversationId, label = '等待后端自动处理…') {
     autoRunState.value = true
-    setActivity('waiting', label)
+    // 后台自动跑不是等用户审批：不能用 waiting 相位（会显示「等你拍板…」）
+    setActivity('background', label)
     try {
       for (let i = 0; i < 300; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 2000))

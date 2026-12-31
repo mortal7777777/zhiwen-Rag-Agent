@@ -221,6 +221,7 @@
       >
         保存联网搜索设置
       </el-button>
+      <SettingsDefaultsButton :busy="resettingDefaults" @click="resetWebDefaults" />
     </div>
   </div>
 </template>
@@ -233,6 +234,24 @@
 import { computed, inject, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { testWebSearch } from '../../api'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
+import { WEBSEARCH_PAGE_KEYS } from '../../utils/settingsPageKeys.js'
+
+const { resetToDefaults } = inject('settingsForm')
+const resettingDefaults = ref(false)
+async function resetWebDefaults() {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    await resetToDefaults(WEBSEARCH_PAGE_KEYS, {
+      message:
+        '将清除「联网搜索」保存过的覆盖项（搜索供应商、降级链、SearXNG 地址与搜索 API Key 覆盖等），恢复默认值（环境变量/.env 配置不受影响）。确定继续吗？',
+      successText: '已恢复联网搜索默认值',
+    })
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 
 const {
   webProvider,

@@ -519,6 +519,55 @@ def test_mark_handoff_status_uses_independent_session(monkeypatch):
     assert mark_handoff_status(None, "done") is False
 
 
+def test_handoff_status_write_uses_request_session(tmp_path):
+    """回归（2026-12-31）：finalize 用请求级会话写交接状态。
+
+    SQLite 单写者：请求会话此时常持有未提交写事务（学习闭环 flush-only），
+    旧实现另开 SessionLocal 写会等满 busy_timeout 后 database is locked，
+    交接被兜底误标 failed。同会话写（repo.set_handoff_status 自带 commit）
+    既不受锁等待影响，也把待提交写入一并落盘。
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    db_file = tmp_path / "handoff_lock.db"
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False, "timeout": 0.05},
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    db = factory()
+    try:
+        parent = repo.create_conversation(db, title="父")
+        child = repo.create_handoff_child(db, parent, "子", "brief" * 5)
+        child_id = child.id
+        # 模拟 finalize 中请求会话持有未提交写入（如 learning_on_finalize 的 flush）
+        db.add(models.AppMeta(key="pending_marker", value="1"))
+        db.flush()
+
+        assert (
+            repo.set_handoff_status(
+                db, child_id, "done", recap="真实结论", run_id=7
+            )
+            is True
+        )
+
+        other = factory()
+        try:
+            row = repo.get_conversation(other, child_id)
+            assert row.handoff_status == "done"
+            assert row.handoff_recap == "真实结论"
+            assert row.handoff_run_id == 7
+            assert row.handoff_completed_at is not None
+            assert repo.get_meta(other, "pending_marker") == "1"
+        finally:
+            other.close()
+    finally:
+        db.close()
+        engine.dispose()
+
+
 # ---------------- D 块行渲染 ----------------
 
 

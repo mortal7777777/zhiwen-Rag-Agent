@@ -72,6 +72,17 @@ check('后端键集合可解析（>30）', backendKeys.size > 30, `got ${backend
 const orphan = sort(initKeys).filter((k) => !backendKeys.has(k))
 check('表单字段 ⊆ 后端 EDITABLE_KEYS', orphan.length === 0, orphan.join(', '))
 
+const pageKeysModule = await import(
+  new URL('../src/utils/settingsPageKeys.js', import.meta.url)
+)
+const resetKeys = pageKeysModule.ALL_RESET_PAGE_KEYS || []
+const orphanReset = sort(new Set(resetKeys)).filter((k) => !backendKeys.has(k))
+check(
+  '「使用默认值」字段集合非空且 ⊆ 后端 EDITABLE_KEYS',
+  resetKeys.length > 0 && orphanReset.length === 0,
+  orphanReset.join(', '),
+)
+
 function diff(a, b) {
   const onlyA = sort(a).filter((k) => !b.has(k))
   const onlyB = sort(b).filter((k) => !a.has(k))

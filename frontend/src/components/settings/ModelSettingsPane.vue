@@ -699,6 +699,7 @@
       <el-button type="primary" :loading="modelSaving" @click="saveModelSettings">
         保存并立即生效
       </el-button>
+      <SettingsDefaultsButton :busy="resettingDefaults" @click="resetModelDefaults" />
     </div>
 
     <!-- 新增供应商对话框：append-to-body 已传送至 body，不受面板 v-show 影响 -->
@@ -869,6 +870,24 @@ import {
 } from '../../api'
 import ModelListDialog from './ModelListDialog.vue'
 import SettingsSubnav from './SettingsSubnav.vue'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
+import { MODELS_PAGE_KEYS } from '../../utils/settingsPageKeys.js'
+
+const { resetToDefaults } = inject('settingsForm')
+const resettingDefaults = ref(false)
+async function resetModelDefaults() {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    await resetToDefaults(MODELS_PAGE_KEYS, {
+      message:
+        '将清除「模型」页保存过的覆盖项：自定义供应商列表、当前激活供应商、已保存的供应商 API Key 覆盖、回答温度、辅助任务模型与 GPU 模型生命周期设置，恢复默认值（回退到环境变量/.env 配置的供应商；没有配置环境变量密钥时需要重新添加供应商）。子代理自定义类型不受影响。确定继续吗？',
+      successText: '已恢复模型与供应商默认值',
+    })
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 
 const providerImportInput = ref(null)
 

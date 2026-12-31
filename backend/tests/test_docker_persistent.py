@@ -475,7 +475,8 @@ def test_save_overrides_validates_proxy_and_idle(monkeypatch, tmp_path):
 
     monkeypatch.setattr(repo, "get_meta", _get_meta)
     monkeypatch.setattr(repo, "set_meta", _set_meta)
-    settings = _settings(tmp_path)
+    # 基准值用默认 ephemeral，保存 persistent 才是「不同于默认」的有效覆盖
+    settings = _settings(tmp_path, sandbox_container_mode="ephemeral")
     merged = rc.save_overrides(
         None,
         {

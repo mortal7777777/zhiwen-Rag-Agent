@@ -10,7 +10,7 @@
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { executeTool, saveSettings, switchToolPermissionMode } from '../api'
+import { executeTool, resetSettings, saveSettings, switchToolPermissionMode } from '../api'
 
 export function useSettingsForm(reload) {
   const toolsForm = ref({
@@ -51,9 +51,9 @@ export function useSettingsForm(reload) {
     trajectory_compress_enabled: false,
     mcp_enabled: true,
     mcp_output_max_chars: 2500,
-    // 预算与稳定性
-    agent_max_iterations: 20,
-    agent_task_max_iterations: 50,
+    // 预算与稳定性（工具调用上限 0=不限制，默认）
+    agent_max_iterations: 0,
+    agent_task_max_iterations: 0,
     agent_max_failures: 3,
     agent_task_max_failures: 6,
     agent_max_dispatch_rounds: 3,
@@ -145,6 +145,49 @@ export function useSettingsForm(reload) {
     toolsForm.value = cloneForm(savedBaseline.value)
   }
 
+  /** 丢弃指定字段的本地草稿（恢复默认值前调用，避免 applyEditable 保留 dirty 旧值） */
+  function discardToolsKeys(keys) {
+    if (!savedBaseline.value) return
+    const form = toolsForm.value
+    const baseline = savedBaseline.value
+    for (const key of keys || []) {
+      if (key in form && key in baseline) form[key] = baseline[key]
+    }
+  }
+
+  /**
+   * 「使用默认值」：二次确认 → 清除本页在 DB 里保存过的覆盖项（回退内置/env 默认）
+   * → 刷新整份设置快照。只影响传入 keys；未保存的其它页草稿仍由 applyEditable 保留。
+   */
+  async function resetToDefaults(keys, options = {}) {
+    const uniqueKeys = [...new Set((keys || []).filter(Boolean))]
+    if (!uniqueKeys.length) return false
+    try {
+      await ElMessageBox.confirm(
+        options.message ||
+          '将清除本页在设置页保存过的覆盖项，恢复默认值（环境变量/.env 配置不受影响）。确定继续吗？',
+        options.title || '使用默认值',
+        {
+          type: 'warning',
+          confirmButtonText: '恢复默认',
+          cancelButtonText: '取消',
+        },
+      )
+    } catch {
+      return false
+    }
+    try {
+      await resetSettings({ keys: uniqueKeys })
+      discardToolsKeys(uniqueKeys)
+      await reload()
+      ElMessage.success(options.successText || '已恢复默认值')
+      return true
+    } catch (error) {
+      ElMessage.error(error.response?.data?.detail || '恢复默认值失败')
+      return false
+    }
+  }
+
   /** 把后端 editable 快照映射进表单（原先内联在 loadSettings 里）。 */
   function applyEditable(editable) {
     // 注意：本函数块会被 scripts/check_settings_form.mjs 用正则解析键集合，
@@ -188,8 +231,8 @@ export function useSettingsForm(reload) {
       handoff_enabled: editable.handoff_enabled !== false,
       handoff_max_children: editable.handoff_max_children ?? 3,
       handoff_max_active_root: editable.handoff_max_active_root ?? 8,
-      agent_max_iterations: editable.agent_max_iterations ?? 20,
-      agent_task_max_iterations: editable.agent_task_max_iterations ?? 50,
+      agent_max_iterations: editable.agent_max_iterations ?? 0,
+      agent_task_max_iterations: editable.agent_task_max_iterations ?? 0,
       agent_max_failures: editable.agent_max_failures ?? 3,
       agent_task_max_failures: editable.agent_task_max_failures ?? 6,
       agent_max_dispatch_rounds: editable.agent_max_dispatch_rounds ?? 3,
@@ -441,6 +484,7 @@ export function useSettingsForm(reload) {
     dirtyKeys,
     saveToolsSettings,
     resetToolsForm,
+    resetToDefaults,
     testTool,
     applyEditable,
   }

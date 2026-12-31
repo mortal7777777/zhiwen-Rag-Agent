@@ -62,14 +62,15 @@ class FieldSpec:
 
 _SPECS: dict[str, FieldSpec] = {
     # ---- Agent 预算与循环 ----
+    # 工具调用上限：0=不限制（与检索次数上限同一约定；2026-12-31 起默认不限制）
     "agent_max_iterations": FieldSpec(
-        "int", 20, 1, 200, label="工具调用上限（普通轮次）", group="agent"
+        "int", 0, 0, 200, label="工具调用上限（普通轮次）", group="agent"
     ),
     "agent_max_failures": FieldSpec(
         "int", 3, 1, 50, label="连续失败上限（普通轮次）", group="agent"
     ),
     "agent_task_max_iterations": FieldSpec(
-        "int", 50, 1, 500, label="工具调用上限（项目任务）", group="agent"
+        "int", 0, 0, 500, label="工具调用上限（项目任务）", group="agent"
     ),
     "agent_task_max_failures": FieldSpec(
         "int", 6, 1, 100, label="连续失败上限（项目任务）", group="agent"
@@ -832,6 +833,80 @@ def _cleanup_retired_overrides(data: dict) -> tuple[dict, list[str]]:
     return data, removed
 
 
+# 2026-12-31：工具预算默认值 20/50 → 0（不限制）。旧版设置页保存会把整份表单
+# 写进 runtime_overrides，把当时的默认值也固化成覆盖；升级时清掉等于旧默认值的
+# 预算覆盖（用户自定义的其它数值保留），让新默认真正生效。
+LEGACY_BUDGET_DEFAULTS = (
+    ("agent_max_iterations", 20),
+    ("agent_task_max_iterations", 50),
+)
+
+# 清除覆盖会触发专门迁移/流程的键：保存时不走"等于默认值就省略"的裁剪
+_DEFAULT_PRUNE_SKIP_KEYS = frozenset(
+    {"credential_store_mode", "tool_permission_mode", "data_dir"}
+)
+
+
+def _migrate_legacy_budget_defaults(data: dict) -> list[str]:
+    removed: list[str] = []
+    for key, old_default in LEGACY_BUDGET_DEFAULTS:
+        if key not in data:
+            continue
+        value = data.get(key)
+        if isinstance(value, bool):
+            continue
+        try:
+            if int(value) == old_default:
+                data.pop(key, None)
+                removed.append(key)
+        except (TypeError, ValueError):
+            continue
+    return removed
+
+
+def _same_as_setting(settings, key: str, value) -> bool:
+    """覆盖值与「没有覆盖时的 settings 值」是否等价（只比较标量，跳过结构键）。"""
+    if settings is None or key in _DEFAULT_PRUNE_SKIP_KEYS:
+        return False
+    current = getattr(settings, key, None)
+    if current is None or isinstance(current, Path):
+        return False
+    if isinstance(value, (list, dict, tuple)) or isinstance(
+        current, (list, dict, tuple)
+    ):
+        return False
+    if isinstance(value, bool) or isinstance(current, bool):
+        return (
+            isinstance(value, bool)
+            and isinstance(current, bool)
+            and value == current
+        )
+    if isinstance(value, (int, float)) and isinstance(current, (int, float)):
+        return float(value) == float(current)
+    if isinstance(value, str) and isinstance(current, str):
+        return value == current
+    return False
+
+
+def _prune_default_overrides(data: dict, settings=None) -> list[str]:
+    """删除与当前默认（含 env）相同的标量覆盖，避免旧默认值固化阻挡后续升级。"""
+    if settings is None:
+        try:
+            from .config import get_settings
+
+            settings = get_settings()
+        except Exception:  # noqa: BLE001 - 读取默认配置失败则跳过清理
+            return []
+    removed: list[str] = []
+    for key in list(data):
+        if data.get(key) is None:
+            continue
+        if _same_as_setting(settings, key, data.get(key)):
+            data.pop(key, None)
+            removed.append(key)
+    return removed
+
+
 def load_overrides(db) -> dict:
     """从数据库加载覆盖值（启动时 / 保存后调用）。"""
     global _overrides
@@ -849,6 +924,12 @@ def load_overrides(db) -> dict:
     data, _removed_retired = _cleanup_retired_overrides(data)
     if _removed_retired:
         logger.info("运行时设置清理退役键：%s", ", ".join(_removed_retired))
+    _migrated_budget = _migrate_legacy_budget_defaults(data)
+    if _migrated_budget:
+        logger.info(
+            "运行时设置迁移工具预算旧默认值：%s（回落为新默认不限制）",
+            ", ".join(_migrated_budget),
+        )
     # 权限模型 v2（Phase 1）：旧模式值读取层兼容映射（ask→manual / acceptedits→auto /
     # allow→bypass）；落库值保持原样，下次保存写回新值。
     if "tool_permission_mode" in data:
@@ -868,13 +949,18 @@ def load_overrides(db) -> dict:
         data = secret_store.decode_overrides(db, data)
     except Exception as exc:  # noqa: BLE001 - 解密失败保持原值，不阻断启动
         logger.warning("运行时设置密钥解码失败：%s", exc)
+    _pruned_defaults = _prune_default_overrides(data)
+    if _pruned_defaults:
+        logger.info(
+            "运行时设置清理与默认值相同的覆盖项：%d 项", len(_pruned_defaults)
+        )
     with _lock:
         _overrides = data
-    if _removed_retired:
+    if _removed_retired or _migrated_budget or _pruned_defaults:
         try:
             _persist_overrides(db, data)
         except Exception as exc:  # noqa: BLE001 - 清理写回失败不阻断启动
-            logger.warning("退役设置键写回失败：%s", exc)
+            logger.warning("设置清理结果写回失败：%s", exc)
     # 重启后恢复 data_dir：直接改 settings 单例（RAGService 读属性不走 effective）
     if data.get("data_dir"):
         from .config import get_settings  # 本模块此前漏了这个 import（仅 data_dir 路径触发）
@@ -1029,7 +1115,18 @@ def save_overrides(db, updates: dict, settings=None) -> dict:
         except Exception:  # noqa: BLE001
             pass
 
+    # 与当前默认值（含 env）相同的标量不写入覆盖：设置页保存整份表单时不会再把
+    # 默认值固化进 DB，以后版本调整默认值时未自定义过的项会跟随新默认。
+    dropped_defaults: set[str] = set()
+    if settings is not None:
+        for key in list(clean):
+            if _same_as_setting(settings, key, clean[key]):
+                clean.pop(key)
+                dropped_defaults.add(key)
+
     with _lock:
+        for key in dropped_defaults:
+            _overrides.pop(key, None)
         _overrides.update(clean)
         _sync_legacy_to_providers(set(clean))
         _fix_active_provider_ids()

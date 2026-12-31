@@ -478,6 +478,7 @@
         </div>
       </div>
       <template #footer>
+        <SettingsDefaultsButton :busy="resettingDefaults" @click="resetSourceDefaults" />
         <el-button @click="sourceDialog.visible = false">取消</el-button>
         <el-button type="primary" :loading="sourceDialog.saving" @click="saveSourceSettings">
           保存设置
@@ -488,7 +489,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { useRouter } from 'vue-router'
@@ -512,6 +513,8 @@ import {
   upgradeExtensionUpload,
 } from '../../api/extensions'
 import { getSettings, saveSettings } from '../../api/settings'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
+import { EXTENSIONS_SOURCE_KEYS } from '../../utils/settingsPageKeys.js'
 import {
   extensionActions,
   formatBytes,
@@ -570,19 +573,23 @@ const attachDialog = reactive({
   force: false,
   overrides: { ...ATTACH_OVERRIDE_DEFAULTS },
 })
-const SOURCE_KEYS = [
-  'extension_catalog_url',
-  'extension_catalog_public_key',
-  'provisioning_opensearch_url',
-  'provisioning_python_url',
-  'provisioning_pip_index_url',
-  'provisioning_paddle_index_url',
-  'provisioning_torch_index_url',
-  'provisioning_model_sources',
-  'provisioning_hf_endpoint',
-  'provisioning_modelscope_endpoint',
-  'provisioning_paddle_model_source',
-]
+const SOURCE_KEYS = EXTENSIONS_SOURCE_KEYS
+const { resetToDefaults } = inject('settingsForm')
+const resettingDefaults = ref(false)
+async function resetSourceDefaults() {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    const ok = await resetToDefaults(SOURCE_KEYS, {
+      message:
+        '将清除「扩展」下载源与目录签名保存过的覆盖项（扩展目录 URL、验签公钥、OpenSearch/Python/PyPI/Paddle/PyTorch 下载源与 BGE 模型源顺序/端点），恢复默认值（环境变量/.env 配置不受影响）。确定继续吗？',
+      successText: '已恢复下载源与签名默认值',
+    })
+    if (ok) await openSourceDialog()
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 function emptySourceForm() {
   const form = {}
   for (const key of SOURCE_KEYS) form[key] = ''

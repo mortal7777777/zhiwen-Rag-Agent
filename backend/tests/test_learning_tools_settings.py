@@ -126,7 +126,7 @@ def test_settings_retired_keys_cleanup_and_migration(env):
                 "memory_read_max_ids": 8,
                 "memory_recall_enabled": True,
                 "agent_memory_model": "m-old",
-                "cognition_enabled": True,
+                "learning_auto_save_knowledge": True,
             }
         ),
     )
@@ -139,7 +139,7 @@ def test_settings_retired_keys_cleanup_and_migration(env):
     raw = json.loads(repo.get_meta(db, "runtime_overrides"))
     assert "skills_index_max_chars" not in raw
     assert raw["cognition_index_max_chars"] == 15000
-    assert raw["cognition_enabled"] is True
+    assert raw["learning_auto_save_knowledge"] is True
     # 幂等：再次加载不重复迁移
     data2 = runtime_config.load_overrides(db)
     assert data2["cognition_index_max_chars"] == 15000

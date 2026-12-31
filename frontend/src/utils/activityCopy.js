@@ -13,6 +13,8 @@ export const ACTIVITY_COPY = {
   answering: ['开始动笔…', '组织语言中…', '把结论写清楚…'],
   finalizing: ['检查引用…', '快好了…', '收个尾…'],
   waiting: ['等你拍板…', '挂起中，等你确认…'],
+  // 后台自动跑（交接子会话 / 看门狗续跑）不是等用户审批：单独相位，避免误显示「等你拍板」
+  background: ['后台运行中…', '后台处理中，完成后自动刷新…'],
   subagent: ['分身并行干活…', '子代理跑起来了…', '汇总子任务…'],
   resume: ['接着往下跑…', '续上上下文…'],
   retry: ['刚才没成，重试一下…', '换个法子再试…', '调整思路重来…'],
@@ -21,9 +23,9 @@ export const ACTIVITY_COPY = {
 }
 
 export function pickActivityLabel(phase, detail, elapsedSeconds = 0) {
-  // 具体明细优先：工具提示（检索什么/读哪个文件）、子代理进度，
+  // 具体明细优先：工具提示（检索什么/读哪个文件）、子代理进度、后台运行说明，
   // 状态条要说"正在做什么"，而不是一直轮换同义短句
-  if (detail && (phase === 'tool' || phase === 'subagent')) {
+  if (detail && (phase === 'tool' || phase === 'subagent' || phase === 'background')) {
     return detail
   }
   const list = ACTIVITY_COPY[phase]

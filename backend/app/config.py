@@ -93,21 +93,18 @@ class Settings:
     searxng_engines: str = "google cse;bing"
 
     # ---- Agent 参数 ----
-    agent_max_iterations: int = 20      # 普通轮次的工具调用上限（2026-08: 6→12；2026-09-28: 12→20。
-    # 关键词预判漏掉的"读多写少/分析"类任务在 12 次内做不完就被强制收尾；真实副作用
-    # 仍会升格到 task 预算（50），这里只是兜底宽度）
+    agent_max_iterations: int = 0       # 普通轮次的工具调用上限（0=不限制，默认；2026-12-31 起不再设硬上限）
+    # 连续失败上限、卡死看门狗与手动停止仍然生效；数字>0 可显式重新收紧。
     agent_max_failures: int = 3         # 工具连续失败重试上限（失败不占迭代预算，超过则强制收尾）
-    agent_task_max_iterations: int = 50  # 项目级任务（task_mode）的工具调用上限
-    # 2026-09-24: 30→50。Claude Code 单轮工具调用实测 p50=6 / p90=40 / max=150
-    # 且没有硬上限（靠上下文满+用户中断）。30 低于其 p90，"设计HTML页面并测试"
-    # 这类任务会在做到一半时被强制收尾。
+    agent_task_max_iterations: int = 0   # 项目级任务（task_mode）的工具调用上限（0=不限制，默认）
+    # 2026-09-24: 30→50；2026-12-31: 50→0。Claude Code 单轮工具调用实测 p50=6 / p90=40 / max=150
+    # 且没有硬上限（靠上下文满+用户中断）；固定预算会让长任务做到一半被强制收尾。
     agent_task_max_failures: int = 6     # 项目级任务的连续失败上限
     task_mode_detect: bool = True        # 自动识别项目级任务并使用独立预算
     # LangGraph 图执行最大步数（superstep）。必须与工具调用上限配套：
     # 一次 agent→tools 迭代 = 2 步，最坏情况（每轮只调 1 个工具）达成
-    # agent_task_max_iterations 需要 2×N 步。2026-09-24: 40→110
-    # （= 50×2 + prepare/dispatch/subagent/merge/finalize 余量），
-    # 否则 recursion_limit 会先于工具上限触发，改工具上限就白改了。
+    # agent_task_max_iterations 需要 2×N 步。预算为 0（不限制）时由服务层改用
+    # 安全上限（service/base.py UNLIMITED_RECURSION_LIMIT）。
     agent_recursion_limit: int = 110
     chat_temperature: float = 0.6       # 主对话回答温度（兼顾闲聊自然度与工具调用稳定性）
     history_max_messages: int = 400     # 历史窗口行数上限：超 1.5× 才压缩到该条数（粘滞窗口，见 compact_conversation）
@@ -397,9 +394,9 @@ class Settings:
             web_search_max_results=int(_env("WEB_SEARCH_MAX_RESULTS", "6")),
             searxng_base_url=_env("SEARXNG_BASE_URL", "http://127.0.0.1:8888"),
             searxng_engines=_env("SEARXNG_ENGINES", "google cse;bing"),
-            agent_max_iterations=int(_env("AGENT_MAX_ITERATIONS", "20")),
+            agent_max_iterations=int(_env("AGENT_MAX_ITERATIONS", "0")),
             agent_max_failures=int(_env("AGENT_MAX_FAILURES", "3")),
-            agent_task_max_iterations=int(_env("AGENT_TASK_MAX_ITERATIONS", "50")),
+            agent_task_max_iterations=int(_env("AGENT_TASK_MAX_ITERATIONS", "0")),
             agent_task_max_failures=int(_env("AGENT_TASK_MAX_FAILURES", "6")),
             task_mode_detect=_env("TASK_MODE_DETECT", "1") == "1",
             agent_recursion_limit=int(_env("AGENT_RECURSION_LIMIT", "110")),

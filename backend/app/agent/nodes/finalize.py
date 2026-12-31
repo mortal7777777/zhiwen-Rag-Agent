@@ -754,12 +754,12 @@ def _finalize_node(state: AgentState, runtime) -> dict:
             logger.warning("学习闭环收尾钩子失败：%s", exc)
 
     # 会话交接：本会话若是交接子会话，收尾时回写最终状态与有界 recap
-    # （独立短会话写，见 handoffs.mark_handoff_status；普通会话是一次 PK 查询后跳过）
+    # 用请求级 db 同一会话写（repo.set_handoff_status 自带 commit）。不要另开短会话：
+    # SQLite 单写者，本会话此时通常还有未提交写事务（学习闭环 flush-only 等），
+    # 独立连接会等满 30s busy_timeout 后 database is locked，交接被兜底误标 failed。
     if db is not None and conv_id is not None and not already_finalized:
         try:
             if repo.get_handoff_child(db, conv_id) is not None:
-                from ...handoffs import mark_handoff_status
-
                 handoff_status = (
                     "cancelled"
                     if rt.get("status") == "stopped"
@@ -767,7 +767,8 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                     if rt.get("error")
                     else "done"
                 )
-                mark_handoff_status(
+                repo.set_handoff_status(
+                    db,
                     conv_id,
                     handoff_status,
                     recap=final_text or "",
@@ -775,6 +776,10 @@ def _finalize_node(state: AgentState, runtime) -> dict:
                 )
         except Exception as exc:
             logger.warning("回写交接状态失败：%s", exc)
+            try:
+                db.rollback()
+            except Exception:
+                pass
 
     # 原生检查点裁剪：每线程只留最近 N 条快照
     # （每 superstep 一条含完整 messages 的快照，长会话会让 checkpoints.sqlite 单调增长；

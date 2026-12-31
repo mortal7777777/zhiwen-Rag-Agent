@@ -99,13 +99,32 @@ def _is_project_task(
     return len(q) >= 80 and any(hints)
 
 
+def _iteration_budget(settings, key: str, fallback: int) -> int:
+    """工具调用预算：0=不限制（必须保留 0，不能用 `or` 兜底成默认值）。"""
+    raw = effective(settings, key)
+    if raw is None:
+        return fallback
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return fallback
+
+
 def _iteration_limit(state: AgentState, settings) -> int:
+    """当前轮次的工具调用上限；0=不限制。
+
+    任务态：task=0 即不限制；task>0 且普通档不限时按显式 task 预算；两档
+    都为正时取较大值（历史口径：任务预算不低于普通档）。
+    """
     if state.get("task_mode"):
-        return max(
-            int(effective(settings, "agent_max_iterations") or 20),
-            int(effective(settings, "agent_task_max_iterations") or 24),
-        )
-    return int(effective(settings, "agent_max_iterations") or 20)
+        normal = _iteration_budget(settings, "agent_max_iterations", 20)
+        task = _iteration_budget(settings, "agent_task_max_iterations", 24)
+        if task == 0:
+            return 0
+        if normal == 0:
+            return task
+        return max(normal, task)
+    return _iteration_budget(settings, "agent_max_iterations", 20)
 
 
 def _failure_limit(state: AgentState, settings) -> int:

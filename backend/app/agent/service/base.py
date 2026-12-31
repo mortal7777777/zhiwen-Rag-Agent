@@ -8,6 +8,9 @@ import threading
 
 from ...runtime_config import effective_or
 
+# 工具预算 0=不限制时 LangGraph 的图步数安全上限（≈5 万次工具迭代）。
+UNLIMITED_RECURSION_LIMIT = 100_000
+
 # 无人值守运行登记表（看门狗自动续跑 / 交接子会话后台 run）：这条运行不经过
 # API 的 _ACTIVE_CONVS 注册表，但 API 闸门与 pending_state 都需要知道
 # "没有挂起但仍在跑"——否则检查点里的未完成节点会被误判成"进程被杀留下的中断"。
@@ -88,20 +91,18 @@ class ServiceBaseMixin:
         merge/finalize 的余量。设置页允许把 `agent_task_max_iterations` 调到 500，
         而 config 的 `agent_recursion_limit` 固定 110（≈50 次迭代）——不推导就会
         出现"预算还有一大半，图先报 Recursion limit"的假失败。
+        工具预算设为 0（不限制）时改用足够大的安全上限，避免图步数提前掐断。
         """
         try:
-            budget = max(
-                int(effective_or(self.settings, "agent_max_iterations", 20) or 20),
-                int(
-                    effective_or(self.settings, "agent_task_max_iterations", 50)
-                    or 50
-                ),
-            )
+            normal = int(effective_or(self.settings, "agent_max_iterations", 20))
+            task = int(effective_or(self.settings, "agent_task_max_iterations", 50))
         except (TypeError, ValueError):
-            budget = 50
+            normal, task = 20, 50
         configured = int(getattr(self.settings, "agent_recursion_limit", 110) or 110)
+        if normal <= 0 or task <= 0:
+            return max(configured, UNLIMITED_RECURSION_LIMIT)
         # 余量 10 与 config.py 的推导口径一致（50×2 + 10 = 110），默认配置下不改变现有行为
-        return max(configured, budget * 2 + 10)
+        return max(configured, max(normal, task) * 2 + 10)
 
     def _thread_config(self, conversation_id: int) -> dict:
         return {

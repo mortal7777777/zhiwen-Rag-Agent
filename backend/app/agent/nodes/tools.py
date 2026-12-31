@@ -162,8 +162,11 @@ def _should_force_final(
     """是否触发强制收尾：预算/失败数达阈值、未在收尾中、且未被手动停止。
 
     iterations（tool_calls_used vs 迭代上限）与 failures（failure_count vs
-    失败上限）两个触发点共用同一形状的判定。
+    失败上限）两个触发点共用同一形状的判定。阈值 <= 0 表示不限制（工具预算
+    设为 0），永不触发。
     """
+    if threshold <= 0:
+        return False
     return current >= threshold and not forced_final and status != "stopped"
 
 

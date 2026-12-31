@@ -149,6 +149,63 @@ try {
     /工作区未配置/
   )
 
+  // 正文短路径 / `:行号` 回退：直接路径不存在时按工作区内路径段后缀唯一匹配
+  fs.mkdirSync(path.join(project, 'backend', 'app', 'agent', 'nodes'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'frontend', 'src', 'views'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'backend', '.mcp-servers', 'site-packages'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'node_modules', 'pkg'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'a'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'b'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'api'), { recursive: true })
+  const apiAuth = path.join(project, 'backend', 'app', 'api_auth.py')
+  fs.writeFileSync(apiAuth, 'x\n')
+  const toolsPy = path.join(project, 'backend', 'app', 'agent', 'nodes', 'tools.py')
+  fs.writeFileSync(toolsPy, 'x\n')
+  const chatView = path.join(project, 'frontend', 'src', 'views', 'ChatView.vue')
+  fs.writeFileSync(chatView, 'x\n')
+  fs.writeFileSync(path.join(project, 'backend', '.mcp-servers', 'site-packages', 'api_auth.py'), 'x\n')
+  fs.writeFileSync(path.join(project, 'node_modules', 'pkg', 'ChatView.vue'), 'x\n')
+  fs.writeFileSync(path.join(project, 'a', 'dup.py'), 'x\n')
+  fs.writeFileSync(path.join(project, 'b', 'dup.py'), 'x\n')
+  const shallowExtensions = path.join(project, 'extensions.py')
+  fs.writeFileSync(shallowExtensions, 'x\n')
+  fs.writeFileSync(path.join(project, 'api', 'extensions.py'), 'x\n')
+  const vendorOnly = 'vendor_only_marker.py'
+  fs.writeFileSync(path.join(project, 'backend', '.mcp-servers', 'site-packages', vendorOnly), 'x\n')
+
+  assert.strictEqual(
+    fileLinks.resolveWorkspaceTarget('api_auth.py', { workspace: project }).absPath,
+    fs.realpathSync(apiAuth)
+  )
+  assert.strictEqual(
+    fileLinks.resolveWorkspaceTarget('agent/nodes/tools.py', { workspace: project }).absPath,
+    fs.realpathSync(toolsPy)
+  )
+  assert.strictEqual(
+    fileLinks.resolveWorkspaceTarget('backend/app/api_auth.py:12-20', { workspace: project }).absPath,
+    fs.realpathSync(apiAuth)
+  )
+  assert.strictEqual(
+    fileLinks.resolveLocalTarget('api_auth.py:12', { baseDir: project, projectRoot: root }).absPath,
+    fs.realpathSync(apiAuth)
+  )
+  assert.strictEqual(
+    fileLinks.resolveWorkspaceTarget('ChatView.vue', { workspace: project }).absPath,
+    fs.realpathSync(chatView)
+  )
+  assert.strictEqual(
+    fileLinks.resolveWorkspaceTarget('extensions.py', { workspace: project }).absPath,
+    fs.realpathSync(shallowExtensions)
+  )
+  assert.throws(
+    () => fileLinks.resolveWorkspaceTarget('dup.py', { workspace: project }),
+    /匹配到多个同名文件/
+  )
+  assert.throws(
+    () => fileLinks.resolveWorkspaceTarget(vendorOnly, { workspace: project }),
+    /不存在或不可访问/
+  )
+
   console.log('check_file_links: ok')
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true })

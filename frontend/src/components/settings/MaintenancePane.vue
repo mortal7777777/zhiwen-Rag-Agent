@@ -189,6 +189,7 @@
         <el-button type="primary" size="small" :loading="toolsSaving" @click="saveCostGuard">
           保存成本护栏
         </el-button>
+        <SettingsDefaultsButton :busy="resettingDefaults" @click="resetCostDefaults" />
       </div>
       <div class="settings-tip">
         估算口径与「运行记录 → 用量」一致（按模型单价与峰谷时段、USD→CNY，非账单）；从本月 1 日起累计。
@@ -249,6 +250,7 @@
         <el-button type="warning" size="small" :loading="cleanupLoading" @click="confirmCleanup">
           立即清理
         </el-button>
+        <SettingsDefaultsButton :busy="resettingDefaults" @click="resetRetentionDefaults" />
       </div>
       <div v-if="cleanupLines.length" class="cleanup-result">
         <div v-for="line in cleanupLines" :key="line">{{ line }}</div>
@@ -426,6 +428,8 @@ import {
 import { saveBlob } from '../../utils/download'
 import { desktopShell } from '../../utils/desktopShell.js'
 import { CHANGELOG_URL, GITHUB_ISSUES_URL } from '../../utils/whatsNew.js'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
+import { COST_PAGE_KEYS, RETENTION_PAGE_KEYS } from '../../utils/settingsPageKeys.js'
 
 const router = useRouter()
 const settingsControls = inject('settingsControls', null)
@@ -438,8 +442,33 @@ const deploymentSub = computed(() =>
     ? '桌面端后端：运行自检 · 存储占用 · 保留策略 · 成本护栏 · 配置导入导出'
     : '网页服务器：运行自检 · 访问令牌 · 存储占用 · 保留策略 · 成本护栏 · 配置导入导出',
 )
-const { toolsForm, toolsSaving, saveToolsSettings } = inject('settingsForm')
+const { toolsForm, toolsSaving, saveToolsSettings, resetToDefaults } = inject('settingsForm')
 const reloadSettings = inject('settingsForm')?.reloadSettings || (() => Promise.resolve())
+const resettingDefaults = ref(false)
+async function resetWithKeys(keys, message, successText) {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    const ok = await resetToDefaults(keys, { message, successText })
+    if (ok) await loadCostSummary()
+  } finally {
+    resettingDefaults.value = false
+  }
+}
+function resetCostDefaults() {
+  return resetWithKeys(
+    COST_PAGE_KEYS,
+    '将清除「成本护栏」保存过的覆盖项（月度预算、预警比例、超预算动作），恢复默认值（环境变量/.env 配置不受影响）。确定继续吗？',
+    '已恢复成本护栏默认值',
+  )
+}
+function resetRetentionDefaults() {
+  return resetWithKeys(
+    RETENTION_PAGE_KEYS,
+    '将清除「保留策略」保存过的覆盖项（轨迹/OCR 缓存/运行记录/会话的保留天数），恢复默认值（环境变量/.env 配置不受影响）。已清理的数据无法恢复。确定继续吗？',
+    '已恢复保留策略默认值',
+  )
+}
 
 const doctor = ref(null)
 const doctorError = ref('')

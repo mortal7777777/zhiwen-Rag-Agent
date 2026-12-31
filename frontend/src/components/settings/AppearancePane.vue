@@ -196,6 +196,10 @@
         窄窗口或打开分栏时自动收缩（最小可缩到一行文字宽度）。
       </div>
     </div>
+
+    <div class="settings-save-row">
+      <SettingsDefaultsButton :busy="resettingDefaults" @click="resetDefaults" />
+    </div>
   </div>
 </template>
 
@@ -208,8 +212,11 @@
  * 样式（.theme-card/.style-swatch/.width-* 等）在 App.vue 的**全局样式块**里，
  * 拆分后天然继续生效，无需随迁。
  */
-import { computed, inject } from 'vue'
+import { computed, inject, ref } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { CircleCheckFilled } from '@element-plus/icons-vue'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
 
 const {
   theme,
@@ -221,7 +228,29 @@ const {
   applyWidth,
   homeStyle,
   groupSessionsByWorkspace,
+  resetAppearance,
 } = inject('settingsAppearance')
+
+const resettingDefaults = ref(false)
+async function resetDefaults() {
+  if (resettingDefaults.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将恢复默认外观：主题跟随系统、默认风格、标准侧栏、跟随风格字体、内容全宽、关闭合并侧栏与工作区分组。确定继续吗？',
+      '使用默认值',
+      { type: 'warning', confirmButtonText: '恢复默认', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  resettingDefaults.value = true
+  try {
+    resetAppearance()
+    ElMessage.success('已恢复默认外观')
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 
 const themeOptions = [
   { value: 'light', label: '浅色' },

@@ -454,6 +454,7 @@
       >
         保存知识库设置
       </el-button>
+      <SettingsDefaultsButton :busy="resettingDefaults" @click="resetKnowledgeDefaults" />
     </div>
   </div>
 </template>
@@ -468,6 +469,8 @@ import { computed, inject, ref, watch } from 'vue'
 import { Document, Search, Setting } from '@element-plus/icons-vue'
 import { capabilityEnabled, capabilityInstalled } from '../../composables/useCapabilities'
 import SettingsSubnav from './SettingsSubnav.vue'
+import SettingsDefaultsButton from './SettingsDefaultsButton.vue'
+import { KNOWLEDGE_PAGE_KEYS } from '../../utils/settingsPageKeys.js'
 
 const {
   embeddingModels,
@@ -504,7 +507,21 @@ const {
   modelSaving,
   saveModelSettings,
 } = inject('settingsModel')
-const { toolsForm, toolsSaving, saveToolsSettings } = inject('settingsForm')
+const { toolsForm, toolsSaving, saveToolsSettings, resetToDefaults } = inject('settingsForm')
+const resettingDefaults = ref(false)
+async function resetKnowledgeDefaults() {
+  if (resettingDefaults.value) return
+  resettingDefaults.value = true
+  try {
+    await resetToDefaults(KNOWLEDGE_PAGE_KEYS, {
+      message:
+        '将清除「知识库」保存过的覆盖项：检索参数、嵌入/重排模型配置与 API Key 覆盖、文档解析/OCR 参数与 AI 元数据设置，恢复默认值（环境变量/.env 配置不受影响）。嵌入/重排会回退默认本地模型，自定义模型条目需要重新添加。确定继续吗？',
+      successText: '已恢复知识库默认值',
+    })
+  } finally {
+    resettingDefaults.value = false
+  }
+}
 const openSettingsTab = inject('openSettingsTab', null)
 const subTabRequest = inject('settingsSubTabRequest', null)
 

@@ -106,15 +106,52 @@ def test_recursion_limit_covers_editable_budget(monkeypatch):
     service = LangGraphAgentService(settings, _FakeRag(settings))
 
     monkeypatch.setattr(runtime_config, "_overrides", {})
-    assert service._recursion_limit() == 110, "默认配置下保持 110（不改变现有行为）"
+    assert service._recursion_limit() >= 100_000, "默认预算 0（不限制）时用安全上限"
 
     monkeypatch.setattr(
-        runtime_config, "_overrides", {"agent_task_max_iterations": 500}
+        runtime_config,
+        "_overrides",
+        {"agent_max_iterations": 50, "agent_task_max_iterations": 500},
     )
     assert service._recursion_limit() >= 500 * 2 + 10
 
     # 服务级的线程配置也要用推导后的值（resume/continue 同源）
     assert service._thread_config(1)["recursion_limit"] == service._recursion_limit()
+
+
+def test_zero_iteration_budget_means_unlimited(monkeypatch):
+    """工具调用上限 0=不限制：不触发强制收尾，图步数上限抬高兜底。"""
+    from app.agent.nodes.tools import _should_force_final
+
+    settings = Settings(agent_max_iterations=20, agent_task_max_iterations=50)
+    monkeypatch.setattr(runtime_config, "_overrides", {"agent_task_max_iterations": 0})
+    assert _iteration_limit({"task_mode": True}, settings) == 0
+    assert _iteration_limit({"task_mode": False}, settings) == 20
+    assert not _should_force_final(
+        current=100_000, threshold=0, forced_final=False, status="ok"
+    )
+    assert (
+        LangGraphAgentService(settings, _FakeRag(settings))._recursion_limit()
+        >= 100_000
+    )
+
+    # 普通档不限、任务档显式设值：任务态尊重显式任务预算
+    monkeypatch.setattr(runtime_config, "_overrides", {"agent_max_iterations": 0})
+    assert _iteration_limit({"task_mode": False}, settings) == 0
+    assert _iteration_limit({"task_mode": True}, settings) == 50
+
+    # 任务档不限（0）：普通/任务都不限
+    monkeypatch.setattr(runtime_config, "_overrides", {"agent_task_max_iterations": 0})
+    assert _iteration_limit({"task_mode": False}, settings) == 20
+    assert _iteration_limit({"task_mode": True}, settings) == 0
+
+    # 默认配置（不写覆盖）两档预算都是 0=不限制
+    defaults = Settings()
+    monkeypatch.setattr(runtime_config, "_overrides", {})
+    assert defaults.agent_max_iterations == 0
+    assert defaults.agent_task_max_iterations == 0
+    assert _iteration_limit({"task_mode": False}, defaults) == 0
+    assert _iteration_limit({"task_mode": True}, defaults) == 0
 
 
 def test_patch_telemetry_aggregates():
